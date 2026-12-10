@@ -103,14 +103,21 @@ fn horizontal(s: &Settings, offset_fs: i128) -> Result<hz::Params, String> {
     }
 }
 
+/// The record of `s` as `State::configure` places it, before LA and hardware average: `record_geometry` moved by the
+/// delay, held to half the record (its trigger point `pre` moves with it). With the LA on the record stays centred: its
+/// rate rule comes after this one and is not worked out for it.
+pub fn placed_geometry(s: &Settings) -> Result<hz::Params, String> {
+    let p = horizontal(s, 0)?;
+    if s.delay == 0.0 || s.la.is_some() {
+        return Ok(p);
+    }
+    let half = p.dot_fs as i128 * p.memsel as i128 / 2;
+    horizontal(s, time_fs(s.delay).clamp(-half, half))
+}
+
 /// The record parameters of `s` (delay, LA, hardware average), with their notes in `st`.
 fn record_params(s: &Settings, st: &mut Vec<Step>) -> Result<hz::Params, String> {
-    let mut p = horizontal(s, 0)?;
-    // with the LA on the record stays centred: its rate rule comes after this one and is not worked out for it
-    if s.delay != 0.0 && s.la.is_none() {
-        let half = p.dot_fs as i128 * p.memsel as i128 / 2;
-        p = horizontal(s, time_fs(s.delay).clamp(-half, half))?;
-    }
+    let mut p = placed_geometry(s)?;
     if let Some(l) = &s.la {
         p = la::prep(p, l.analog_shown);
     }

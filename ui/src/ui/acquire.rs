@@ -1444,8 +1444,31 @@ impl Ui {
         if let (Some(t), Some(off)) = (f.fixed_ti, self.stop.ti_off) {
             f.fixed_ti = Some(t + off / f.dt);
         }
-        let window = view.0 * HDIV as f64;
-        let rec = crate::wave::to_record(&std::sync::Arc::new(f), &self.m, 3600, window, view.1 - window / 2.0);
+        let (f, window) = (std::sync::Arc::new(f), view.0 * HDIV as f64);
+        let t_first = view.1 - window / 2.0;
+        // the view is of the held acquisition: read as it was taken (`Taken::of` the record of the STOP, as the views
+        // of a whole record, `captured_record_view`), not by the mode now. A Peak capture keeps its pairs after a
+        // switch to Normal in STOP, a Normal one gets none in Peak, an Average one keeps its point samples; an envelope
+        // read keeps its pairs (`avg_points`). An acquisition at the full rate (`Frame::full_rate` of the record of the
+        // STOP, not the channel set now) holds plain samples, also where its envelope record counted as Peak
+        // (`frame_peak`). An envelope record of the STOP does not say whether it was taken in Average: there the mode
+        // now decides the points, as before. Roll and scan do not come here (`ok`)
+        let found = crate::wave::trigger_point(&f, &self.m, 3600, window, t_first);
+        let now = crate::wave::Taken::now(&f, &self.m, found.is_some());
+        let taken = match self.stop.raw.as_ref().or(self.last[0].as_ref()) {
+            Some(c) => crate::wave::Taken {
+                peak: c.peak && c.raw.as_ref().is_none_or(|r| !r.frame.full_rate),
+                points: if !c.peak && c.raw.as_ref().is_some_and(|r| r.frame.envelope) {
+                    now.points
+                } else {
+                    c.point_sampled && !f.envelope && !f.hw_avg
+                },
+                ..now
+            },
+            None => now,
+        };
+        let ti = found.unwrap_or(f.pre as f64);
+        let rec = crate::wave::resample_record(&f, &self.m, 3600, window, t_first, ti, taken);
         // a view read as min/max pairs (zoomed out on a record above `LIVE_READ`: the whole record compressed) after a
         // STOP on a raw record (the final frame of a deep record): the pairs are drawn, the raw record stays the one
         // measured and read out; pairs hold no Mean, RMS or Std dev (A3 of the 2026-11-16 review). A view read raw (far
