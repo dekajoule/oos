@@ -368,8 +368,9 @@ different bytes, or any other byte is there, it refuses and leaves the partition
 written can leave part of the intent beside a complete filesystem. That part is not an exact intent, and the superblock
 leads to the ordinary check. A cut while step 1 itself is written leaves part of an intent without a filesystem, which
 is refused as foreign data on every start until the area is cleared by hand. Every read must return every byte asked
-for. After step 4, the kernel's buffers of the partition are dropped (`blockdev --flushbufs`), and the whole partition
-must then read back as the new filesystem before it is checked and mounted.
+for. After step 4, the kernel's buffers of the partition are dropped (`blockdev --flushbufs`; if that fails, a warning
+says the read-back may come from RAM), and the whole partition must then read back as the new filesystem before it is
+checked and mounted.
 Host-tested with cuts at every write (`tools/tests/test_data_first_format.py`, with a stand-in for `mke2fs`;
 `tools/tests/test_data_journal.py` with e2fsprogs itself); not yet verified on hardware.
 
@@ -386,16 +387,17 @@ for it with `data.journal = on` in `/oos/system.conf` (ADR 0010: off by default 
 before and after, and keep at least 1 MiB free beyond the reserved blocks; otherwise nothing is written. The card then
 gets the sectors that differ, each run of them written with `dd conv=fsync`, and the primary superblock (sectors 2 and
 3, the one that names the journal) last; then the kernel's buffers of the partition are dropped and the whole partition
-must read back as the copy. Whatever fails (a read, a check of the copy, a write, the read-back), the partition is
-checked and mounted as it is then, so `/oos` stays available, and the next start tries again. A cut before the
-superblock is written leaves the old ext2 with a journal inode and bitmap bits it does not use; `e2fsck -p` clears them.
-A cut in the superblock leaves either state, and `e2fsck -p` takes both. `tune2fs` itself never writes to the card. If
-the journal fails on every start, take the line `data.journal = on` out of `/oos/system.conf` (over SSH,
-[network.md](network.md) 7), and the start leaves the partition as it is. Host-tested with e2fsprogs 1.47 on a 16 MiB
-file: the cut replace refused on ext2 and replayed with a journal, a cut in every write of the conversion, a failed
-read, check, write or read-back, and a first format cut under this build and finished by the build before and the other
-way round (`tools/tests/test_data_journal.py`, skipped by name where e2fsprogs is not installed); not yet verified on
-hardware.
+must read back as the copy. Whatever fails (a read, a check of the copy, a write, dropping the buffers, the read-back),
+the partition is checked and mounted as it is then, so `/oos` stays available, and the next start tries again; for a
+partition that had not finished a start, the file `/oos/journal-pending` keeps asking after `/oos/setups` is made, until
+the journal is there. A cut before the superblock is written leaves the old ext2 with a journal inode and bitmap bits it
+does not use; `e2fsck -p` clears them. A cut in the superblock leaves either state, and `e2fsck -p` takes both.
+`tune2fs` itself never writes to the card. If the journal fails on every start, take the line `data.journal = on` out of
+`/oos/system.conf` (over SSH, [network.md](network.md) 7), and the start leaves the partition as it is. Host-tested with
+e2fsprogs 1.47 on a 16 MiB file: the cut replace refused on ext2 and replayed with a journal, a cut in every write of
+the conversion, a failed read, check, write or read-back, and a first format cut under this build and finished by the
+build before and the other way round (`tools/tests/test_data_journal.py`, skipped by name where e2fsprogs is not
+installed); not yet verified on hardware.
 
 Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. This checks for inconsistencies
 even if preen marked the filesystem clean before read-only verification failed on an earlier boot, and replays a

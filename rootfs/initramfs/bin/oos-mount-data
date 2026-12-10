@@ -34,7 +34,9 @@ take_area() {
 read_area() { take_area; case $? in 1) refuse_read "read error" ;; 2) refuse_read "short read" ;; esac; }
 # a read after writes must come from the card, not from the kernel's buffers of the block device
 drop_buffers() {
-	blockdev --flushbufs $P || echo "oos-mount-data: cannot drop the buffers of $P, the read-back may be from RAM"
+	blockdev --flushbufs $P && return 0
+	echo "oos-mount-data: cannot drop the buffers of $P, the read-back may be from RAM"
+	return 1
 }
 unmounted() { echo "oos-mount-data: $1, leaving $P unmounted"; exit 1; }
 
@@ -171,15 +173,23 @@ add_journal() {
 		put "$F" "$first" "$count" || { echo "oos-mount-data: write error, the journal is not complete"; return 1; }
 	done < "$N"
 	put "$F" 2 2 || { echo "oos-mount-data: write error in the superblock"; return 1; }
-	drop_buffers
+	drop_buffers || return 1
 	take_area && cmp -s "$R" "$F" ||
 		{ echo "oos-mount-data: the area with the journal does not read back"; return 1; }
 }
 check_mount
 # $R begins with the superblock as this start found it. An area without /oos/setups has not finished a start: it holds
 # no owner data yet (a first format, or one a cut stopped before its journal), and gets the journal without being asked.
-if ! journaled "$R" && { [ ! -d /oos/setups ] || [ "$(oos-conf data.journal)" = on ]; }; then
-	umount /oos && { add_journal; check_mount; }
+# When that fails, /oos/journal-pending keeps asking after /oos/setups is made below, until the journal is there.
+PENDING=/oos/journal-pending
+fresh=
+{ [ ! -d /oos/setups ] || [ -e $PENDING ]; } && fresh=1
+if journaled "$R"; then
+	rm -f $PENDING
+elif [ -n "$fresh" ] || [ "$(oos-conf data.journal)" = on ]; then
+	added=
+	umount /oos && { add_journal && added=1; check_mount; }
+	if [ -n "$added" ]; then rm -f $PENDING; elif [ -n "$fresh" ]; then touch $PENDING; fi
 fi
 mkdir -p /oos/cal /oos/setups /oos/shots
 echo "oos-mount-data: $P on /oos ($(df -h /oos | tail -1 | awk '{print $4}') free)"

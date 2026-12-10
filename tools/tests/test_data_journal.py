@@ -73,7 +73,7 @@ class Journal(unittest.TestCase):
         fakes["dd"] = DD
         fakes["mount"] = "#!/bin/sh\necho mount >> trace"
         fakes["umount"] = "#!/bin/sh\necho umount >> trace"
-        fakes["blockdev"] = '#!/bin/sh\n[ "$1" = --flushbufs ] && echo flush >> trace'
+        fakes["blockdev"] = '#!/bin/sh\n[ "$1" = --flushbufs ] && echo flush >> trace && [ -z "$FAIL_FLUSH" ]'
         fakes["oos-conf"] = '#!/bin/sh\n[ "$1" = data.journal ] && echo "$DATA_JOURNAL"'
         # FAIL_COPY=N: the N-th check of the copy in RAM finds it damaged
         fakes["e2fsck"] = (f'#!/bin/sh\necho "check $*" >> trace\ncase "$*" in *"$TMPDIR"/*)\n'
@@ -95,8 +95,9 @@ class Journal(unittest.TestCase):
         for old, new in (("P=/dev/mmcblk0p1", "P=card"), ("S=/sys/class/block/mmcblk0p1", "S=sys-block"),
                          ("[ -b $P ]", "[ -f $P ]"), ("/proc/mounts", "mounts"),
                          ("RANDOM_UUID=/proc/sys/kernel/random/uuid", "RANDOM_UUID=uuid"),
-                         ("[ ! -d /oos/setups ]", "[ ! -d oos/setups ]")):
-            if old != "[ ! -d /oos/setups ]" or "/oos/setups ]" in source:
+                         ("[ ! -d /oos/setups ]", "[ ! -d oos/setups ]"),
+                         ("PENDING=/oos/journal-pending", "PENDING=oos/journal-pending")):
+            if old not in ("[ ! -d /oos/setups ]", "PENDING=/oos/journal-pending") or "/oos/setups ]" in source:
                 self.assertIn(old, source)
             source = source.replace(old, new)
         return source
@@ -276,20 +277,36 @@ class Journal(unittest.TestCase):
                  "FAIL_READ=1": "cannot be read whole, no journal added",
                  "FAIL_WRITE=1": "write error, the journal is not complete",
                  f"FAIL_WRITE={last}": "write error in the superblock",
-                 "LOSE=1": "does not read back", f"LOSE={last}": "does not read back"}
+                 "LOSE=1": "does not read back", f"LOSE={last}": "does not read back",
+                 "FAIL_FLUSH=1": "cannot drop the buffers"}
         for case, message in cases.items():
             with self.subTest(case=case):
                 self.ext2(self.root / "card")
                 name, value = case.split("=")
                 result, calls = self.run_mount(DATA_JOURNAL="on", **{name: value})
                 self.assertIn(message, result.stdout)
-                # a lost write after the superblock's leaves either state, as a cut does
-                self.assert_whole(result, journal=None if name == "LOSE" else False)
+                # a lost write, or one the read-back could not see, leaves either state, as a cut does
+                self.assert_whole(result, journal=None if name in ("LOSE", "FAIL_FLUSH") else False)
                 self.assertEqual(calls[-1], "mount", result.stdout)
                 if name in ("FAIL_COPY", "FAIL_READ"):
                     self.assertFalse([c for c in calls if c.startswith("write")], result.stdout)
                 result, _ = self.run_mount(DATA_JOURNAL="on")
                 self.assert_whole(result)
+
+    # A first format whose journal failed keeps asking for it after /oos/setups is made, without the key
+    def test_a_failed_journal_of_a_first_format_is_tried_again_after_the_start_finished(self):
+        self.ext2(self.root / "card")
+        (self.root / "oos/setups").rmdir()
+        result, _ = self.run_mount(FAIL_WRITE="1")
+        self.assert_whole(result, journal=False)
+        self.assertTrue((self.root / "oos/journal-pending").exists())
+        (self.root / "oos/setups").mkdir()
+        result, calls = self.run_mount()
+        self.assert_whole(result)
+        self.assertIn("tune2fs", calls)
+        self.assertFalse((self.root / "oos/journal-pending").exists())
+        result, calls = self.run_mount()
+        self.assertEqual([c for c in calls if not c.startswith("check")], ["mount"], result.stdout)
 
     def test_an_area_with_less_than_1_mib_left_stays_ext2(self):
         self.ext2(self.root / "card", big=13_000_000)
