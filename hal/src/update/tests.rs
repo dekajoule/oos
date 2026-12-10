@@ -716,6 +716,15 @@ fn releases_only_fails_closed_on_an_unreadable_settings_file() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// `update.releases_only` without the data partition: oos-ui keeps the settings in RAM then, and the switch is read
+/// from there, as `oos-conf` reads it.
+// Break it catches: the switch set on the scope while /oos is not mounted, and an install that never sees it.
+#[test]
+fn releases_only_reads_the_settings_in_ram_without_the_data_partition() {
+    assert_eq!(conf_files(true), "/etc/oos/system.conf /oos/system.conf");
+    assert_eq!(conf_files(false), "/etc/oos/system.conf /tmp/oos-system.conf");
+}
+
 /// The first install from the stock system refuses a false release statement before the card is written (ADR 0106).
 #[test]
 fn first_install_refuses_a_false_release_statement() {

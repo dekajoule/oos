@@ -57,12 +57,23 @@ pub fn release_keys() -> Vec<[u8; 32]> {
 }
 
 /// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings, read as `oos-conf`
-/// reads them: the image's defaults, then /oos/system.conf, the last line of the key wins. `OOS_CONF_FILES` names
-/// other files, as for `oos-conf`. Err when a settings file is there but cannot be read: the switch may be on in it,
-/// so the install is refused rather than taken as off (a missing file is the default, off).
+/// reads them (`conf_files`), the last line of the key wins. `OOS_CONF_FILES` names other files, as for `oos-conf`.
+/// Err when a settings file is there but cannot be read: the switch may be on in it, so the install is refused rather
+/// than taken as off (a missing file is the default, off).
 pub fn releases_only() -> Result<bool, String> {
-    let files = std::env::var("OOS_CONF_FILES").unwrap_or_else(|_| "/etc/oos/system.conf /oos/system.conf".into());
+    let files =
+        std::env::var("OOS_CONF_FILES").unwrap_or_else(|_| conf_files(Path::new("/oos/setups").is_dir()).into());
     releases_only_in(&files)
+}
+
+/// The settings files of `oos-conf`: the image's defaults, then the file oos-ui writes (`sysconf::default_path`):
+/// /oos/system.conf with the data partition (`/oos/setups` is a directory), else the settings in RAM.
+fn conf_files(data_partition: bool) -> &'static str {
+    if data_partition {
+        "/etc/oos/system.conf /oos/system.conf"
+    } else {
+        "/etc/oos/system.conf /tmp/oos-system.conf"
+    }
 }
 
 /// `releases_only` with the files named in `files`, separated by blanks.

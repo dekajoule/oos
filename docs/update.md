@@ -320,7 +320,9 @@ page answers with the provenance on its second line, or 409 `REFUSED: <reason>`.
 `update.releases_only = on` in `/oos/system.conf` takes only releases whose statement checks, from the web page and
 the shell; `oos-update install FILE --any-build` installs another signed package in spite of it. The switch is off by
 default and set by hand in a root shell (SSH): no menu, SCPI command or web page writes it. A settings file that is
-there but cannot be read refuses the install (it may hold the switch); a missing one counts as off.
+there but cannot be read refuses the install (it may hold the switch); a missing one counts as off. The files are
+those `oos-conf` reads ([network.md](network.md) 6): without the data partition the settings in RAM,
+`/tmp/oos-system.conf`, instead of `/oos/system.conf`.
 
 Host-tested (the statement's tests in `hal/src/update/release.rs`, `pack` and `verify` in
 `fpgad/tests/update_output.rs`); not yet run on a unit. A package built before the release job signs reads as "not a
