@@ -127,6 +127,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0111](hardware/0111-thread-placement-and-the-xdma-interrupt-routing-are-on-by-default.md) | hardware | thread placement and the xdma interrupt routing are on by default | proposed |
 | [0112](process/0112-a-co-maintainer-passes-owner-like-the-maintainer.md) | process | A co-maintainer named in a repository variable passes `owner` like the maintainer | proposed |
 | [0113](hardware/0113-the-played-window-of-the-live-compression-is-on-by-default.md) | hardware | the played window of the live compression is on by default | proposed |
+| [0114](hardware/0114-the-live-compression-floor-is-3-for-short-records.md) | hardware | the live compression starts at factor 3 for short records | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
