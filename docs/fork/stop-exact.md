@@ -81,6 +81,18 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   empties it, `Ui::clear_display`; settings changed in STOP wait for RUN, so a view read under a new stamp is of the
   same record). Drawing nothing there would flash the screen empty for a pass, and a view already read under the
   stamp is not read again, so a view left and come back to would stay empty.
+  A view read again is of the held acquisition, so it is drawn by the rules of the mode that acquisition was taken
+  in, not by the mode now (`Taken::of` the record of the STOP, as the views of a whole record): a Peak capture below
+  the full rate keeps its min/max pairs after a switch to Normal in STOP, also at fewer than two samples a point; a
+  Normal capture gets no pairs it does not hold after a switch to Peak; a point-sampled capture of the software
+  Average keeps its point samples after a switch to Normal, and a Normal one is not point-sampled after a switch to
+  Average; a view read as an envelope or averaged by the FPGA keeps its pairs. Whether the acquisition ran at the full
+  rate is the record of the STOP's (`Frame::full_rate`), not the channel set now: channels switched on in STOP do
+  not take a Peak capture's pairs, and a view of a Peak acquisition at the full rate holds plain samples although its
+  envelope record counted as Peak. A record read through the compression (an envelope record of the STOP: a deep
+  record in Average, whose raw deep read is for Normal only) does not tell whether it was taken in Average; there the
+  mode now decides the point samples, as before. Before, such a view was built with the live mode's rules. Host
+  only, not yet verified on the unit.
 
 ## Host tests
 
@@ -95,6 +107,19 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   zoomed in (raw window): the screen gate measures that window; RAW and the full-record gate keep the capture;
   out again: the raw frame of the STOP again; RUN restores it if no new trigger arrives. Fails
   without the change: "the view read as pairs: Vavg NaN instead of 0.5".
+- `ui/src/ui/stop_mode_tests.rs` `a_stop_view_read_again_keeps_the_pairs_of_the_mode_it_was_taken_in`: a deep
+  record at 4 ns a sample, stopped, the mode switched, zoomed in to 500 ns/div, the view read again: a Peak capture
+  in Normal stays Peak pairs, a Normal capture in Peak gets none.
+  `a_stop_view_read_again_keeps_the_points_of_the_mode_it_was_taken_in`: the same at 0.4 ns a sample: an Average
+  capture in Normal stays point-sampled, a Normal capture in Average keeps its pairs. Each of the four cases fails
+  with the view built by the live mode ("Normal capture in Peak: peak true, pairs true").
+  `a_stop_view_of_a_full_rate_peak_acquisition_holds_plain_samples`: an envelope record of a full-rate Peak
+  acquisition, the view read again raw, holds no pairs (fails when the record's Peak flag is taken as it is); below
+  the full rate it keeps them; a one-channel Peak capture keeps them after the other channels are switched on in
+  STOP (fails when the full rate is judged by the channel set now).
+  `a_stop_view_of_an_envelope_record_takes_the_points_of_the_mode_now`: an Average capture whose record of the STOP
+  is an envelope, read again raw, is point-sampled in Average and not in Normal (fails when the envelope record's
+  missing point samples are taken as the acquisition's).
 - `ui/src/ui/stop_tests.rs` `clear_in_stop_keeps_the_hardware_held`: started in STOP, not held until the first record;
   held after a Clear in STOP; RUN releases it.
 - `ui/src/ui/stop_tests.rs` `run_after_stop_takes_no_frame_from_before`: a frame queued in STOP (the batch in
