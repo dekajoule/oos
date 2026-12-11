@@ -18,7 +18,9 @@
 //!   GET /update       update state and upload form; POST /update with a signed package (.oosupd) installs it
 //!                     (ui/update.rs: the signature is checked before anything is written)
 //! Unauthenticated: bench LAN only (an update must carry a trusted signature, but the community key is public).
-//! `net.allow` (`netacl`, docs/network.md 6) limits `POST /update` and `/mcp` to the listed address prefixes.
+//!   GET /report.tar   the problem report (docs/report.md): an uncompressed tar, made by the screen
+//! `net.allow` (`netacl`, docs/network.md 6) limits `POST /update`, `/mcp` and `/report.tar` to the listed address
+//! prefixes.
 //! Every reply holds its room in the reply budget of the remote transports (`oos_system::replies`, ADR 0107) until it
 //! is sent; one that does not fit is 503, one larger than a client may hold at all 409.
 
@@ -661,6 +663,8 @@ impl<U: Send + 'static> Http<U> {
         let (status, ctype, body): (&str, &str, Vec<u8>) = match route {
             _ if foreign(&text, route, post) => refused(),
             "/update" | "/mcp" if (post || route == "/mcp") && !peer_ok() => refused(),
+            // the problem report holds what the unit runs and how it is set: only for the allowed prefixes
+            "/report.tar" if !peer_ok() => refused(),
             // a route asked with a method it does not take: 405 with the ones it takes (#205)
             _ if allow.is_some_and(|a| !a.split(", ").any(|m| m == method)) => {
                 ("405 Method Not Allowed", "text/plain", b"method not allowed".to_vec())
@@ -850,6 +854,7 @@ fn methods_of(route: &str) -> Option<&'static str> {
         | "/la.csv"
         | "/ui-state"
         | "/stamp"
+        | "/report.tar"
         | "/lxi/identification" => Some("GET, HEAD"),
         _ => None,
     }

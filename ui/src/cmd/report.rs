@@ -29,6 +29,25 @@ const MODE_KEYS: [&str; 14] = [
     "hdmi",
 ];
 
+/// The note of a report whose screenshot is left out because the screen shows what identifies the unit.
+pub const NO_PICTURE_IDENTITY: &str = "screenshot omitted: the page shows device identity";
+
+/// How long a report gathered for a remote request is taken again (`recent`).
+const REUSE: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The report of `ui` without a picture, for the remote requests (`GET /report.tar`, `:SYSTem:REPort?`): the one
+/// gathered last when that was less than a second before `now`, else a new one. Gathering reads and redacts files in
+/// the frame loop; a client asking again and again costs it one gather a second at most. Nothing in it depends on
+/// what the screen shows: each request decides about its picture itself.
+pub fn recent(ui: &mut Ui, now: std::time::Instant) -> Report {
+    if let Some((_, r)) = ui.reports.last.as_ref().filter(|(t, _)| now.saturating_duration_since(*t) < REUSE) {
+        return r.clone();
+    }
+    let r = gather(ui, None, Path::new("/"));
+    ui.reports.last = Some((now, r.clone()));
+    r
+}
+
 /// The names of the settings, which a log line may quote: the keys of the setup, of `system.conf` as written and as
 /// the defaults have it.
 fn setting_names(setup: &str, conf: Option<&str>, ui: &Ui) -> Vec<String> {
@@ -108,7 +127,7 @@ pub fn gather(ui: &Ui, png: Option<Vec<u8>>, root: &Path) -> Report {
     r.add("crash", "Crash archive", report::crash_lines(root));
     // a picture is not redacted line by line: none while a page or a dialog shows what identifies the unit
     match png {
-        Some(_) if ui.screen_shows_identity() => r.note("screenshot omitted: the page shows device identity"),
+        Some(_) if ui.screen_shows_identity() => r.note(NO_PICTURE_IDENTITY),
         Some(png) => r.png(png),
         None => {}
     }
@@ -171,6 +190,26 @@ mod tests {
         let r = gather(&ui, Some(vec![1, 2, 3]), &root);
         assert!(r.preview().iter().all(|p| p.0 != "Screenshot"));
         assert!(r.text().contains("screenshot omitted: the page shows device identity"));
+    }
+
+    /// `recent` takes the report gathered less than a second before, for any state of the screen, and gathers anew
+    /// after it; what it gathers has no picture and no note about one.
+    #[test]
+    fn a_remote_report_is_gathered_at_most_once_a_second() {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let t0 = std::time::Instant::now();
+        let mut old = Report::new(Default::default(), "0.2.3", 0);
+        old.add("log", "Log", ["first"]);
+        ui.reports.last = Some((t0, old));
+        let first = |r: &Report| r.sections()[0].lines[0] == "first";
+        assert!(first(&recent(&mut ui, t0 + std::time::Duration::from_millis(999))));
+        crate::cmd::run(&mut ui, "menu System");
+        crate::cmd::run(&mut ui, "do Network");
+        assert!(first(&recent(&mut ui, t0 + std::time::Duration::from_millis(999))), "the screen does not count");
+        let r = recent(&mut ui, t0 + REUSE);
+        assert!(!first(&r) && r.sections()[0].key == "software", "gathered anew after a second");
+        assert!(r.preview().iter().all(|p| p.0 != "Screenshot") && !r.text().contains("screenshot omitted"));
+        assert!(ui.reports.last.as_ref().is_some_and(|(t, l)| *t == t0 + REUSE && l.sections()[0].key == "software"));
     }
 
     /// A log line that quotes a setting keeps its name (`ch1.vdiv`, `net.allow`), while a name on a network goes.

@@ -99,8 +99,10 @@ more than it must rather than less:
 The screenshot is taken with the top bar showing no address, whatever System > Network > Show address says. It is left
 out, with a note, while a page that shows what identifies the unit (Network, Remote services, SSH, Bluetooth, Date
 and time: `IDENTITY_PAGES` in `ui/src/ui/report.rs`), a dialog (System info, About, the SSH password, a list) or the
-WLAN keyboard is open. What another page shows is in the picture as it is on the screen; `report.txt` claims the
-absence of private data for its text parts only.
+WLAN keyboard is open. The one of `GET /report.tar` is the frame already drawn, maybe of a state before the screen's
+now: it is left out when that frame or the screen now shows such a page, or Show address is on now or was when the
+frame was drawn ([http.md](http.md#get-reporttar)). What another page shows is in the picture as it is on the screen;
+`report.txt` claims the absence of private data for its text parts only.
 
 Never in the text of a report: serial numbers, MAC and IP addresses, names on the network, WLAN names and keys,
 passwords, SSH keys, licence keys, the time zone, calibration files, `vendor.bin`.

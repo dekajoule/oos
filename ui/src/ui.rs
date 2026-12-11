@@ -102,7 +102,7 @@ mod picture;
 mod reference_decode;
 mod reference_search;
 mod remote;
-mod report;
+pub mod report;
 #[cfg(test)]
 mod session_tests;
 mod setting_items;
@@ -911,6 +911,8 @@ pub struct Ui {
     mask_unit: hwmask::Unit,
     /// what the screen asks of the main loop: a screenshot, the end, commands for the front panel (input.rs)
     pub asks: input::Asks,
+    /// the problem report: what the picture in the main loop's canvas shows, the report gathered last (report.rs)
+    pub reports: report::Reports,
     /// the power key's dialog and what it asked the main loop for (input.rs)
     pub power: input::Power,
     /// closing the card: the drain of the storage owners before Power off or Restart (drain.rs)

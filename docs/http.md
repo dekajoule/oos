@@ -142,7 +142,7 @@ answer larger than a connection may hold). Asking again with the scope as it is 
 | Status | Body | When |
 |---|---|---|
 | 403 | `refused` | a request another site made through a browser (`foreign`, below), on every route |
-| 403 | `refused` | `POST /update` and `/mcp` from a peer outside `net.allow`, when the head is in (body not read) |
+| 403 | `refused` | `POST /update`, `/mcp` and `GET /report.tar` from a peer outside `net.allow`, when the head is in (body not read) |
 | 404 | `not found` | a path that is no route, whatever the method |
 | 405 | `method not allowed` | a route asked with a method it does not take; `Allow` names the ones it takes |
 | 409 | `reply too large for the web remote: use Storage on the scope` | an answer larger than one connection may hold in the reply budget (also when it comes out larger on a sender thread) |
@@ -158,7 +158,8 @@ port differ from `Host`; or when `Sec-Fetch-Site` is `cross-site` or `same-site`
 
 **net.allow** ([network.md](network.md) 6, `ui/system/src/netacl.rs`): without a list this network only, as the firewall
 (link-local and the networks the scope is on); loopback always is. Each request is checked, so a change of Allowed counts
-from the next one. Only `POST /update` and `/mcp` look at it; the firewall of the scope applies to every port.
+from the next one. Only `POST /update`, `/mcp` and `GET /report.tar` look at it; the firewall of the scope applies to
+every port.
 
 ## Routes
 
@@ -268,6 +269,24 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
 - Answer: 200 `text/plain`, the scope's local time as `YYYYMMDD-HHMMSS` for the names of downloads
   (`Ui::file_stamp`); an empty body while the clock was not set in this boot ([network.md](network.md) 3).
 - net.allow: no.
+
+### `GET /report.tar`
+
+- Mark: **experimental**
+- Request: nothing.
+- Answer: 200 `application/x-tar`, the problem report ([report.md](report.md),
+  [ADR 0120](adr/system/0120-a-problem-report-is-a-redacted-bundle-the-scope-never-sends.md)): an uncompressed tar
+  with the folder `oos-report/` (`report.json`, `report.txt`, `screen.png`, `SHA256SUMS`), at most 2 MiB, every line
+  through the one redaction. The report is gathered in the frame loop; the screen is copied there, and the picture is
+  encoded and the tar packed on one of the two sender threads of the large answers. The picture is the frame already
+  drawn (with System > Graphics = GPU the one read back last), not one drawn for the report as the menu's report is,
+  and may be of a state a frame or more before the screen's now. No screenshot, with a note, when that picture or the
+  screen now shows what identifies the unit (a page with addresses or names, a dialog), or when System > Network >
+  Show address was on for that picture or is on now: its top bar may hold the address. A request within a second of
+  the last report gathered for a remote request (this route or `:SYSTem:REPort?`) takes that report again; whether
+  it gets a screenshot is decided for each request, so repeated requests cost the frame loop one gather a second at
+  most. 503 while two large answers are being sent. Nothing is written on the scope.
+- net.allow: yes (403 `refused` outside it): the report says what the scope runs and how it is set.
 
 ### `GET /cmd`
 

@@ -11,6 +11,7 @@
 | HiSLIP | 4880 | the same SCPI interpreter, `TCPIP::<ip>::hislip0::INSTR`; on the scope off by default (**System > Network > Remote services > HiSLIP**, not yet tried on a scope), on a computer always on |
 | LXI identification | 8080 | `/lxi/identification` |
 | MCP | 8080 | `POST /mcp`: tools `scpi` and `screenshot` for AI assistants |
+| Problem report | 8080 | `GET /report.tar`: the [problem report](https://github.com/dekajoule/oos/blob/main/docs/report.md) with serial numbers, addresses, names and keys taken out, only from the Allowed networks; `:SYSTem:REPort?` gives its JSON |
 | SSH | 22 | root shell with the scope's own password or a trusted key, off by default ([below](#ssh)) |
 | mDNS, DNS-SD | 5353 (UDP) | the scope by name, `http://dho924s-123456.local:8080`, and its services for browsing ([below](#ethernet)): the web remote (`_http._tcp`, path `/`), LXI discovery (`_lxi._tcp`, path `/lxi/identification`), the SCPI socket and VXI-11, and HiSLIP while its switch is on; on a computer (`--serve`) HiSLIP instead of VXI-11 |
 

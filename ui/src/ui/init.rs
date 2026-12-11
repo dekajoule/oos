@@ -136,6 +136,7 @@ impl Ui {
             mask_sw: Default::default(),
             mask_unit: Default::default(),
             asks: input::Asks::default(),
+            reports: Default::default(),
         };
         ui.ensure_meas_own();
         ui.relayout();

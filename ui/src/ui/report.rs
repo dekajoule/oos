@@ -12,6 +12,33 @@ use super::*;
 /// key, the time server. `the_pages_that_show_identity_are_listed` finds a page that shows them and is not here.
 const IDENTITY_PAGES: [MenuId; 5] = [MenuId::Network, MenuId::Remote, MenuId::Ssh, MenuId::Bluetooth, MenuId::Time];
 
+/// What a picture of the screen may show that the redaction of the report's lines does not reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Shown {
+    /// a page or a dialog that shows what identifies the unit (`Ui::screen_shows_identity`)
+    pub identity: bool,
+    /// the address in the top bar: System > Network > Show address was on
+    pub addr: bool,
+}
+
+impl Shown {
+    /// What either picture may show.
+    pub fn or(self, o: Shown) -> Shown {
+        Shown { identity: self.identity || o.identity, addr: self.addr || o.addr }
+    }
+}
+
+/// The problem report on the screen's side of the remote services: what the picture in the canvas they read shows,
+/// and the report gathered last, for `cmd::report::recent`.
+#[derive(Default)]
+pub struct Reports {
+    /// what the picture in the canvas of the main loop shows: set where a frame's picture lands in it (`Ui::render`,
+    /// on the GPU its read-back in main.rs), which may be some steps before the state of the screen now
+    pub canvas: Shown,
+    /// the report without a picture gathered last, and when
+    pub last: Option<(std::time::Instant, crate::report::Report)>,
+}
+
 /// Reports kept on the card at most, and their bytes in all: the oldest go first, never the one just saved.
 pub(super) const KEEP_MAX: usize = 5;
 pub(super) const KEEP_BYTES: u64 = 8 << 20;
@@ -249,6 +276,11 @@ fn rotate(dir: &std::path::Path, new: &std::path::Path) {
 }
 
 impl Ui {
+    /// What a picture drawn of the screen as it is now may show.
+    pub fn shown(&self) -> Shown {
+        Shown { identity: self.screen_shows_identity(), addr: self.sys.show_addr }
+    }
+
     /// The screen may show what identifies the unit: one of `IDENTITY_PAGES` is open, or a dialog (System info, About,
     /// the SSH password, a list) or the WLAN keyboard. A report then leaves its screenshot out.
     pub fn screen_shows_identity(&self) -> bool {

@@ -158,6 +158,8 @@ scpi $S/scpi-answers.txt :SYSTem:PIPeline:COUNt?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:PICTures?
 scpi $S/scpi-answers.txt :SYSTem:GRAPhics?
 scpi $S/scpi-answers.txt :SYSTem:CARD?
+# :SYSTem:REPort? is not asked: its answer holds the hour, the uptime and times of the computer (its test is
+# report_tests in ui/src/scpi/system.rs)
 scpi $S/scpi-answers.txt :SYSTem:AOUTput?
 scpi $S/scpi-answers.txt :DEBug:SLOTs?
 scpi $S/scpi-answers.txt :SYSTem:DEBug:UART?

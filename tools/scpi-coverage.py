@@ -63,6 +63,7 @@ NOT_ASKED = {
     ":LA:PREamble?": "an LA record exists only on the hardware source; the demo source answers -230",
     ":LA:DATA?": "an LA record exists only on the hardware source; the demo source answers -230",
     ":SYSTem:STATe?": "its answer holds times measured on the computer, which differ from run to run",
+    ":SYSTem:REPort?": "its answer holds the hour, the uptime and times measured on the computer",
 }
 
 # The expressions scpi.rs passes to kw() that hold a node of the header. Not counted: `a`, `arg`, `s`, `item`, `first`,
