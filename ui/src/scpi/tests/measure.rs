@@ -637,9 +637,9 @@ mod fence {
         }
     }
 
-    /// A raw record waiting behind a busy background worker must not be replaced by the next pair picture.
-    #[test]
-    fn live_pair_measurement_rows_keep_the_waiting_raw_record() {
+    /// A running session as `stepped`, Mean and RMS of CH1 in the background, measured once on a raw capture of
+    /// 0.25 V and the worker then busy: the session, the queue and the settings stamp.
+    fn busy_after_raw() -> (Ui, crate::board::HwShared, u64) {
         let (_, mut ui, _, shared) = stepped();
         ui.m.meas = vec![(Meas::Vavg, WaveId::Ch(0)), (Meas::Vrms, WaveId::Ch(0))];
         ui.measure_in_background();
@@ -648,26 +648,89 @@ mod fence {
         shared.lock().unwrap().queue.push_back(capture(1, false, 0.25, stamp));
         ui.step(0.05);
         ui.meas_settle_background();
-        let expected = ui.measurement_row_values_for_test();
-        assert_eq!(expected.len(), 2);
-        assert!(expected.iter().all(|v| v.is_finite()));
+        let rows = ui.measurement_row_values_for_test();
+        assert!(rows.len() == 2 && rows.iter().all(|v| v.is_finite()), "{rows:?}");
+        assert_eq!(rows[1], 0.25);
         ui.meas_worker_busy_for_test(true);
-        shared.lock().unwrap().queue.push_back(capture(2, false, 0.5, stamp));
-        ui.step(0.05);
-        shared.lock().unwrap().queue.push_back(capture(3, true, 0.4, stamp));
-        ui.step(0.05);
+        (ui, shared, stamp)
+    }
+
+    /// Break it catches: with the live compression, a raw record shown while the background worker is busy replaced
+    /// as the newest by the next pair picture before the worker is free (Mean and RMS then stayed at the raw record
+    /// before; a pair record measured showed `----`). Raw, pair, raw while busy, pair: the waiting raw record is
+    /// measured, and the pair pictures after it keep its values.
+    #[test]
+    fn live_pair_measurement_rows_keep_the_waiting_raw_record() {
+        let (mut ui, shared, stamp) = busy_after_raw();
+        for (seq, pairs, amplitude) in [(2, true, 0.4), (3, false, 0.5), (4, true, 0.4)] {
+            shared.lock().unwrap().queue.push_back(capture(seq, pairs, amplitude, stamp));
+            ui.step(0.05);
+        }
         ui.meas_worker_busy_for_test(false);
         ui.meas_settle_background();
-        assert_eq!(ui.meas_shown_frame(), Some((3, true)));
+        assert_eq!(ui.meas_shown_frame(), Some((4, true)));
         let raw = ui.measurement_row_values_for_test();
         assert!(raw[0].is_finite() && raw[0].abs() < 0.002, "Mean: {raw:?}");
-        assert_eq!(raw[1], 0.5, "RMS of the waiting raw record, not the preceding raw or pair");
-        for seq in 4..7 {
+        assert_eq!(raw[1], 0.5, "RMS of the waiting raw record, not the raw one before or a pair");
+        for seq in 5..8 {
             shared.lock().unwrap().queue.push_back(capture(seq, true, 0.4, stamp));
             ui.step(0.05);
             ui.meas_settle_background();
             assert_eq!(ui.measurement_row_values_for_test(), raw);
         }
+        crate::deepmeas::force(None);
+    }
+
+    /// Break it catches: the live compression's raw record and a newer pair frame in one step (two batches since the
+    /// last step): the raw one never became the record shown, and the worker measured nothing new.
+    #[test]
+    fn a_raw_record_behind_a_pair_frame_in_one_step_is_measured() {
+        let (mut ui, shared, stamp) = busy_after_raw();
+        shared.lock().unwrap().queue.push_back(capture(2, true, 0.4, stamp));
+        ui.step(0.05);
+        {
+            let mut g = shared.lock().unwrap();
+            g.queue.push_back(capture(3, false, 0.5, stamp));
+            g.queue.push_back(capture(4, true, 0.4, stamp));
+        }
+        ui.step(0.05);
+        assert_eq!(ui.meas_shown_frame(), Some((4, true)));
+        ui.meas_worker_busy_for_test(false);
+        ui.meas_settle_background();
+        assert_eq!(ui.measurement_row_values_for_test()[1], 0.5, "RMS of the raw record behind the pair frame");
+        crate::deepmeas::force(None);
+    }
+
+    /// Break it catches: a raw record kept for the busy worker (a copy each) in a view where no pair frame comes, as
+    /// when the compression is allowed but its factor is 1: there every record is raw and the newest is measured.
+    #[test]
+    fn raw_records_without_pairs_are_not_kept_for_the_worker() {
+        let (mut ui, shared, stamp) = busy_after_raw();
+        for seq in 2..5 {
+            shared.lock().unwrap().queue.push_back(capture(seq, false, 0.5, stamp));
+            ui.step(0.05);
+            assert_eq!(ui.meas_pending_for_test(), None, "frame {seq}");
+        }
+        ui.meas_worker_busy_for_test(false);
+        ui.meas_settle_background();
+        assert_eq!(ui.measurement_row_values_for_test()[1], 0.5);
+        crate::deepmeas::force(None);
+    }
+
+    /// Break it catches: the worker, free again, measuring the newest record when that is a pair record (Mean and RMS
+    /// `----`): here the raw record before it was not kept, as no pair frame had come yet.
+    #[test]
+    fn the_worker_never_measures_a_pair_record() {
+        let (mut ui, shared, stamp) = busy_after_raw();
+        for (seq, pairs) in [(2, false), (3, true)] {
+            shared.lock().unwrap().queue.push_back(capture(seq, pairs, 0.5, stamp));
+            ui.step(0.05);
+        }
+        ui.meas_worker_busy_for_test(false);
+        ui.meas_settle_background();
+        assert_eq!(ui.meas_shown_frame(), Some((3, true)));
+        let rows = ui.measurement_row_values_for_test();
+        assert!(rows[0].is_finite() && rows[0].abs() < 0.002 && rows[1] == 0.25, "the raw record before: {rows:?}");
         crate::deepmeas::force(None);
     }
 

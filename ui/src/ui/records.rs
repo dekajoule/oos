@@ -490,16 +490,16 @@ impl Ui {
         }
     }
 
-    /// Raw reads can be replaced by held pairs before the background worker is ready.
-    /// Live compression rereads raw every RAW_PERIOD; only clone when the worker is busy.
-    pub(super) fn retain_raw_for_measurement(&self, frame: Option<&crate::board::Frame>) -> bool {
-        use crate::board::policy::compress;
+    /// Whether the raw record shown is kept for the background worker (`meas_bg.pending`): held pairs can replace it
+    /// as the newest before the worker is free. A raw deep read always; the live compression's raw read (at most one
+    /// per `RAW_PERIOD`) only while the compression runs (`live_pairs`: pairs came) and the worker is busy, so no
+    /// record is copied in a view whose frames are all raw.
+    pub(super) fn retain_raw_for_measurement(&self, frame: Option<&crate::board::Frame>, live_pairs: bool) -> bool {
         let raw_deep = frame.is_some_and(crate::deepmeas::deep_raw_frame) && crate::deepmeas::want(&self.m).is_some();
         raw_deep
             || (self.m.run == RunState::Run
-                && compress::enabled()
-                && compress::allowed(&self.m)
-                && frame.is_some_and(|f| !f.envelope && !f.roll && !f.scan && f.acq.1 <= compress::MAX_DEPTH as usize)
+                && live_pairs
+                && frame.is_some_and(crate::compress::live_raw)
                 && self.meas_bg.worker.as_ref().is_some_and(|w| w.busy))
     }
 
@@ -511,6 +511,11 @@ impl Ui {
     #[cfg(test)]
     pub(crate) fn measurement_row_values_for_test(&self) -> Vec<f64> {
         self.meas_rows().iter().map(|row| row.v).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meas_pending_for_test(&self) -> Option<u64> {
+        self.meas_bg.pending.as_ref().and_then(|p| p.0.raw.as_ref()).map(|r| r.frame.seq)
     }
 
     /// From now on the measurements of new records are made in the background (the frame loop on the unit).

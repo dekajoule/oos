@@ -229,7 +229,10 @@ us/div (unitlab round 2). A raw read once per 200 ms adds a few reads a second.
 
 Between two raw records the newest record is of pairs. While running the UI does not measure those
 (`compress::hold`): the measurement shown stays that of the last raw record, so every value belongs to one record and
-the statistics count each raw record once; measurements update up to 5 times a second. STOP on a pair record asks the
+the statistics count each raw record once; measurements update up to 5 times a second. A raw record that comes while
+the background worker is busy, or behind a newer pair frame in the same step, is kept for the worker
+(`meas_bg.pending`), so a pair record never takes its place; only while pair frames come, so a view whose frames are
+all raw (compression allowed, factor 1) copies no record. STOP on a pair record asks the
 thread for the final frame raw (docs/fork/stop-exact.md: `final_replay` reads the whole newest frame of the last batch
 raw), so the record left on screen is raw; views read again as pairs after it are drawn while that raw record stays
 the one measured. Batches of the live compression are not armed ahead (`acq.prearm`), so that

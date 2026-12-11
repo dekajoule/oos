@@ -309,6 +309,9 @@ struct StepTake {
     renew: Renew,
     deep_raw: bool,
     raw_rec: Option<Record>,
+    /// a live-compression pair frame was shown before this step or came in it: the compression runs, and a raw frame
+    /// is its batch's raw read (compress.rs)
+    live_pairs: bool,
     /// the deposit workers held a batch they had not handed on when the step looked (`Pipe::busy`, before the merge)
     late: bool,
     /// records the screen took for its readers only, not in `got`: the deposit workers draw them with their batch and
@@ -681,6 +684,10 @@ impl Ui {
             renew,
             deep_raw: crate::deepmeas::want(&self.m).is_some(),
             raw_rec: None,
+            live_pairs: self.last[0]
+                .as_ref()
+                .and_then(|r| r.raw.as_ref())
+                .is_some_and(|r| crate::compress::live(&r.frame)),
             late: false,
             latency: None,
             target: None,
@@ -752,6 +759,11 @@ impl Ui {
         let average = self.m.acq == AcqMode::Average;
         if let Some(f) = frames.iter().rev().find(|f| !average && take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
             take.raw_rec = Some(crate::wave::hw_record(&self.m, f.clone()));
+        }
+        // the live compression's raw read with a newer frame behind it: the record to measure (`step_measure`)
+        take.live_pairs |= frames.iter().any(crate::compress::live);
+        if let Some(f) = frames.iter().rev().find(|f| !average && take.live_pairs && crate::compress::live_raw(f)) {
+            take.raw_rec = take.raw_rec.take().or_else(|| Some(crate::wave::hw_record(&self.m, f.clone())));
         }
         let frames = Self::own_frames(take, frames);
         if average {
@@ -1220,7 +1232,7 @@ impl Ui {
                 self.meas_bg.want_epoch = self.statistics_epoch();
                 // Keep a raw record that held pairs can replace before the worker is free.
                 self.meas_bg.pending = self
-                    .retain_raw_for_measurement(shown)
+                    .retain_raw_for_measurement(shown, take.live_pairs)
                     .then(|| (self.last[0].clone().expect("raw record"), self.statistics_epoch()));
             } else {
                 self.measure_last();
@@ -1929,6 +1941,7 @@ mod rate_tests {
                 renew: Renew::Keep,
                 deep_raw: false,
                 raw_rec: None,
+                live_pairs: false,
                 late: false,
                 latency: None,
                 target: None,
@@ -1952,6 +1965,7 @@ mod rate_tests {
             renew: Renew::Keep,
             deep_raw: false,
             raw_rec: None,
+            live_pairs: false,
             late,
             latency: None,
             target: None,
@@ -1989,6 +2003,7 @@ mod rate_tests {
             renew,
             deep_raw: false,
             raw_rec: None,
+            live_pairs: false,
             late,
             latency: None,
             target: None,
@@ -2026,6 +2041,7 @@ mod rate_tests {
             renew: Renew::Keep,
             deep_raw: false,
             raw_rec: None,
+            live_pairs: false,
             late: false,
             latency: None,
             target: None,
