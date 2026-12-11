@@ -22,9 +22,9 @@ const FILE_ENDS: [&str; 36] = [
     "dtb", "auto", "lock", "ctl",
 ];
 /// The first word of a setting of `system.conf`, which a log line quotes (`pacing.clock`).
-const KEY_GROUPS: [&str; 21] = [
+const KEY_GROUPS: [&str; 22] = [
     "acq", "adc", "afg", "analysis", "autoset", "boot", "cal", "data", "decoders", "dvm", "features", "graphics",
-    "greeting", "pacing", "perf", "remote", "trig", "update", "usb", "xdma", "zone",
+    "greeting", "pacing", "perf", "remote", "trig", "ui", "update", "usb", "xdma", "zone",
 ];
 /// The regions of the time zone names (`Europe/Berlin`): a zone says where a scope is.
 const TZ_REGIONS: [&str; 11] = [
@@ -44,6 +44,9 @@ const TZ_REGIONS: [&str; 11] = [
 #[derive(Clone, Debug, Default)]
 pub struct Redact {
     known: Vec<String>,
+    /// the names of settings, in lower case: a log line quotes them (`ch1.vdiv`, `net.allow`), they are no names on a
+    /// network
+    settings: Vec<String>,
 }
 
 impl Redact {
@@ -56,7 +59,14 @@ impl Redact {
         // longest first, so a word that holds another goes as a whole
         known.sort_by_key(|w| std::cmp::Reverse(w.len()));
         known.dedup();
-        Redact { known }
+        Redact { known, settings: Vec::new() }
+    }
+
+    /// The names of the settings of `system.conf` and of the setup (their keys, as the caller reads them from the
+    /// files and the tables): they stay where a line quotes them.
+    pub fn settings<I: IntoIterator<Item = String>>(mut self, names: I) -> Redact {
+        self.settings.extend(names.into_iter().map(|n| n.trim().to_ascii_lowercase()).filter(|n| n.contains('.')));
+        self
     }
 
     /// One line, redacted; control characters become spaces.
@@ -65,8 +75,10 @@ impl Redact {
         for w in &self.known {
             s = replace_ci(&s, w, REMOVED, w.chars().count() < 4);
         }
-        let s = mask(&s, |b, i| ipv6_at(b, i).or_else(|| mac_at(b, i)).or_else(|| ipv4_at(b, i)));
-        let s = mask(&s, |b, i| name_at(b, i).or_else(|| zone_at(b, i)));
+        let s = mask(&s, |b, i| {
+            userinfo_at(b, i).or_else(|| ipv6_at(b, i)).or_else(|| mac_at(b, i)).or_else(|| ipv4_at(b, i))
+        });
+        let s = mask(&s, |b, i| name_at(b, i, &self.settings).or_else(|| zone_at(b, i)));
         words(&s)
     }
 
@@ -210,30 +222,45 @@ fn mac_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
     done(at - i)
 }
 
-/// IPv4 where a number starts (no digit or dot before it), also glued to a word (`lease198.51.100.7`), with no digit
-/// after it. A private range keeps its first two numbers (`192.168.x.x`), any other address becomes `x.x.x.x`.
+/// The user and password of a URL (`smb://name@host`, `ftp://user:pw@host`): after `://`, up to the `@`.
+fn userinfo_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
+    if !b[i..].starts_with(b"://") {
+        return None;
+    }
+    let n = b[i + 3..].iter().take(256).take_while(|c| !b"/@ \t\"'<>".contains(c)).count();
+    (n > 0 && b.get(i + 3 + n) == Some(&b'@')).then(|| (3, n, REMOVED.into()))
+}
+
+/// IPv4 where a number starts (no digit or dot before it), also glued to a word (`lease198.51.100.7`) or with dashes
+/// (`ip-198-51-100-7`), with no digit after it. A number with a leading zero is no part of an address
+/// (`00.01.03.00` is a version). A private range keeps its first two numbers (`192.168.x.x`), any other address
+/// becomes `x.x.x.x`.
 fn ipv4_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
     if !b[i].is_ascii_digit() || (i > 0 && (b[i - 1].is_ascii_digit() || b[i - 1] == b'.')) {
         return None;
     }
     let mut o = [0u32; 4];
     let mut at = i;
+    let mut sep = b'.';
     for (k, x) in o.iter_mut().enumerate() {
+        if k == 1 && b.get(at) == Some(&b'-') {
+            sep = b'-';
+        }
         if k > 0 {
-            if b.get(at) != Some(&b'.') {
+            if b.get(at) != Some(&sep) {
                 return None;
             }
             at += 1;
         }
         let n = (at..b.len().min(at + 4)).take_while(|&p| b[p].is_ascii_digit()).count();
-        if !(1..=3).contains(&n) {
+        if !(1..=3).contains(&n) || (n > 1 && b[at] == b'0') {
             return None;
         }
         *x = std::str::from_utf8(&b[at..at + n]).ok()?.parse().ok()?;
         at += n;
     }
     let more = |k: usize| b.get(k).is_some_and(u8::is_ascii_digit);
-    if o.iter().any(|&x| x > 255) || (b.get(at) == Some(&b'.') && more(at + 1)) {
+    if o.iter().any(|&x| x > 255) || (b.get(at) == Some(&sep) && more(at + 1)) {
         return None;
     }
     let private =
@@ -243,8 +270,9 @@ fn ipv4_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
 }
 
 /// A name on a network: labels of letters, digits and `-` between dots, the last of two letters or more, not a file
-/// or device name (`oos-ui.log`, `fe330000.mmc`), not a setting (`pacing.clock`), not one of `PUBLIC_NAMES`.
-fn name_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
+/// or device name (`oos-ui.log`, `fe330000.mmc`), not a setting (`settings`, or one of `KEY_GROUPS`), not one of
+/// `PUBLIC_NAMES`.
+fn name_at(b: &[u8], i: usize, settings: &[String]) -> Option<(usize, usize, String)> {
     // a byte of a character that is not ASCII is part of a label too (`münchen.local`)
     let label = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c >= 0x80;
     if !label(b[i]) || (i > 0 && (label(b[i - 1]) || b[i - 1] == b'.')) {
@@ -271,6 +299,7 @@ fn name_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
         || device
         || FILE_ENDS.contains(tld)
         || KEY_GROUPS.contains(&v[0])
+        || settings.contains(&n)
         || PUBLIC_NAMES.iter().any(|p| n == *p || n.ends_with(&format!(".{}", p)))
     {
         return None;

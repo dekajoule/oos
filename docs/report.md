@@ -76,12 +76,15 @@ more than it must rather than less:
    `x.x.x.x`, a port stays; IPv6 becomes `x:x::x` (not when a letter follows: `board::dho` is a path of Rust); MAC
    addresses, six groups of one or two hex digits between `:` or `-` or three of four between dots, become
    `xx:xx:xx:xx:xx:xx`.
+   IPv4 with dashes (`ip-198-51-100-7`) is masked too; a number with a leading zero is no part of an address
+   (`00.01.03.00` is a version). The user and password of a URL (`smb://name@host`) become `<removed>`.
 3. Names on a network: labels of letters (also not ASCII), digits and `-` between dots whose last label has two
-   letters or more (`time.home.lan`, `scope.local`) become `<removed>`, except file and device names (an ending such as `.log`,
-   `.json`, `.conf`, `.tar`, `.new`, or a first label of 6 or more hex digits as in `fe330000.mmc`), a setting quoted
-   in the log (`pacing.clock`), and the public names `github.com`, `githubusercontent.com`, `github.io`,
-   `pool.ntp.org`. Versions (`0.3.0`, `v0.3.0-rc.1`) and builds (`20261210-170016`) end in a number and stay.
-   Time zone names (`Europe/Berlin`) become `<removed>`.
+   letters or more (`time.home.lan`, `scope.local`) become `<removed>`, except file and device names (an ending such
+   as `.log`, `.json`, `.conf`, `.tar`, `.new`, or a first label of 6 or more hex digits as in `fe330000.mmc`), a
+   setting quoted in the log (a key of the setup or of `system.conf` such as `net.allow` or `ch1.vdiv`, or of a group
+   such as `pacing.`), and the public names `github.com`, `githubusercontent.com`, `github.io`, `pool.ntp.org`.
+   Versions (`0.3.0`, `v0.3.0-rc.1`) and builds (`20261210-170016`) end in a number and stay. Time zone names
+   (`Europe/Berlin`) become `<removed>`.
 4. Words: a run of 24 or more base64 characters (with `+`, `/`, `-`, `_`) holding capitals, small letters and a digit (a
    key); a word of capitals and digits shaped like a serial number (8 or more, at least 2 capitals and 4 digits);
    12 hex digits (a MAC address without separators); 16 or more letters and digits with both (a hash, a token, a
