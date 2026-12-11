@@ -622,6 +622,99 @@ fn input_history_key_repeat() {
     assert_eq!(ui.history.pos, Some(last - 1));
 }
 
+/// A held history key stops repeating for good when the scope runs, the power menu opens, another key is pressed or
+/// the first record is reached, even when the cause is gone again while the key is still held.
+#[test]
+fn a_held_history_key_stops_for_good() {
+    use super::*;
+    let mut ui = crate::ui::testkit::demo_ui();
+    ui.m.segments = 12;
+    for _ in 0..20 {
+        ui.step(0.033);
+    }
+    ui.key(key::NAV_PLAY);
+    let last = ui.history.pos.unwrap();
+    // held for 2 s with the cause gone again after 0.1 s: no step after the one at the press
+    let held_through = |ui: &mut Ui, cause: fn(&mut Ui), undo: fn(&mut Ui)| {
+        let at = ui.history.pos.unwrap();
+        ui.panel_key(key::NAV_BACK);
+        assert_eq!(ui.history.pos, Some(at - 1));
+        ui.now += 0.1;
+        cause(ui);
+        ui.ch_hold_poll();
+        undo(ui);
+        for _ in 0..20 {
+            ui.now += 0.1;
+            ui.ch_hold_poll();
+        }
+        assert_eq!(ui.history.pos, Some(at - 1));
+        ui.panel_key(0);
+    };
+    held_through(&mut ui, |u| u.m.run = RunState::Run, |u| u.m.run = RunState::Stop);
+    held_through(&mut ui, |u| u.power.open = true, |u| u.power.open = false);
+    held_through(&mut ui, |u| u.panel_key(key::CH1), |u| u.panel_key(0));
+    assert_eq!(ui.history.pos, Some(last - 3));
+    // at the first record: a step by `key` afterwards is not followed by the held key
+    ui.panel_key(key::NAV_BACK);
+    for _ in 0..100 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(0));
+    ui.key(key::NAV_FWD);
+    for _ in 0..20 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(1), "the repeat ended at the first record");
+}
+
+/// Hardware segments: a held history key asks the thread for one segment after the other, after the same delay, and
+/// asks for none past either end.
+#[test]
+fn a_held_history_key_steps_through_hardware_segments() {
+    use super::*;
+    use crate::board::SegPhase;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x as f64 - 1e-7).abs() < 1e-10).unwrap();
+    (ui.m.segments, ui.m.seg_hw, ui.m.seg_ivl) = (5, true, 1e-3);
+    ui.m.run = RunState::Run;
+    ui.step(0.02);
+    {
+        let mut g = shared.lock().unwrap();
+        (g.seg.done_run, g.seg.phase, g.seg.total, g.seg.recorded, g.seg.read) = (1, SegPhase::Done, 5, 5, 5);
+        g.seg.times = (0..5).map(|k| Some(k as f64 * 10e-6)).collect();
+    }
+    ui.step(0.02);
+    assert_eq!(ui.m.run, RunState::Stop);
+    let want = || shared.lock().unwrap().seg.want.take();
+    ui.panel_key(key::NAV_BACK);
+    assert_eq!((ui.seg.pos, want()), (Some(3), Some(3)));
+    ui.now += LONG_PRESS / 2.0;
+    ui.ch_hold_poll();
+    assert_eq!(want(), None, "no repeat before the delay");
+    ui.now += LONG_PRESS / 2.0 + 0.001;
+    ui.ch_hold_poll();
+    assert_eq!((ui.seg.pos, want()), (Some(2), Some(2)));
+    let mut asked = Vec::new();
+    for _ in 0..30 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+        asked.extend(want());
+    }
+    assert_eq!((ui.seg.pos, asked), (Some(0), vec![1, 0]), "the first segment is asked for once");
+    ui.panel_key(0);
+    ui.panel_key(key::NAV_FWD);
+    let mut asked: Vec<u32> = want().into_iter().collect();
+    for _ in 0..30 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+        asked.extend(want());
+    }
+    assert_eq!((ui.seg.pos, asked), (Some(4), vec![1, 2, 3, 4]), "the last segment is asked for once");
+}
+
 /// Every front-panel key function is in the start menu, and every menu is reachable by its key and by touch.
 #[test]
 fn start_menu_and_keys_reach_everything() {
