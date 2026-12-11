@@ -557,6 +557,71 @@ fn a_long_press_of_a_channel_key_switches_ac_dc() {
     assert!(ui.menu_open && ui.menu == MenuId::Channel(0) && ui.m.ch[0].coupling == Coupling::Ac);
 }
 
+/// History navigation repeats only while held, using the UI clock.
+#[test]
+fn input_history_key_repeat() {
+    use super::*;
+    let mut ui = crate::ui::testkit::demo_ui();
+    ui.m.segments = 12;
+    for _ in 0..20 {
+        ui.step(0.033);
+    }
+    ui.key(key::NAV_PLAY);
+    let last = ui.history.pos.unwrap();
+    assert_eq!(last, 11);
+    ui.panel_key(key::NAV_BACK);
+    assert_eq!(ui.history.pos, Some(last - 1));
+    ui.now += LONG_PRESS / 2.0;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 1));
+    ui.panel_key(0);
+    ui.now += LONG_PRESS;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 1));
+
+    ui.panel_key(key::NAV_BACK);
+    assert_eq!(ui.history.pos, Some(last - 2));
+    ui.now += LONG_PRESS + 0.001;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 3));
+    ui.now += 0.1;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 3));
+    ui.now += 0.2;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 4));
+    ui.now += 0.31;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 5));
+    ui.now += 0.11;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 6), "faster after a longer hold");
+    ui.panel_key(0);
+    ui.now += 1.0;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 6), "release stops repetition");
+    ui.panel_key(key::NAV_BACK);
+    for _ in 0..40 {
+        ui.now += 0.11;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(0));
+    ui.panel_key(0);
+    ui.panel_key(key::NAV_FWD);
+    assert_eq!(ui.history.pos, Some(1));
+    for _ in 0..100 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(last));
+    ui.panel_key(0);
+    ui.panel_key(key::NAV_BACK);
+    ui.panel_key(0);
+    ui.now += 2.0;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 1));
+}
+
 /// Every front-panel key function is in the start menu, and every menu is reachable by its key and by touch.
 #[test]
 fn start_menu_and_keys_reach_everything() {
