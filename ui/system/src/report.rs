@@ -200,7 +200,9 @@ impl Report {
     /// The tar `<stem>.tar` with the folder `<stem>/`: `report.json`, `report.txt`, `screen.png`, `SHA256SUMS`. When
     /// it would be larger than `MAX_BYTES`, without the screenshot.
     pub fn bundle(&self, stem: &str) -> Bundle {
-        // one plain folder: no `/`, no `.` or `..`, no name that starts with a dot
+        // one plain folder, redacted like a line (a name may carry a serial number): no `/`, no `.` or `..`, no name
+        // that starts with a dot
+        let stem = self.redact.line(stem);
         let stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(60).collect();
         let stem = match stem.trim_start_matches('.') {
             "" => "oos-report",

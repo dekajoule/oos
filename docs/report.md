@@ -14,8 +14,8 @@ keeps it; it never sends it anywhere. Host-tested; not yet verified on hardware.
 
 ## The file
 
-An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (letters, digits, `-`, `_` and `.`, never
-starting with a dot; `oos-report` when nothing is left):
+An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (redacted like a line, then letters, digits,
+`-`, `_` and `.`, never starting with a dot; `oos-report` when nothing is left):
 
 | File | What |
 |---|---|
@@ -59,22 +59,23 @@ many were left out. Every file has the hour of the report as its time.
 Every line passes one function (`Redact` in `ui/system/src/report/redact.rs`) on its way into the report; it removes
 more than it must rather than less:
 
-1. The private words of this unit, wherever they stand and in any case: its serial number, its MAC addresses (also
-   with dashes and without separators), its name on the network and its host name, its addresses, the names of the
-   WLAN networks it knows or sees, the SSH password, the time server and the time zone (set or from DHCP). Each
-   becomes `<removed>`.
+1. The private words of this unit, wherever they stand and in any case (also of letters that are not ASCII): its
+   serial number, its MAC addresses (also with dashes and without separators), its name on the network and its host
+   name, its addresses, the names of the WLAN networks it knows or sees, the SSH password, the time server and the
+   time zone (set or from DHCP). Each becomes `<removed>`. A word of 2 or 3 characters goes only where it stands as a
+   word of its own; a single character is not taken.
 2. Addresses, also glued to a word (`lease198.51.100.7`, `ip_...`): IPv4 in a private range (`10.`, `172.16.` to
    `172.31.`, `192.168.`, `169.254.`, `127.`, `0.`) keeps its first two numbers (`192.168.x.x`), any other becomes
    `x.x.x.x`, a port stays; IPv6 becomes `x:x::x` (not when a letter follows: `board::dho` is a path of Rust); MAC
    addresses, six groups of one or two hex digits between `:` or `-` or three of four between dots, become
    `xx:xx:xx:xx:xx:xx`.
-3. Names on a network: labels of letters, digits and `-` between dots whose last label has two letters or more
-   (`time.home.lan`, `scope.local`) become `<removed>`, except file and device names (an ending such as `.log`,
+3. Names on a network: labels of letters (also not ASCII), digits and `-` between dots whose last label has two
+   letters or more (`time.home.lan`, `scope.local`) become `<removed>`, except file and device names (an ending such as `.log`,
    `.json`, `.conf`, `.tar`, `.new`, or a first label of 6 or more hex digits as in `fe330000.mmc`), a setting quoted
    in the log (`pacing.clock`), and the public names `github.com`, `githubusercontent.com`, `github.io`,
    `pool.ntp.org`. Versions (`0.3.0`, `v0.3.0-rc.1`) and builds (`20261210-170016`) end in a number and stay.
    Time zone names (`Europe/Berlin`) become `<removed>`.
-4. Words: a run of 24 or more base64 characters (with `/` and `+`) holding capitals, small letters and a digit (a
+4. Words: a run of 24 or more base64 characters (with `+`, `/`, `-`, `_`) holding capitals, small letters and a digit (a
    key); a word of capitals and digits shaped like a serial number (8 or more, at least 2 capitals and 4 digits);
    12 hex digits (a MAC address without separators); 16 or more letters and digits with both (a hash, a token, a
    password). Each becomes `<removed>`.

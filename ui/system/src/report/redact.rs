@@ -48,10 +48,11 @@ pub struct Redact {
 
 impl Redact {
     /// With the private words of this unit: its serial number, MAC address, names, addresses, WLAN names, the time
-    /// server and zone, the SSH password. A word shorter than 4 characters is not taken: it would match everywhere.
+    /// server and zone, the SSH password. A word of 2 or 3 characters goes only where it stands as a word of its own
+    /// (`replace_word`); a single character is not taken, it would remove every letter of its kind.
     pub fn new<I: IntoIterator<Item = String>>(known: I) -> Redact {
         let mut known: Vec<String> =
-            known.into_iter().map(|w| w.trim().to_string()).filter(|w| w.chars().count() >= 4).collect();
+            known.into_iter().map(|w| w.trim().to_string()).filter(|w| w.chars().count() >= 2).collect();
         // longest first, so a word that holds another goes as a whole
         known.sort_by_key(|w| std::cmp::Reverse(w.len()));
         known.dedup();
@@ -62,7 +63,7 @@ impl Redact {
     pub fn line(&self, s: &str) -> String {
         let mut s: String = s.chars().map(|c| if c.is_control() && c != '\t' { ' ' } else { c }).collect();
         for w in &self.known {
-            s = replace_ci(&s, w, REMOVED);
+            s = replace_ci(&s, w, REMOVED, w.chars().count() < 4);
         }
         let s = mask(&s, |b, i| ipv6_at(b, i).or_else(|| mac_at(b, i)).or_else(|| ipv4_at(b, i)));
         let s = mask(&s, |b, i| name_at(b, i).or_else(|| zone_at(b, i)));
@@ -89,18 +90,31 @@ pub fn private_key(k: &str) -> bool {
         && (PRIVATE_PREFIXES.iter().any(|p| k.starts_with(p)) || PRIVATE_PARTS.iter().any(|p| k.contains(p)))
 }
 
-/// `s` with every occurrence of `w` replaced, ASCII case ignored.
-fn replace_ci(s: &str, w: &str, by: &str) -> String {
-    let (low, wl) = (s.to_ascii_lowercase(), w.to_ascii_lowercase());
+/// `s` with every occurrence of `w` replaced, case ignored (also of letters that are not ASCII); with `alone` only
+/// where no letter or digit stands right before or after it.
+fn replace_ci(s: &str, w: &str, by: &str, alone: bool) -> String {
+    let lower = |t: &str| t.chars().flat_map(char::to_lowercase).collect::<Vec<char>>();
+    let (c, wl) = (s.char_indices().collect::<Vec<_>>(), lower(w));
+    let lc: Vec<Vec<char>> = c.iter().map(|&(_, ch)| ch.to_lowercase().collect()).collect();
     let mut out = String::with_capacity(s.len());
-    let mut at = 0;
-    // the lower case keeps every byte where it was: the indices of `low` are those of `s`
-    while let Some(i) = low[at..].find(&wl) {
-        out.push_str(&s[at..at + i]);
-        out.push_str(by);
-        at += i + wl.len();
+    let mut k = 0;
+    while k < c.len() {
+        // the characters from k whose lower case is `wl`, as many as it takes
+        let (mut n, mut got) = (0, 0);
+        while got < wl.len() && k + n < c.len() && wl[got..].starts_with(&lc[k + n]) {
+            got += lc[k + n].len();
+            n += 1;
+        }
+        let free = |at: Option<&(usize, char)>| at.is_none_or(|x| !x.1.is_alphanumeric());
+        let whole = got == wl.len() && n > 0;
+        if whole && (!alone || (free(k.checked_sub(1).and_then(|p| c.get(p))) && free(c.get(k + n)))) {
+            out.push_str(by);
+            k += n;
+        } else {
+            out.push(c[k].1);
+            k += 1;
+        }
     }
-    out.push_str(&s[at..]);
     out
 }
 
@@ -231,7 +245,8 @@ fn ipv4_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
 /// A name on a network: labels of letters, digits and `-` between dots, the last of two letters or more, not a file
 /// or device name (`oos-ui.log`, `fe330000.mmc`), not a setting (`pacing.clock`), not one of `PUBLIC_NAMES`.
 fn name_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
-    let label = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+    // a byte of a character that is not ASCII is part of a label too (`münchen.local`)
+    let label = |c: u8| c.is_ascii_alphanumeric() || c == b'-' || c >= 0x80;
     if !label(b[i]) || (i > 0 && (label(b[i - 1]) || b[i - 1] == b'.')) {
         return None;
     }
@@ -276,12 +291,13 @@ fn zone_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
     (j > i + r.len() + 1).then(|| (0, j - i, REMOVED.into()))
 }
 
-/// Words shaped like a secret or a serial number: a run of 24 or more base64 characters (`/` and `+` too) with
+/// Words shaped like a secret or a serial number: a run of 24 or more base64 characters (`+`, `/`, `-`, `_` too) with
 /// capitals, small letters and a digit; and of the words of letters and digits in it, one shaped like a serial number
 /// (8 characters or more, capitals and digits only, at least 2 capitals and 4 digits), 12 hex digits (a MAC address
 /// without separators), or 16 characters or more with a letter and a digit (a key, a hash, a password).
 fn words(s: &str) -> String {
-    let blob = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=');
+    // the alphabets of base64 and of its URL form
+    let blob = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'-' | b'_');
     let b64 = mask(s, |b, i| {
         if !blob(b[i]) || (i > 0 && blob(b[i - 1])) {
             return None;

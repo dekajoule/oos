@@ -53,6 +53,8 @@ fn addresses_are_masked() {
         ("serial QXZ7Q000000012 (SN-QXZ7Q000000012)", "serial <removed> (SN-<removed>)"),
         ("key AAAAC3NzaC1lZDI1NTE5AAAAIGh/q2Xz9k/Lmn0pQrSt/UvWxYz12345678 end", "key <removed> end"),
         ("pw 0123456789abcdef0123, token ab12cd34ef56gh78", "pw <removed>, token <removed>"),
+        ("url-safe Zm9vYmFy_LTk3NDU-YWJjZGVm-Z2hpams1 end", "url-safe <removed> end"),
+        ("mdns münchen.local and ñandú-lab.home.lan.", "mdns <removed> and <removed>."),
     ] {
         assert_eq!(r.line(a), b, "{}", a);
     }
@@ -81,8 +83,14 @@ fn the_unit_s_own_words_go_wherever_they_stand() {
     let l = r.line("name LAB-SCOPE-3 joined Home Office Net, pass abcd-efgh-jkmn-pqrs mac 02-00-00-00-00-3C");
     clean(&l);
     assert_eq!(l, "name <removed> joined <removed>, pass <removed> mac xx:xx:xx:xx:xx:xx");
-    // short words are not taken: a single letter would remove half the report
+    // a single letter is not taken: it would remove every letter of its kind
     assert_eq!(r.line("x marks"), "x marks");
+    // a short name goes only as a word of its own; a name that is not ASCII in any case
+    let r = Redact::new(["Lab".to_string(), "ÜberNet".to_string()]);
+    assert_eq!(
+        r.line("joined lab, label Lab; übernet ÜBERNET"),
+        "joined <removed>, label <removed>; <removed> <removed>"
+    );
 }
 
 #[test]
@@ -294,9 +302,9 @@ fn the_files_of_the_system_are_read_below_the_root() {
 #[test]
 fn the_folder_of_the_tar_is_one_plain_name() {
     let rep = report();
-    for (stem, name) in
-        [("..", "oos-report"), (".", "oos-report"), ("", "oos-report"), (".hidden", "hidden"), ("../x", "x")]
-    {
+    let stems = [("..", "oos-report"), (".", "oos-report"), ("", "oos-report"), (".hidden", "hidden"), ("../x", "x")];
+    // a name that carries a serial number loses it
+    for (stem, name) in stems.into_iter().chain([("report-QXZ7Q000000012", "report-removed")]) {
         let b = rep.bundle(stem);
         assert_eq!(b.name, format!("{}.tar", name), "{:?}", stem);
         assert!(untar(&b.bytes).iter().all(|f| f.0.starts_with(&format!("{}/", name))), "{:?}", stem);
