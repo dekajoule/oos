@@ -29,7 +29,7 @@ pub(super) struct MeasBackground {
     pub stamp_sent: Option<u64>,
     pub stamp: Option<u64>,
     /// the record a background measurement is wanted of (`want`), when it must not be the newest at the time the
-    /// worker is free: with raw deep reads (deepmeas.rs) the newest is then often a pair record, held; with the
+    /// worker is free: between raw reads (deepmeas.rs, compress.rs) the newest can be a held pair record; with the
     /// statistics epoch it came in
     pub pending: Option<(Record, u64)>,
     /// the statistics epoch the record shown was in when it was wanted (`want`): a result for it is counted only in
@@ -490,6 +490,34 @@ impl Ui {
         }
     }
 
+    /// Whether the raw record shown is kept for the background worker (`meas_bg.pending`): held pairs can replace it
+    /// as the newest before the worker is free. A raw deep read always; the live compression's raw read (at most one
+    /// per `RAW_PERIOD`) only while the compression runs (`live_pairs`: pairs came) and the worker is busy, so no
+    /// record is copied in a view whose frames are all raw.
+    pub(super) fn retain_raw_for_measurement(&self, frame: Option<&crate::board::Frame>, live_pairs: bool) -> bool {
+        let raw_deep = frame.is_some_and(crate::deepmeas::deep_raw_frame) && crate::deepmeas::want(&self.m).is_some();
+        raw_deep
+            || (self.m.run == RunState::Run
+                && live_pairs
+                && frame.is_some_and(crate::compress::live_raw)
+                && self.meas_bg.worker.as_ref().is_some_and(|w| w.busy))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meas_worker_busy_for_test(&mut self, busy: bool) {
+        self.meas_bg.worker.as_mut().expect("worker").busy = busy;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn measurement_row_values_for_test(&self) -> Vec<f64> {
+        self.meas_rows().iter().map(|row| row.v).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn meas_pending_for_test(&self) -> Option<u64> {
+        self.meas_bg.pending.as_ref().and_then(|p| p.0.raw.as_ref()).map(|r| r.frame.seq)
+    }
+
     /// From now on the measurements of new records are made in the background (the frame loop on the unit).
     pub fn measure_in_background(&mut self) {
         self.meas_bg.worker = MeasWorker::start();
@@ -517,8 +545,9 @@ impl Ui {
         let pending = self.meas_bg.pending.take();
         let stats = pending.as_ref().map_or(self.meas_bg.want_epoch, |p| p.1);
         let Some(rec) = pending.as_ref().map(|p| &p.0).or(self.last[0].as_ref()) else { return };
-        // a held pair record (deepmeas.rs) is never measured: the measurement stays that of the last raw one
-        if crate::deepmeas::hold(&self.m, rec.raw.as_ref().map(|r| &*r.frame)) {
+        // a held pair record is never measured: the measurement stays that of the last raw one
+        let frame = rec.raw.as_ref().map(|r| &*r.frame);
+        if crate::deepmeas::hold(&self.m, frame) || crate::compress::hold(&self.m, frame) {
             return;
         }
         let env: [bool; NCH] = std::array::from_fn(|c| self.meas_on_pairs(rec, c));
