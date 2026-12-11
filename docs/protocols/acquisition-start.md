@@ -435,19 +435,23 @@ step (the batch's slot) and the batch holds the records of one step's time, fewe
 first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no published
 step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none for such a
 record, not held.
-With `acq.flow = on` (opt-in, ADR 0121), where the lock is on and the read bounds a batch (the workers grant, and its
-plan allows, more records than the read leaves room for in a step), the fill is planned the same way but not held: a
-ring that holds every record armed ends it, and the batch arms what its way, fill and read take in fifteen sixteenths of
-a step, so batches read back to back end in every step; the next batch is armed right after the read (batches of the
-live compression too in the Auto sweep, the periodic raw read of the newest frame taken first), and each is aimed at the
-step its own read makes, a quarter of a step to spare, two at times at one step. No new register write: the arm, the
-frame count and the read-out are those of arming ahead. A STOP with a batch of the live compression armed ahead reads
-that batch first and holds after it; a STOP published with new settings in the same pass disarms it instead, and the
-record before loses its ring (no raw final frame, no view read again after that STOP). Verified on the unit (DHO924S,
-2026-12-11, `bench/gate.py`, three runs a view; the build of the pull request's head before the review, off and on in
-one session 10:26-10:31): 4 ch 10 us/div 894 to 895 records a second against 761 to 765 off, 1 ch 10 us/div 1,625 to
-1,633 against 1,569 to 1,576 and 1 ch 100 us/div 480 to 482 against 443 to 446 (the same build, sessions of
-09:25-09:55), 4 ch 1 us/div unchanged (the workers bound it), no late picture where there was none off.
+With `acq.flow` (ADR 0121; on by default since ADR 0122, `acq.flow = off` the way back), where the lock is on and the
+read bounds a batch (the workers grant, and its plan allows, more records than the read leaves room for in a step),
+the fill is planned the same way but not held: a ring that holds every record armed ends it, and the batch arms what
+its way, fill and read take in fifteen sixteenths of a step, so batches read back to back end in every step; the next
+batch is armed right after the read (batches of the live compression too in the Auto sweep, the periodic raw read of
+the newest frame taken first), and each is aimed at the step its own read makes, a quarter of a step to spare, two at
+times at one step. No new register write: the arm, the frame count and the read-out are those of arming ahead. A STOP
+with a batch of the live compression armed ahead reads that batch first and holds after it; a STOP published with new
+settings in the same pass disarms it instead, and the record before loses its ring (no raw final frame, no view read
+again after that STOP). Verified on the unit (DHO924S, 2026-12-11, `bench/gate.py`, three runs a view; the build of
+the pull request's head before the review, off and on in one session 10:26-10:31): 4 ch 10 us/div 894 to 895 records a
+second against 761 to 765 off, 1 ch 10 us/div 1,625 to 1,633 against 1,569 to 1,576 and 1 ch 100 us/div 480 to 482
+against 443 to 446 (the same build, sessions of 09:25-09:55), 4 ch 1 us/div unchanged (the workers bound it), no late
+picture where there was none off. These rates are of the Auto sweep (`bench/gate.py`'s default). In the Normal sweep
+no batch of the live compression is armed ahead; there only single 15 s windows are measured (the last head of ADR
+0121's pull request, 2026-12-11 19:20, over WLAN): 4 ch 10 us/div 850 records a second against 757 off, 1 ch 1 us/div
+8,480 against 8,316, late 0 both.
 The rule's fill (not a held one) ends early where no further record can complete in what is left of it
 (`seq::Fill::can_come`). **Assumed, not measured alone:** two frames of a batch are at least one record apart, since
 the FPGA fills the pre-trigger samples of each again whatever the trigger rate (it fits the records a second of this

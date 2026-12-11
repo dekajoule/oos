@@ -645,6 +645,9 @@ fn a_prearm_keeps_the_reservation_of_the_batch_being_read() {
 // during its wait found nothing to read again and kept the compressed pairs instead of the raw newest record.
 #[test]
 fn an_unfunded_pass_keeps_the_last_batch_for_the_stop_replay() {
+    // the way back, `acq.flow = off` (ADR 0122): live compression arms none ahead
+    let _flow = Flow;
+    plan::force_flow(Some(false));
     let mut r = Run::new(5);
     lock(&r.l.out).want.as_mut().unwrap().compress = 4;
     r.workers.fund.store(true, Relaxed);
@@ -714,6 +717,9 @@ fn every_admission_brings_the_plan_of_its_record() {
 // subtracts the batch fed just before it; or a fresh arm where a prearm follows (the first of a run) asked in place.
 #[test]
 fn a_fresh_arm_without_arming_ahead_asks_in_the_place_of_one() {
+    // `acq.flow = off` (ADR 0122): live compression arms none ahead
+    let _flow = Flow;
+    plan::force_flow(Some(false));
     for (compress, prearm) in [(4, true), (1, false), (1, true)] {
         let mut r = Run::new(5);
         lock(&r.l.out).want.as_mut().unwrap().compress = compress;

@@ -134,6 +134,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0118](hardware/0118-frames-0-and-1-of-a-long-batch-are-checked-once-the-settings-stand.md) | hardware | frames 0 and 1 of a long batch are checked once the settings stand, by default | proposed |
 | [0119](system/0119-a-release-candidate-is-a-prerelease-and-a-release-becomes-latest-only-on-purpose.md) | system | A release candidate is a prerelease, and a release becomes latest only on purpose | proposed |
 | [0121](hardware/0121-aimed-batches-can-be-read-back-to-back-each-armed-right-after-the-read-before.md) | hardware | aimed batches can be read back to back, each armed right after the read before | proposed |
+| [0122](hardware/0122-aimed-batches-are-read-back-to-back-by-default.md) | hardware | aimed batches are read back to back by default | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
