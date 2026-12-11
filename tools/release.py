@@ -33,6 +33,7 @@ The repository is $GH_REPO (default dekajoule/oos); `gh` acts with its login, or
 call. Python's standard library only.
 """
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -40,10 +41,11 @@ import subprocess
 import sys
 import urllib.request
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import changelog  # noqa: E402 - tools/changelog.py, beside this file
-
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+# tools/changelog.py, from its path: `python3 -I` keeps the script's folder off sys.path, and so does this
+_spec = importlib.util.spec_from_file_location("changelog", os.path.join(ROOT, "tools", "changelog.py"))
+changelog = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(changelog)
 CRATES = ("hal", "dsp", "ui", "fpgad")
 # the line of the draft's notes that the maintainer removes once the sources are attached (.github/workflows/image.yml)
 STILL_TO_ADD = "Still to add before this draft is published, the sources a release carries:"
