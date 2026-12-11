@@ -14,6 +14,8 @@ and in our own words. The code of OOS is written to them
   hardware, system, process).
 - [draw-pipeline-plan.md](draw-pipeline-plan.md): the measured basis and the migration of the draw pipeline (ADR 0088).
 - [acquisition-cost-note.md](acquisition-cost-note.md): bytes and work per record from the host link to a codes-only frame.
+- [drawpipe-memory-budget.md](drawpipe-memory-budget.md): buffers and bytes moved drawing from codes, per record and
+  screen frame.
 - [boot.md](boot.md): card layout, boot chain, the image format of the stock loader, OOS start-up order.
 - [install-usb.md](install-usb.md): installing OOS from a USB stick, without opening the scope.
 - [sdcard-backup.md](sdcard-backup.md): backing up and cloning the SD card on Windows, macOS and Linux (card route).

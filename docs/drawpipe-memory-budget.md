@@ -72,6 +72,11 @@ reduce updates; table construction on a cache miss writes 131,072 bytes per mapp
 Example: N=12,500, F=2*N*C (no header or padding), all W columns reached,
 one visible pixel per column for Lines, J=W-1, and all samples visible with no
 coalescing for Dots. These are arithmetic examples, not measured captures.
+The workers take the native route only for a record of at least 64 KiB (`CODES_MIN_BYTES`
+in drawpipe.rs) and, below that, for Dots when no per-frame measurement is on (`draw_range`).
+The 25,000-byte one-channel record of the example is therefore decoded first for Lines,
+so its Lines 1 ch column is the native route's arithmetic, not the route that record takes.
+The 100,000-byte four-channel record takes the native route.
 
 | Bytes per acquired record | Lines 1 ch | Lines 4 ch | Dots 1 ch | Dots 4 ch |
 |---|---:|---:|---:|---:|
@@ -107,6 +112,7 @@ still render or decay its picture. The figures exclude the displayed framebuffer
 which belongs to the renderer, not to the drawing workers.
 
 The link payload for this example is only R*F, or 400,000 and 1,600,000 bytes
-respectively per screen frame; do not charge map traffic to PCIe. Actual record
+respectively per screen frame; do not charge map traffic to PCIe. The link side
+up to the codes-only frame is in the [acquisition cost note](acquisition-cost-note.md). Actual record
 sizes, batch sizes, dirty areas, transfers per screen refresh and rates must be
 measured on the unit. No hardware throughput or timing has been verified here.
