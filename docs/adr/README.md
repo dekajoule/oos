@@ -132,6 +132,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0116](hardware/0116-a-played-crop-lets-a-short-slow-record-compress.md) | hardware | a played crop lets a short slow record compress | proposed |
 | [0117](system/0117-the-data-area-has-a-journal.md) | system | The data area has a journal; an existing one gets it on the owner's request | proposed |
 | [0118](hardware/0118-frames-0-and-1-of-a-long-batch-are-checked-once-the-settings-stand.md) | hardware | frames 0 and 1 of a long batch are checked once the settings stand, by default | proposed |
+| [0119](system/0119-a-release-candidate-is-a-prerelease-and-a-release-becomes-latest-only-on-purpose.md) | system | A release candidate is a prerelease, and a release becomes latest only on purpose | proposed |
 | [0120](system/0120-a-problem-report-is-a-redacted-bundle-the-scope-never-sends.md) | system | A problem report is a redacted bundle on the scope; the scope never sends it | proposed |
 <!-- end of the index -->
 
