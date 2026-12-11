@@ -435,6 +435,15 @@ step (the batch's slot) and the batch holds the records of one step's time, fewe
 first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no published
 step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none for such a
 record, not held.
+With `acq.flow = on` (opt-in, ADR 0121), where the lock is on and the read bounds a batch (the workers grant, and its
+plan allows, more records than the read leaves room for in a step), the fill is planned the same way but not held: a ring that holds every record armed ends it, and
+the batch arms what its way, fill and read take in fifteen sixteenths of a step, so batches read back to back end in
+every step; the next batch is armed right after the read (batches of the live compression too, the periodic raw read
+of the newest frame taken first), and each is aimed at the step its own read makes, a quarter of a step to spare, two
+at times at one step. No new register write: the arm, the frame count and the read-out are those of arming ahead.
+Verified on the unit (DHO924S, 2026-12-11, three runs a view): 4 ch 10 us/div 891 to 895 records a second against 761
+to 768 off, 1 ch 100 us/div 482 against 444, 1 ch 10 us/div 1,628 against 1,565, 1 ch 1 us/div 8,656 against 8,326,
+4 ch 1 us/div unchanged (the workers bound it), no late picture where there was none off.
 The rule's fill (not a held one) ends early where no further record can complete in what is left of it
 (`seq::Fill::can_come`). **Assumed, not measured alone:** two frames of a batch are at least one record apart, since
 the FPGA fills the pre-trigger samples of each again whatever the trigger rate (it fits the records a second of this

@@ -232,8 +232,11 @@ Between two raw records the newest record is of pairs. While running the UI does
 the statistics count each raw record once; measurements update up to 5 times a second. STOP on a pair record asks the
 thread for the final frame raw (docs/fork/stop-exact.md: `final_replay` reads the whole newest frame of the last batch
 raw), so the record left on screen is raw; views read again as pairs after it are drawn while that raw record stays
-the one measured. Batches of the live compression are not armed ahead (`acq.prearm`), so that
-read is always possible.
+the one measured. Batches of the live compression are not armed ahead (`acq.prearm`), so that read is always possible;
+with `acq.flow = on` (opt-in, ADR 0121) they are, unless a STOP is asked or the deep measurements want a window of the
+record: the periodic raw read of the newest frame takes its bytes before the next batch is armed and decodes them after
+the feed, and a STOP that finds a batch armed ahead reads it first and holds on the next pass, so the record it keeps
+is read raw from the ring as without the switch.
 
 The compressed frames are only drawn. `drawpipe::draw_frame` sends a frame of the live compression (`compress::live`:
 envelope, not roll or scan, at most 1 M deep) through the dense path: trigger refinement on the pairs with an even

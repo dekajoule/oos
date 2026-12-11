@@ -1093,6 +1093,15 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   Host tests: `cadence_tests.rs`
   (`the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`), `grant_tests.rs`
   (`the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`). Not verified on hardware.
+- **Batches read back to back, aimed at the step their own read makes** (`acq.flow = on`, off by default; ADR 0121):
+  where the lock is on and the read bounds a batch (not the workers' grant, not its plan), the fill is not held, the batch
+  arms what fits fifteen sixteenths of a step, the next one is armed right after the read (the live compression's
+  too) and the workers aim each at the step its read makes, two at times at one step (`Ledger::step_shared`), a
+  quarter of a step to spare. The fork's cadence with the aim kept: 4 ch 10 us/div 891 to 895 records a second on the
+  DHO924S against 761 to 768 locked and the fork's 887, pictures of one batch or two, none late (verified on the unit,
+  2026-12-11). Host tests: `cadence_tests.rs` (`batches_read_back_to_back_fill_every_step_and_read_more`),
+  `grant_tests.rs` (`a_batch_read_back_to_back_fits_fifteen_sixteenths_of_a_step_and_is_aimed_by_its_own_read`,
+  `a_batch_read_back_to_back_may_share_the_step_of_the_one_before`).
 - **A line a second of the held fills and reads, for a unit's measurement** (`acq.cadence_log = on` in system.conf or
   `OOS_CADENCE_LOG=1`, off by default; `hw/cadence_log.rs`): the held reads of the last second under one setting and
   their records a read, whether the lock is on, and the means of the fill from the first record, the read after it, the

@@ -98,6 +98,9 @@ enum Switch {
     Prearm,
     /// the core trim, `cal.core_offset = tight` (`trim::core_offset_tight`)
     CoreTrim,
+    /// aimed batches read back to back, those of the live compression armed ahead too, `acq.flow = on`
+    /// (`plan::flow_on`)
+    Flow,
 }
 
 /// One case of the matrix: the model as the screen sets it, the frequency of the scene's sine, the trigger period of
@@ -1172,6 +1175,7 @@ impl Drop for Switches {
         crate::board::policy::compress::force(None);
         crate::deepmeas::force(None);
         super::plan::force_prearm(None);
+        super::plan::force_flow(None);
         super::trim::force_core_offset(None);
     }
 }
@@ -1329,6 +1333,7 @@ fn run_case(case: &Case) -> Ran {
     let _switches = Switches;
     crate::board::policy::compress::force(Some(case.compress));
     super::plan::force_prearm(Some(case.switches.contains(&Switch::Prearm)));
+    super::plan::force_flow(Some(case.switches.contains(&Switch::Flow)));
     super::trim::force_core_offset(Some(case.switches.contains(&Switch::CoreTrim)));
     let want = super::settings(&m, false);
     let volts = signal(case.freq_hz, case.square);
@@ -1790,6 +1795,89 @@ fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
         assert_eq!(on.1, 0, "{}: {} of {} records left out with compression on: {:?}", name, on.1, on.0, on.2);
         assert!(on.1 <= off.1, "{}: compression on left out {}, off {}", name, on.1, off.1);
     }
+}
+
+// `acq.flow = on` (ADR 0121). Break it catches: batches of the live compression not armed ahead with the
+// switch on, or armed ahead with it off; a STOP that disarms a compressed batch armed ahead (the ring of the last batch
+// written again: no raw newest frame for the STOP, no views read again after it) instead of reading it before the
+// hold; or a batch armed ahead after a STOP was asked.
+#[test]
+fn compressed_batches_armed_ahead_keep_the_stop_exact() {
+    let model: fn(&mut Model) = |m| (ch(m, &[0]), tdiv(m, 5e-5), m.dots = Dots::Off).0;
+    let script: &[(u32, Act)] = &[(14, Act::Hold), (14, Act::FinalRaw), (17, Act::StopView(5e-5, 0.0))];
+    let ahead_after_read = |trace: &str, seen: &[Seen], until: usize| {
+        let lines: Vec<&str> = trace.lines().collect();
+        (1..until)
+            .filter(|&k| {
+                let p = &lines[seen[k - 1].events..seen[k].events];
+                p.iter().rposition(|l| l.starts_with("Played")).is_some_and(|r| p[r..].iter().any(|l| is_arm(l)))
+            })
+            .count()
+    };
+    for on in [false, true] {
+        let switches: &'static [Switch] = if on { &[Switch::Prearm, Switch::Flow] } else { &[Switch::Prearm] };
+        let name = if on { "flow-ch1-50us-then-stop" } else { "prearm-only-ch1-50us-then-stop" };
+        let case = Case {
+            name,
+            compress: true,
+            model,
+            freq_hz: 1e3,
+            square: true,
+            period_us: Some(1_000),
+            passes: 22,
+            switches,
+            script,
+            ..BASE
+        };
+        let ran = run_case(&case);
+        let ahead = ahead_after_read(&ran.trace, &ran.seen, 13);
+        let g = lock(&ran.out);
+        if !on {
+            assert_eq!(ahead, 0, "{}: a compressed batch armed ahead without the switch", name);
+            continue;
+        }
+        assert!(ahead >= 8, "{}: {} passes armed a compressed batch ahead", name, ahead);
+        // the STOP: the record kept is the newest frame read raw, and the view after it is read again from the ring
+        assert_eq!(g.final_ack, g.final_req, "{}: the final frame request answered", name);
+        let raw: Vec<&Frame> = ran.frames.iter().filter(|f| f.reread).collect();
+        assert!(raw.iter().any(|f| !f.envelope), "{}: the newest frame read raw at STOP", name);
+        let replayed = ran.frames.iter().filter(|f| f.fixed_ti.is_some()).count();
+        assert_eq!(replayed, 1, "{}: the view after the STOP read again from the ring", name);
+        // nothing armed after the STOP was asked: the pass of the STOP reads the batch armed ahead, the hold follows
+        let lines: Vec<&str> = ran.trace.lines().collect();
+        let after = &lines[ran.seen[14].events..];
+        let arms = after.iter().filter(|l| is_arm(l)).count();
+        assert_eq!(arms, 0, "{}: armed after the STOP: {}", name, arms);
+    }
+}
+
+// Break it catches (ADR 0121): `acq.flow` on by default or read from another key; a batch of the live compression armed
+// ahead with the raw read of its newest frame still due (the ring it reads again written over) or with the deep
+// measurements' window of it wanted; or a raw batch counted as one of the live compression.
+#[test]
+fn flow_is_opt_in_and_arms_a_compressed_batch_ahead_only_once_its_ring_is_read() {
+    use super::plan::{force_flow, prearm_compressed, FLOW};
+    FLOW.check_both_files();
+    assert!(!FLOW.of(None, ""), "off by default");
+    let mut m = Model::default();
+    ch(&mut m, &[0]);
+    tdiv(&mut m, 5e-5);
+    m.dots = Dots::Off;
+    crate::board::policy::compress::force(Some(true));
+    let b = super::batch_plan(
+        &super::settings(&m, false),
+        &oos_hal::dho::seq::record_geometry(&super::settings(&m, false)).unwrap(),
+    );
+    let p = oos_hal::dho::seq::record_geometry(&b).unwrap();
+    assert!(super::settings::raw_newest(&b, &p), "50 us/div compresses");
+    force_flow(Some(true));
+    assert!(prearm_compressed(&b, &p, false, None) && !prearm_compressed(&b, &p, true, None), "the raw read due");
+    let raw = oos_hal::dho::seq::Settings { compress: 1, ..b.clone() };
+    assert!(!prearm_compressed(&raw, &p, false, None), "a raw batch keeps the rule of acq.prearm");
+    force_flow(Some(false));
+    assert!(!prearm_compressed(&b, &p, false, None), "the switch off");
+    force_flow(None);
+    crate::board::policy::compress::force(None);
 }
 
 mod workers;

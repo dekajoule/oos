@@ -8,9 +8,9 @@
 
 use super::decode::{codes_into, decode, decode_into, decode_with, la_record, POOL};
 use super::plan::{
-    deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out,
-    frame1_left_out_unseen, frame1_off_trigger, judged_as, prearm_keeps_replay, prearm_on, read_points, steady_most,
-    steady_size, Edge, FIRST_LEFT_MAX_S, FRAME1_CHECK_MAX,
+    deep_raw_settings, edge_check, flow_on, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out,
+    frame1_left_out_unseen, frame1_off_trigger, judged_as, prearm_compressed, prearm_keeps_replay, prearm_on,
+    read_points, steady_most, steady_size, Edge, FIRST_LEFT_MAX_S, FRAME1_CHECK_MAX,
 };
 use super::settings::raw_newest;
 use super::slow::Io;
@@ -47,6 +47,9 @@ pub(super) struct BatchRun {
     /// one due after the batch went to the deposit workers (`reads`)
     comp_last: Option<u64>,
     raw_after: bool,
+    /// the bytes of that raw read taken before the prearm (`acq.flow`, `raw_before_prearm`), in `raw_dma`, decoded after
+    /// the feed (`raw_after_feed`)
+    raw_taken: bool,
     /// read-out buffers made so far: this one, and up to `POOL` in all lent to the deposit workers in batch mode
     pool_made: usize,
     /// the SINGLE stamp whose batch brought its frame (`single_wants_more`)
@@ -84,6 +87,7 @@ impl Default for BatchRun {
             stood: None,
             comp_last: None,
             raw_after: false,
+            raw_taken: false,
             pool_made: 1,
             single_done: None,
             single_wait: None,
@@ -149,8 +153,11 @@ impl BatchRun {
         self.reserved.seal(avail as u32);
         // the next batch records while this one is decoded (after the LA read, which needs this record);
         // not in average mode, where a clear may have to come first, and not where the deep measurements
-        // read the newest frame raw (its ring must stay for the replay at STOP)
-        if prearm_on() && avg.is_none() && !b.single && prearm_keeps_replay(b, &p, deep_want) {
+        // read the newest frame raw (its ring must stay for the replay at STOP); a batch of the live compression only
+        // with `acq.flow` and no raw read still due, and not once a STOP is asked (its hold reads this batch's newest
+        // frame again)
+        let compressed = self.arms_compressed_ahead((state, bar, c2h), clock, out, (b, &p, count), deep_want);
+        if prearm_on() && avg.is_none() && !b.single && (prearm_keeps_replay(b, &p, deep_want) || compressed) {
             super::plan::prearm(Io { state, bar, c2h, clock, out, n: seq_n, stamp }, next, &p, armed);
         }
         // the newest record's place in the queue, funded with the batch (taken before the batch goes to the workers)
@@ -437,7 +444,11 @@ impl BatchRun {
         if !std::mem::take(&mut self.raw_after) {
             return;
         }
-        if let (Some(raw), Some(f)) = (self.raw_again(bus, clock, out, batch, cores), newest) {
+        let raw = match std::mem::take(&mut self.raw_taken) {
+            true => Some(self.raw_decoded(out, batch, cores)),
+            false => self.raw_again(bus, clock, out, batch, cores),
+        };
+        if let (Some(raw), Some(f)) = (raw, newest) {
             *f = Frame { stamp: f.stamp, seq: f.seq, drawn: f.drawn, ..raw };
             if let Some(fresh) = self.fresh.as_mut() {
                 fresh.3 = true;
@@ -448,22 +459,78 @@ impl BatchRun {
     /// The newest of the `count` frames of the live-compressed batch `b` read again raw and decoded (`reads`).
     fn raw_again<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
-        (state, bar, c2h): (&mut seq::State, &mut B, &mut R),
+        bus: (&mut seq::State, &mut B, &mut R),
         clock: &mut C,
         out: &crate::board::HwShared,
         (b, p, count): (&Settings, &hz::Params, u32),
         cores: &mut crate::board::dho::cores::Cores,
     ) -> Option<Frame> {
+        self.raw_read(bus, clock, out, (b, p, count)).then(|| self.raw_decoded(out, (b, p, count), cores))
+    }
+
+    /// Whether the batch of the live compression just read leaves the ring to a batch armed ahead (`acq.flow`,
+    /// `plan::prearm_compressed`): not once a STOP is asked, and only once the raw read of its newest frame, where one
+    /// is due, has taken its bytes (`raw_before_prearm`).
+    fn arms_compressed_ahead<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
+        &mut self,
+        bus: (&mut seq::State, &mut B, &mut R),
+        clock: &mut C,
+        out: &crate::board::HwShared,
+        (b, p, count): (&Settings, &hz::Params, u32),
+        deep_want: Option<crate::board::policy::deep::Want>,
+    ) -> bool {
+        let hold = lock(out).hold;
+        if flow_on() && self.raw_after && !hold {
+            self.raw_before_prearm(bus, clock, out, (b, p, count));
+        }
+        let raw_due = self.raw_after && !self.raw_taken;
+        prearm_compressed(b, p, raw_due, deep_want) && !hold
+    }
+
+    /// The raw read of `raw_again` before the prearm (`acq.flow`): the bytes of the newest frame taken while the ring
+    /// still holds it, so the next batch can be armed ahead at once and its ring fills while they are decoded after the
+    /// feed (`raw_after_feed`). Read with the frame decoded after it (live compression, `RAW_PERIOD`), this thread took
+    /// some 10 ms of a batch at 4 ch 10 us/div on the DHO924S (2026-12-11), its next batch armed only then.
+    fn raw_before_prearm<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
+        &mut self,
+        bus: (&mut seq::State, &mut B, &mut R),
+        clock: &mut C,
+        out: &crate::board::HwShared,
+        batch: (&Settings, &hz::Params, u32),
+    ) {
+        self.raw_taken = self.raw_read(bus, clock, out, batch);
+        // a failed read decodes nothing after the feed either, and the batch is not armed ahead (`raw_due`)
+        self.raw_after = self.raw_taken;
+    }
+
+    /// The raw read of the newest of the `count` frames of `b` into `raw_dma`; false (reported) where it failed.
+    fn raw_read<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
+        &mut self,
+        (state, bar, c2h): (&mut seq::State, &mut B, &mut R),
+        clock: &mut C,
+        out: &crate::board::HwShared,
+        (b, p, count): (&Settings, &hz::Params, u32),
+    ) -> bool {
         self.comp_last = Some(clock.now_us());
-        // the flag first: a guard taken in the argument would be held for the whole decode
-        let mc = lock(out).cores;
         match seq::read_raw_again(state, b, p, bar, c2h, &mut self.raw_dma, count - 1, |_| {}) {
-            Ok(()) => Some(decode_with(self.raw_dma.data(), &seq::raw_settings(b), p, 0, mc.then_some(&mut *cores))),
+            Ok(()) => true,
             Err(e) => {
                 optional_failed(out, "raw read of the newest frame".into(), e);
-                None
+                false
             }
         }
+    }
+
+    /// The frame `raw_read` took, decoded.
+    fn raw_decoded(
+        &mut self,
+        out: &crate::board::HwShared,
+        (b, p, _): (&Settings, &hz::Params, u32),
+        cores: &mut crate::board::dho::cores::Cores,
+    ) -> Frame {
+        // the flag first: a guard taken in the argument would be held for the whole decode
+        let mc = lock(out).cores;
+        decode_with(self.raw_dma.data(), &seq::raw_settings(b), p, 0, mc.then_some(&mut *cores))
     }
 
     /// The frames of a batch decoded on this thread (no deposit workers): only the newest ones the screen takes, frame 0

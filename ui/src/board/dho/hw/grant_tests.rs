@@ -1038,6 +1038,68 @@ fn a_batch_arms_no_more_records_than_its_way_ring_and_read_fit_in_the_step() {
     assert_eq!(c.frames(2, 30_800), u32::MAX, "other settings");
 }
 
+// Break it catches (`acq.flow`, ADR 0121): batches read back to back that may take the whole step (a step without
+// one now and then: late), the share taken where the switch is off, the lock is off, the workers' grant bounds a
+// batch (their drawing already takes the step) or its plan does (several batches a step, each with its way); or an admission told the read of one record (aimed at the step its
+// first record makes, its own read then ends past that step's deadline) instead of the fill and read of the records
+// it may arm and the margin; or told a batch's time before the ring is measured.
+#[test]
+fn a_batch_read_back_to_back_fits_fifteen_sixteenths_of_a_step_and_is_aimed_by_its_own_read() {
+    let _flow = Flow;
+    let mut c = plan::ReadCost::default();
+    c.took(1, 30_800, 70, 4_000);
+    c.prep(Some(3_000), 0);
+    plan::force_flow(Some(true));
+    c.planned(300);
+    assert_eq!(c.ask(1, 30_800).0, 440, "nothing granted yet: one record's read");
+    c.grant(70, (70, 1));
+    assert_eq!(c.ask(1, 30_800).0, 440, "the ring not measured: one record's read");
+    // the ring measured: 0.5 ms from the read to its start, 20 us a record; 30.8 * 15 / 16 = 28.875 ms of the step,
+    // (28.875 - 0.5) / 0.46 = 61, told 61 * 0.46 = 28.06 ms and a quarter step, 7.7 ms
+    c.ring(Some(500), 20_000);
+    assert_eq!(c.ask(1, 30_800), (35_760, 30_800 - 2 * plan::FILL_MIN_US, 61, 1));
+    assert!(c.flow);
+    assert_eq!(c.frames(1, 30_800), 61);
+    plan::force_flow(Some(false));
+    assert_eq!(c.ask(1, 30_800), (440, 30_800 - 2 * plan::FILL_MIN_US, 65, 1), "off: the whole step, one record");
+    assert!(!c.flow);
+    // the workers bound a batch below the read's room: one batch a step held to its slot, as without the switch
+    plan::force_flow(Some(true));
+    let mut bound = plan::ReadCost::default();
+    bound.planned(300);
+    bound.took(1, 30_800, 70, 4_000);
+    bound.prep(Some(3_000), 0);
+    bound.ring(Some(500), 20_000);
+    bound.grant(40, (61, 1));
+    assert_eq!(bound.ask(1, 30_800), (440, 30_800 - 2 * plan::FILL_MIN_US, 65, 1), "the grant binds");
+    // a grant above the room (a cold batch that asked for more): back to back
+    c.grant(62, (100, 1));
+    assert!(c.ask(1, 30_800).2 == 61 && c.flow, "the grant above the room");
+    // a plan that allows fewer records than the room (the frame ring, a short record): held to the slot
+    c.planned(60);
+    assert!(c.ask(1, 30_800).2 == 65 && !c.flow, "the plan binds");
+    c.planned(61);
+    // the lock off: no share, one record's read
+    let mut free = plan::ReadCost::default();
+    free.planned(300);
+    free.took(1, 30_800, 70, 4_000);
+    free.prep(Some(3_000), 0);
+    free.grant(70, (70, 1));
+    free.ring(Some(500), 20_000);
+    free.off = Some(true);
+    assert_eq!(free.ask(1, 30_800), (440, 30_800 - 2 * plan::FILL_MIN_US, u32::MAX, 0));
+    assert!(!free.flow);
+}
+
+/// `acq.flow` back to the switch's own value when the test ends.
+struct Flow;
+
+impl Drop for Flow {
+    fn drop(&mut self) {
+        plan::force_flow(None);
+    }
+}
+
 /// `ReadCost` after `n` clean held reads of a view like Dots On at the reference view as the cadence model has it
 /// (stamp `stamp`): 26 records read in 15.6 ms (0.6 ms each), 1 ms from the read before to the fill, the ring from 0.6
 /// ms after it at 0.2 ms a record, every record asked granted.
