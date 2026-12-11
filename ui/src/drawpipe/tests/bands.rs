@@ -82,3 +82,60 @@ fn the_bands_cover_the_picture() {
     assert_eq!(cols(486), [0..243, 243..486]);
     assert!(cols(0).is_empty());
 }
+
+// The lock pass must visit only bands reached by the record, in the worker's rotated order.
+// On 970 columns the old pass acquired 4 locks per picture; one, two and four bands now take 1, 2 and 4.
+#[test]
+fn partial_records_visit_only_reached_bands() {
+    use crate::fastdraw::{Codes, Lane, Map};
+    let (w, h) = (970, 48);
+    let bytes: Vec<u8> = (0..1940).flat_map(|i| ((i % 31) as u16).to_le_bytes()).collect();
+    for (starts, n, expected) in [
+        ([Some(250.0), None, None, None], 100, vec![1]),
+        ([Some(470.0), None, None, None], 100, vec![1, 2]),
+        ([Some(0.0), None, None, None], 1940, vec![0, 1, 2, 3]),
+        ([Some(-100.0), None, None, None], 100, vec![]),
+        ([Some(193.0), None, None, None], 100, vec![0]),
+        ([Some(970.0), None, None, None], 100, vec![]),
+        ([Some(750.0), Some(0.0), Some(10.0), None], 100, vec![0, 3]),
+    ] {
+        let lanes = std::array::from_fn(|c| {
+            starts[c].map(|x0| Lane {
+                codes: Codes {
+                    bytes: &bytes[..2 * n],
+                    words: None,
+                    stride: 1,
+                    word: 0,
+                    n,
+                    affine: (1.0, 0.0),
+                    volt: |x, _| x as f32,
+                },
+                map: Map { ti: 0.0, x_per_sample: 0.5, x0, y_per_volt: 1.0, y0: 0.0 },
+            })
+        });
+        for dots in [false, true] {
+            for start in 0..4 {
+                let mut picture = crate::drawpipe::bands::Picture::new((w, h));
+                let used = starts.map(|x| x.is_some());
+                picture.fill(&used);
+                let mut order = expected.clone();
+                order.sort_by_key(|&i| (i + 4 - start) % 4);
+                assert_eq!(picture.band_indices(&lanes, start).collect::<Vec<_>>(), order);
+                picture.draw(&lanes, start, dots);
+                let mut got = std::array::from_fn(|_| vec![0; w * h]);
+                picture.gather(&mut got, &mut Default::default(), &used);
+                let mut want = std::array::from_fn(|_| vec![0; w * h]);
+                if dots {
+                    for (map, lane) in want.iter_mut().zip(&lanes) {
+                        if let Some(l) = lane {
+                            crate::fastdraw::deposit_dots_codes(map, w, h, &l.codes, &l.map, 24);
+                        }
+                    }
+                } else {
+                    crate::fastdraw::deposit_lanes(&mut want, w, h, &lanes, 24);
+                }
+                assert_eq!(got, want, "starts={starts:?}, n={n}, dots={dots}, start={start}");
+            }
+        }
+    }
+}

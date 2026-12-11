@@ -3,7 +3,7 @@
 
 //! Bands of one picture (draw-pipeline plan, step 6): on the codes route (`draw_frame_codes`) a batch is drawn into
 //! one picture split into bands of columns (`Bands`), whoever draws its frames, instead of a full picture per drawer.
-//! A drawer refines a frame once (the trigger, the statistics), then draws its lanes into every band in turn, each
+//! A drawer refines a frame once (the trigger, the statistics), then draws its lanes into each reached band in turn, each
 //! band under its own lock, starting at a band of its own so the drawers rarely meet (`Bands::draw`). A band's columns
 //! are the whole picture's (`fastdraw::deposit_lanes_band`: boundaries in global columns), so the bands put together
 //! are the picture `draw_frame` draws, pixel for pixel. At the barrier the bands go into one set for the screen
@@ -38,21 +38,21 @@ type Band = (Range<usize>, Mutex<([Vec<u16>; NCH], [Rows; NCH])>);
 
 /// A `w` x `h` picture in bands: per band its columns and the maps of the channels on, `columns.len()` x `h` each,
 /// row-major.
-struct Picture {
+pub(super) struct Picture {
     w: usize,
     h: usize,
     bands: Vec<Band>,
 }
 
 impl Picture {
-    fn new((w, h): (usize, usize)) -> Picture {
+    pub(super) fn new((w, h): (usize, usize)) -> Picture {
         let bands =
             columns(w).map(|c| (c, Mutex::new((std::array::from_fn(|_| Vec::new()), Default::default())))).collect();
         Picture { w, h, bands }
     }
 
     /// The maps of the channels `used` there (cleared: a gather leaves them so).
-    fn fill(&mut self, used: &[bool; NCH]) {
+    pub(super) fn fill(&mut self, used: &[bool; NCH]) {
         for (cols, maps) in &mut self.bands {
             let maps = &mut maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).0;
             for (map, &on) in maps.iter_mut().zip(used) {
@@ -63,10 +63,36 @@ impl Picture {
         }
     }
 
-    /// One frame's `lanes` into every band, as lines or as `dots`, from band `start` on: a band another drawer holds
-    /// is taken after the others. The rows Dots can take are worked out once for the frame (`fold::dots_rows`).
-    fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
-        let n = self.bands.len();
+    /// Project each lane once, then merge its band range with the other lanes. Walk only the union, in the
+    /// drawer's rotated order. The ranges are stack data, not a scan of the picture's bands.
+    pub(super) fn band_indices(&self, lanes: &[Option<Lane>; NCH], start: usize) -> impl Iterator<Item = usize> {
+        let mut ranges: [Range<usize>; NCH] = std::array::from_fn(|c| {
+            let Some(l) = &lanes[c] else { return 0..0 };
+            if l.codes.n == 0 || l.map.x_per_sample <= 0.0 {
+                return 0..0;
+            }
+            match l.map.reached(l.codes.n, 0..self.w) {
+                Some(r) if !r.is_empty() => r.start / BAND_COLS..r.end.div_ceil(BAND_COLS),
+                _ => 0..0,
+            }
+        });
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut end = 0;
+        for r in &mut ranges {
+            r.start = r.start.max(end).min(r.end);
+            end = end.max(r.end);
+        }
+        let start = start % self.bands.len().max(1);
+        ranges
+            .clone()
+            .into_iter()
+            .flat_map(move |r| r.start.max(start)..r.end)
+            .chain(ranges.into_iter().flat_map(move |r| r.start..r.end.min(start)))
+    }
+
+    /// One frame's `lanes` into reached bands, as lines or as `dots`, from band `start` on: a band another drawer
+    /// holds is taken after the others. The rows Dots can take are worked out once for the frame (`fold::dots_rows`).
+    pub(super) fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
         let dot_rows = dots.then(|| super::fold::dots_rows(lanes, self.h));
         let draw = |i: usize, (maps, rows): &mut ([Vec<u16>; NCH], [Rows; NCH])| {
             let cols = self.bands[i].0.clone();
@@ -87,7 +113,7 @@ impl Picture {
         };
         // the bands held by another drawer, by index (a picture is at most 64 bands wide; any further band waits)
         let mut later = 0u64;
-        for i in (0..n).map(|k| (start + k) % n) {
+        for i in self.band_indices(lanes, start) {
             match self.bands[i].1.try_lock() {
                 Ok(mut m) => draw(i, &mut m),
                 Err(TryLockError::WouldBlock) if i < 64 => later |= 1 << i,
@@ -104,7 +130,7 @@ impl Picture {
 
     /// The bands added into the maps `into` of the whole picture (the channels `used`), and cleared, over the rows
     /// they were drawn into, which widen `rows`.
-    fn gather(&mut self, into: &mut [Vec<u16>; NCH], rows: &mut [Rows; NCH], used: &[bool; NCH]) {
+    pub(super) fn gather(&mut self, into: &mut [Vec<u16>; NCH], rows: &mut [Rows; NCH], used: &[bool; NCH]) {
         for (cols, maps) in &mut self.bands {
             let (maps, drawn) = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             for c in (0..NCH).filter(|&c| used[c]) {
