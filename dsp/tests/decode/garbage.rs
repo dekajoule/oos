@@ -114,7 +114,8 @@ fn garbage_on_serial_can_i3c_usb_and_modbus_has_bounded_output() {
                     }
                 }
                 check("usb_pd", end, 40.0, usbpd(x, 1.0 / 12e6, 1.65, 0.2).len());
-                // I3C has no configured bit rate: each output requires a clock or data transition.
+                // I3C has no bit rate to count bits by. A START or STOP needs an SDA edge while SCL is high (SCL
+                // counts as high past its end), a byte nine SCL rises: 20 000 random samples give 0.38 per sample.
                 let i3c_packets = i3c(x, y, &[0x08, 0x7e], 1.65, 0.2);
                 assert!(i3c_packets.len() <= end / 2 + 4, "i3c: {} packets", i3c_packets.len());
                 for invert in [false, true] {
