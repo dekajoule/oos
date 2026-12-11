@@ -163,8 +163,21 @@ impl Ui {
 pub(super) fn layout_report() -> crate::report::Report {
     let mut r = crate::report::Report::new(Default::default(), "0.2.3", 0);
     let lines: Vec<String> = (0..2000).map(|i| format!("{:04} {}", i, "w".repeat(60))).collect();
-    for key in ["software", "unit", "system", "state", "pipeline", "settings", "setup", "log", "cadence", "crash"] {
-        r.add(key, "Section", &lines);
+    // the sections of `cmd::report::gather`, with their titles
+    let sections = [
+        ("software", "Software"),
+        ("unit", "Unit"),
+        ("system", "System"),
+        ("state", "State"),
+        ("pipeline", "Pipeline"),
+        ("settings", "System settings"),
+        ("setup", "Setup"),
+        ("log", "Log"),
+        ("cadence", "Cadence log"),
+        ("crash", "Crash archive"),
+    ];
+    for (key, title) in sections {
+        r.add(key, title, &lines);
     }
     r.png(vec![0; crate::report::PNG_MAX]);
     r
@@ -196,6 +209,21 @@ fn number(rest: &str) -> Option<u32> {
     }
 }
 
+/// `oos-report-YYYYMMDD-HHMM`: the part of a report's name before its number.
+const HOUR_NAME: usize = "oos-report-20261211-1400".len();
+
+/// The reports newest first, `new` first of all; within one modification time by the hour and the number in the name
+/// (`-10` after `-9`, not before it as text), so the order does not depend on the clock's resolution or on the order
+/// of the folder.
+fn newest_first(v: &mut [(std::time::SystemTime, std::path::PathBuf, u64)], new: &std::path::Path) {
+    let key = |p: &std::path::Path| {
+        let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let hour = n.get(..HOUR_NAME).unwrap_or("").to_string();
+        (hour, n.get(HOUR_NAME..).and_then(number).unwrap_or(0))
+    };
+    v.sort_by(|a, b| (b.1 == new).cmp(&(a.1 == new)).then(b.0.cmp(&a.0)).then(key(&b.1).cmp(&key(&a.1))));
+}
+
 /// The reports in `dir` beyond `KEEP_MAX` and `KEEP_BYTES`, oldest first, removed; never `new`.
 fn rotate(dir: &std::path::Path, new: &std::path::Path) {
     let Ok(rd) = std::fs::read_dir(dir) else { return };
@@ -210,14 +238,7 @@ fn rotate(dir: &std::path::Path, new: &std::path::Path) {
             Some((m.modified().ok()?, e.path(), m.len()))
         })
         .collect();
-    // newest first, the new one first of all; within one modification time by the hour and the number in the name
-    // (`-10` after `-9`, not before it as text)
-    let key = |p: &std::path::Path| {
-        let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let hour = n.get(..25).unwrap_or("").to_string();
-        (hour, n.get(25..).and_then(number).unwrap_or(0))
-    };
-    v.sort_by(|a, b| (b.1 == new).cmp(&(a.1 == new)).then(b.0.cmp(&a.0)).then(key(&b.1).cmp(&key(&a.1))));
+    newest_first(&mut v, new);
     let mut total = 0;
     for (i, (_, p, len)) in v.iter().enumerate() {
         total += len;
@@ -438,13 +459,30 @@ mod tests {
     /// The preview of a report of every section, the cadence log and a note among them, fits the screen.
     #[test]
     fn the_largest_preview_fits_the_screen() {
-        let mut u = crate::ui::testkit::demo_ui();
-        let mut r = layout_report();
-        r.note("screenshot omitted: the page shows device identity");
-        u.report_made(r);
-        let d = u.dialog.clone().unwrap();
-        assert!(d.len() <= 12, "{} lines: {:?}", d.len(), d);
-        let f = u.fonts();
-        assert!(d.iter().all(|l| f.s.width(l) < u.scr.w - 120), "{:?}", d);
+        for ts in crate::model::TEXT_SIZES {
+            let mut u = crate::ui::testkit::demo_ui();
+            u.m.text_size = ts;
+            let mut r = layout_report();
+            r.note("screenshot omitted: the page shows device identity");
+            u.report_made(r);
+            let d = u.dialog.clone().unwrap();
+            // as the dialog draws them (`menu_dialog.rs`): 30 px a line below 40, the text in `f.m`, 20 px of margin
+            assert!(40 + d.len() as i32 * 30 <= u.scr.h - 20, "{:?}: {} lines", ts, d.len());
+            let f = u.fonts();
+            assert!(d.iter().all(|l| f.m.width(l) + 40 <= u.scr.w - 20), "{:?}: {:?}", ts, d);
+        }
+    }
+
+    /// The order of the rotation with one modification time for all, from a shuffled list: the new one, then by the
+    /// hour and the number in the name, highest first.
+    #[test]
+    fn the_rotation_orders_by_the_number_within_one_time() {
+        let t = std::time::SystemTime::UNIX_EPOCH;
+        let p = |s: &str| std::path::PathBuf::from(format!("/r/oos-report-{}.tar", s));
+        let names = ["20251211-1300-3", "20251211-1400", "20251211-1300-10", "20251211-1300", "20251211-1300-9"];
+        let mut v: Vec<_> = names.iter().map(|n| (t, p(n), 1)).collect();
+        newest_first(&mut v, &p("20251211-1300-3"));
+        let got: Vec<String> = v.iter().map(|x| x.1.file_stem().unwrap().to_string_lossy()[11..].to_string()).collect();
+        assert_eq!(got, ["20251211-1300-3", "20251211-1400", "20251211-1300-10", "20251211-1300-9", "20251211-1300"]);
     }
 }

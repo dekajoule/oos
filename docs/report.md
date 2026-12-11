@@ -22,8 +22,8 @@ keeps it; it never sends it anywhere. Host-tested; not yet verified on hardware.
 ## The file
 
 GitHub takes no `.tar` as an attachment: a person packs it first (zip, or `gzip` to a `.tar.gz`); the preview, the
-wiki and the issue template say so. An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (redacted like a line, then letters, digits,
-`-`, `_` and `.`, never starting with a dot; `oos-report` when nothing is left):
+wiki and the issue template say so. An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (redacted
+like a line, then letters, digits, `-`, `_` and `.`, never starting with a dot; `oos-report` when nothing is left):
 
 | File | What |
 |---|---|

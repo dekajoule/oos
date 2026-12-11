@@ -138,7 +138,8 @@ mod tests {
         put(
             "tmp/oos-ui.log",
             "oos-ui: address 198.51.100.23 on eth0\nudhcpc: lease of 198.51.100.23 from 198.51.100.1\n\
-             oos-ui: mdns lab-scope-3.local\nssh: password abcd-efgh-jkmn-pqrs\noos-ui hw: cadence: 30 held reads\nset ch1.vdiv = 0.5\n\
+             oos-ui: mdns lab-scope-3.local\nssh: password abcd-efgh-jkmn-pqrs\n\
+             oos-ui hw: cadence: 30 held reads\nset ch1.vdiv = 0.5\n\
              wlan: joined 'Home Office Net' bssid aa:bb:cc:01:02:03\n",
         );
         put(
