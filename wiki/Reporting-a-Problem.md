@@ -23,9 +23,11 @@ The report is let go when its page closes; open Report a problem again for a new
 
 ## Sending it
 
-Open a new issue at <https://github.com/dekajoule/oos/issues/new/choose>, choose **Problem report**, describe what
-happened, and attach the `.tar` file. You can open it on a computer first with any archive tool and read
-`report.txt`; `SHA256SUMS` in it checks the other files.
+GitHub does not take a `.tar` file as an attachment, so pack it first on a computer: as a zip (Compress in the
+Finder or the Explorer's context menu) or with `gzip oos-report-20261211-1400.tar`, which gives a `.tar.gz` GitHub
+takes. Then open a new issue at <https://github.com/dekajoule/oos/issues/new/choose>, choose **Problem report**,
+describe what happened, and attach the packed file. You can open the report with any archive tool and read
+`report.txt` first; `SHA256SUMS` in it checks the other files.
 
 ## What is in it
 

@@ -138,7 +138,7 @@ mod tests {
         put(
             "tmp/oos-ui.log",
             "oos-ui: address 198.51.100.23 on eth0\nudhcpc: lease of 198.51.100.23 from 198.51.100.1\n\
-             oos-ui: mdns lab-scope-3.local\nssh: password abcd-efgh-jkmn-pqrs\noos-ui hw: cadence: 30 held reads\n\
+             oos-ui: mdns lab-scope-3.local\nssh: password abcd-efgh-jkmn-pqrs\noos-ui hw: cadence: 30 held reads\nset ch1.vdiv = 0.5\n\
              wlan: joined 'Home Office Net' bssid aa:bb:cc:01:02:03\n",
         );
         put(
@@ -155,6 +155,8 @@ mod tests {
         for bad in ["198.51.100", "lab-scope-3", "abcd-efgh", "hunter22", "aa:bb:cc:01:02:03", "QXZ7Q000000012"] {
             assert!(!json.contains(bad) && !text.contains(bad), "{} in the report:\n{}", bad, text);
         }
+        // the names of the settings that `gather` hands the redaction stay in the log
+        assert!(text.contains("set ch1.vdiv = 0.5"), "{}", text);
         assert!(text.contains("graphics = gpu") && text.contains("net.name = <removed>"), "{}", text);
         assert!(
             text.contains("oos-ui: address <removed> on eth0\nudhcpc: lease of <removed> from x.x.x.x")

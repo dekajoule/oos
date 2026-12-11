@@ -21,7 +21,8 @@ keeps it; it never sends it anywhere. Host-tested; not yet verified on hardware.
 
 ## The file
 
-An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (redacted like a line, then letters, digits,
+GitHub takes no `.tar` as an attachment: a person packs it first (zip, or `gzip` to a `.tar.gz`); the preview, the
+wiki and the issue template say so. An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (redacted like a line, then letters, digits,
 `-`, `_` and `.`, never starting with a dot; `oos-report` when nothing is left):
 
 | File | What |
@@ -77,7 +78,9 @@ more than it must rather than less:
    addresses, six groups of one or two hex digits between `:` or `-` or three of four between dots, become
    `xx:xx:xx:xx:xx:xx`.
    IPv4 with dashes (`ip-198-51-100-7`) is masked too; a number with a leading zero is no part of an address
-   (`00.01.03.00` is a version). The user and password of a URL (`smb://name@host`) become `<removed>`.
+   (`00.01.03.00` is a version), so a zero-padded address (`198.051.100.007`, which the tools on the scope do not
+   print) stays. The user and password of a URL (`smb://name@host`, up to the last `@` before the path) become
+   `<removed>`.
 3. Names on a network: labels of letters (also not ASCII), digits and `-` between dots whose last label has two
    letters or more (`time.home.lan`, `scope.local`) become `<removed>`, except file and device names (an ending such
    as `.log`, `.json`, `.conf`, `.tar`, `.new`, or a first label of 6 or more hex digits as in `fe330000.mmc`), a

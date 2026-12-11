@@ -117,13 +117,17 @@ impl Ui {
     /// The preview: each part with its size, what is taken out, where to send it.
     fn report_lines(&self) -> Vec<String> {
         let mut d = vec!["Report a problem".to_string()];
+        // two parts a line: with the cadence log and the notes the list stays inside the screen
         if let Some(r) = &self.report.made {
-            d.extend(r.preview().iter().map(|(t, n)| format!("{}  {}", t, si_short(*n as f64, "B"))));
+            let parts: Vec<String> =
+                r.preview().iter().map(|(t, n)| format!("{}  {}", t, si_short(*n as f64, "B"))).collect();
+            d.extend(parts.chunks(2).map(|c| c.join("   ·   ")));
         }
         d.extend([
             "The text holds no serial numbers, addresses or keys".into(),
             "The screenshot shows the screen as it was".into(),
-            "Attach it to an issue: github.com/dekajoule/oos/issues".into(),
+            "GitHub takes no .tar: zip or gzip it, then attach it".into(),
+            "to an issue at github.com/dekajoule/oos/issues".into(),
             "Tap to close".into(),
         ]);
         d
@@ -171,18 +175,24 @@ pub(super) fn layout_report() -> crate::report::Report {
 fn next_path(dir: &std::path::Path, created: &str) -> std::path::PathBuf {
     let d: String = created.chars().filter(|c| c.is_ascii_digit()).collect();
     let stem = format!("oos-report-{}-{}", &d[..8.min(d.len())], &d[8.min(d.len())..]);
-    let taken = std::fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|e| {
-        let n = e.file_name().to_string_lossy().into_owned();
-        let rest = n.strip_prefix(&stem)?.strip_suffix(".tar")?;
-        if rest.is_empty() {
-            Some(1)
-        } else {
-            rest.strip_prefix('-')?.parse::<u32>().ok()
-        }
-    });
+    let taken = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_string_lossy().strip_prefix(&stem).and_then(number));
     match taken.max() {
         None => dir.join(format!("{}.tar", stem)),
         Some(n) => dir.join(format!("{}-{}.tar", stem, n + 1)),
+    }
+}
+
+/// The number of a report in its hour from what follows the hour in its name: `.tar` 1, `-7.tar` 7.
+fn number(rest: &str) -> Option<u32> {
+    let rest = rest.strip_suffix(".tar")?;
+    if rest.is_empty() {
+        Some(1)
+    } else {
+        rest.strip_prefix('-')?.parse().ok()
     }
 }
 
@@ -200,8 +210,14 @@ fn rotate(dir: &std::path::Path, new: &std::path::Path) {
             Some((m.modified().ok()?, e.path(), m.len()))
         })
         .collect();
-    // newest first; the new one first of all
-    v.sort_by(|a, b| (b.1 == new).cmp(&(a.1 == new)).then(b.0.cmp(&a.0)).then(b.1.cmp(&a.1)));
+    // newest first, the new one first of all; within one modification time by the hour and the number in the name
+    // (`-10` after `-9`, not before it as text)
+    let key = |p: &std::path::Path| {
+        let n = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let hour = n.get(..25).unwrap_or("").to_string();
+        (hour, n.get(25..).and_then(number).unwrap_or(0))
+    };
+    v.sort_by(|a, b| (b.1 == new).cmp(&(a.1 == new)).then(b.0.cmp(&a.0)).then(key(&b.1).cmp(&key(&a.1))));
     let mut total = 0;
     for (i, (_, p, len)) in v.iter().enumerate() {
         total += len;
@@ -340,7 +356,7 @@ mod tests {
         u.report_made(a_report());
         assert!(u.menu_open && u.menu == MenuId::Report && u.parent == Some(MenuId::Main));
         let d = u.dialog.clone().expect("the preview opens with the page");
-        assert_eq!(d[1..3], ["Log  7 B", "Screenshot  3 B"]);
+        assert_eq!(d[1], "Log  7 B   ·   Screenshot  3 B");
         assert!(d.contains(&"The text holds no serial numbers, addresses or keys".to_string()));
         assert_eq!(u.value(Item::RepContents), "2 parts, 10 B");
         u.step(0.033);
@@ -399,13 +415,36 @@ mod tests {
     fn rotation_keeps_the_new_one_over_the_byte_limit() {
         let d = oos_system::testkit::Scratch::new("ui-report-rot");
         std::fs::create_dir_all(&*d).unwrap();
-        let big = vec![0u8; (KEEP_BYTES / 2 + 1) as usize];
-        for n in ["oos-report-1.tar", "oos-report-2.tar", "oos-report-3.tar"] {
-            std::fs::write(d.join(n), &big).unwrap();
+        let name = |n: &str| d.join(format!("oos-report-20251211-1300{}.tar", n));
+        // the new one alone is over the limit: it stays, the others go
+        std::fs::write(name(""), vec![0u8; (KEEP_BYTES + 1) as usize]).unwrap();
+        for n in ["-2", "-3"] {
+            std::fs::write(name(n), b"x").unwrap();
         }
-        rotate(&d, &d.join("oos-report-1.tar"));
-        let left: Vec<bool> =
-            ["1", "2", "3"].iter().map(|n| d.join(format!("oos-report-{}.tar", n)).exists()).collect();
-        assert!(left[0] && left.iter().filter(|x| **x).count() == 1, "{:?}", left);
+        rotate(&d, &name(""));
+        assert!(name("").exists() && !name("-2").exists() && !name("-3").exists());
+        // the same modification time for all: the higher number is the newer one (`-10` after `-9`)
+        std::fs::remove_file(name("")).unwrap();
+        let t = std::fs::FileTimes::new().set_modified(std::time::SystemTime::UNIX_EPOCH);
+        for k in 1..=10 {
+            let f = std::fs::File::create(name(&format!("-{}", k))).unwrap();
+            f.set_times(t).unwrap();
+        }
+        rotate(&d, &name("-10"));
+        let left: Vec<u32> = (1..=10).filter(|k| name(&format!("-{}", k)).exists()).collect();
+        assert_eq!(left, [6, 7, 8, 9, 10]);
+    }
+
+    /// The preview of a report of every section, the cadence log and a note among them, fits the screen.
+    #[test]
+    fn the_largest_preview_fits_the_screen() {
+        let mut u = crate::ui::testkit::demo_ui();
+        let mut r = layout_report();
+        r.note("screenshot omitted: the page shows device identity");
+        u.report_made(r);
+        let d = u.dialog.clone().unwrap();
+        assert!(d.len() <= 12, "{} lines: {:?}", d.len(), d);
+        let f = u.fonts();
+        assert!(d.iter().all(|l| f.s.width(l) < u.scr.w - 120), "{:?}", d);
     }
 }

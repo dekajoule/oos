@@ -22,9 +22,9 @@ const FILE_ENDS: [&str; 36] = [
     "dtb", "auto", "lock", "ctl",
 ];
 /// The first word of a setting of `system.conf`, which a log line quotes (`pacing.clock`).
-const KEY_GROUPS: [&str; 22] = [
+const KEY_GROUPS: [&str; 21] = [
     "acq", "adc", "afg", "analysis", "autoset", "boot", "cal", "data", "decoders", "dvm", "features", "graphics",
-    "greeting", "pacing", "perf", "remote", "trig", "ui", "update", "usb", "xdma", "zone",
+    "greeting", "pacing", "perf", "remote", "trig", "update", "usb", "xdma", "zone",
 ];
 /// The regions of the time zone names (`Europe/Berlin`): a zone says where a scope is.
 const TZ_REGIONS: [&str; 11] = [
@@ -222,13 +222,15 @@ fn mac_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
     done(at - i)
 }
 
-/// The user and password of a URL (`smb://name@host`, `ftp://user:pw@host`): after `://`, up to the `@`.
+/// The user and password of a URL (`smb://name@host`, `ftp://user:pw@host`): after `://`, up to the last `@` before
+/// the path (a password may hold a raw `@`).
 fn userinfo_at(b: &[u8], i: usize) -> Option<(usize, usize, String)> {
     if !b[i..].starts_with(b"://") {
         return None;
     }
-    let n = b[i + 3..].iter().take(256).take_while(|c| !b"/@ \t\"'<>".contains(c)).count();
-    (n > 0 && b.get(i + 3 + n) == Some(&b'@')).then(|| (3, n, REMOVED.into()))
+    let authority = b[i + 3..].iter().take(256).take_while(|c| !b"/ \t\"'<>".contains(c)).count();
+    let n = b[i + 3..i + 3 + authority].iter().rposition(|&c| c == b'@')?;
+    (n > 0).then(|| (3, n, REMOVED.into()))
 }
 
 /// IPv4 where a number starts (no digit or dot before it), also glued to a word (`lease198.51.100.7`) or with dashes

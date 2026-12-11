@@ -54,8 +54,9 @@ body:
     attributes:
       label: Report bundle
       description: >-
-        Attach the file from Menu > System > Report a problem (drag the `.tar` into this field). It holds the build,
-        the settings and the log with serial numbers, addresses and keys taken out.
+        The file from Menu > System > Report a problem. GitHub takes no `.tar`: zip it, or `gzip` it to a `.tar.gz`,
+        then drag it into this field. It holds the build, the settings and the log with serial numbers, addresses and
+        keys taken out.
   - type: textarea
     id: logs
     attributes:
