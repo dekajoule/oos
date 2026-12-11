@@ -880,6 +880,9 @@ fn the_admitted_newest_of_a_fed_batch_is_marked_and_its_number_kept() {
 #[test]
 fn a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record() {
     let (mut l, f) = fixture();
+    // `acq.flow = off` (ADR 0122; `Port` sets it back): the raw read after the feed, nothing armed ahead; with it on
+    // the read takes its bytes before the prearm (`liverun::flow::compressed_batches_armed_ahead_keep_the_stop_exact`)
+    plan::force_flow(Some(false));
     let c = own_counters(&mut l);
     lock(&l.out).want.as_mut().unwrap().compress = 4;
     let w: &'static Admit = Box::leak(Box::new(Admit {

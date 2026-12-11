@@ -5,8 +5,8 @@
 
 use super::*;
 
-// `acq.flow = on` (ADR 0121). Break it catches: batches of the live compression not armed ahead with the
-// switch on, or armed ahead with it off; a STOP that disarms a compressed batch armed ahead (the ring of the last batch
+// `acq.flow` (ADR 0121, on by default since ADR 0122). Break it catches: batches of the live compression not armed
+// ahead with the switch on, or armed ahead with it off; a STOP that disarms a compressed batch armed ahead (the ring of the last batch
 // written again: no raw newest frame for the STOP, no views read again after it) instead of reading it before the
 // hold; or a batch armed ahead after a STOP was asked.
 #[test]
@@ -50,14 +50,14 @@ fn compressed_batches_armed_ahead_keep_the_stop_exact() {
     }
 }
 
-// Break it catches (ADR 0121): `acq.flow` on by default or read from another key; a batch of the live compression armed
-// ahead with the raw read of its newest frame still due (the ring it reads again written over) or with the deep
-// measurements' window of it wanted; or a raw batch counted as one of the live compression.
+// Break it catches (ADR 0121, ADR 0122): `acq.flow` off by default or read from another key; a batch of the live
+// compression armed ahead with the raw read of its newest frame still due (the ring it reads again written over) or
+// with the deep measurements' window of it wanted; or a raw batch counted as one of the live compression.
 #[test]
-fn flow_is_opt_in_and_arms_a_compressed_batch_ahead_only_once_its_ring_is_read() {
-    use super::super::plan::{force_flow, prearm_compressed, FLOW};
-    FLOW.check_both_files();
-    assert!(!FLOW.of(None, ""), "off by default");
+fn flow_is_on_by_default_and_arms_a_compressed_batch_ahead_only_once_its_ring_is_read() {
+    use super::super::plan::{force_flow, prearm_compressed, FLOW_OFF};
+    FLOW_OFF.check_both_files();
+    assert!(!FLOW_OFF.of(None, ""), "on by default: the way back not set");
     let mut m = Model::default();
     ch(&mut m, &[0]);
     tdiv(&mut m, 5e-5);
