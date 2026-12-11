@@ -54,6 +54,12 @@ fn addresses_are_masked() {
         ("key AAAAC3NzaC1lZDI1NTE5AAAAIGh/q2Xz9k/Lmn0pQrSt/UvWxYz12345678 end", "key <removed> end"),
         ("pw 0123456789abcdef0123, token ab12cd34ef56gh78", "pw <removed>, token <removed>"),
         ("url-safe Zm9vYmFy_LTk3NDU-YWJjZGVm-Z2hpams1 end", "url-safe <removed> end"),
+        ("host ip-198-51-100-7 and ip-10-1-2-3.", "host ip-x.x.x.x and ip-10.1.x.x."),
+        (
+            "mount smb://scope@nas/x, ftp://user:hunter2@198.51.100.9/",
+            "mount smb://<removed>@nas/x, ftp://<removed>@x.x.x.x/",
+        ),
+        ("ftp://u:p@ss@nas/x", "ftp://<removed>@nas/x"),
         ("mdns münchen.local and ñandú-lab.home.lan.", "mdns <removed> and <removed>."),
     ] {
         assert_eq!(r.line(a), b, "{}", a);
@@ -72,6 +78,7 @@ fn what_is_no_address_stays() {
         "/tmp/oos-ui.log oos-ui.new report.json /sys/devices/platform/fe330000.mmc xdma.ko e.g. a.b",
         "pacing.clock = flip, acq.cadence_log on, https://github.com/dekajoule/oos pool.ntp.org",
         "192.168.x.x x.x.x.x x:x::x xx:xx:xx:xx:xx:xx <removed>",
+        "firmware 00.01.03.00, date 2026-12-11-10",
     ] {
         assert_eq!(r.line(l), l);
     }

@@ -489,6 +489,8 @@ pub enum MenuId {
     Decoders(usize),
     /// which network services run (ui/remote.rs)
     Remote,
+    /// Report a problem: what the report holds, and where it is saved (ui/report.rs)
+    Report,
     /// the SSH server: password, host key, trusted keys (ui/ssh.rs)
     Ssh,
     /// mice and keyboards through a Bluetooth stick (ui/bt.rs)
@@ -880,6 +882,8 @@ pub struct Ui {
     /// NTP worker and schedule (ui/time.rs)
     ntp: time::NtpUi,
     ssh: ssh::SshUi,
+    /// the page Report a problem and its report (report.rs)
+    report: report::ReportUi,
     /// System > Network > Remote services > Allowed (ui/remote.rs)
     remote: remote::RemoteUi,
     /// the system clock was set in this boot (NTP or by hand): file names carry the date
