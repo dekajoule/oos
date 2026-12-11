@@ -6,13 +6,14 @@
 # password and with a key, copies a key with ssh-copy-id and files with scp -O, with scp over SFTP (OpenSSH's default
 # since 9.0) and with sftp, and checks the guards: no listener
 # without remote.ssh, net.allow or the loaded firewall; password login only off while a trusted key exists; password
-# and host key the same after a "power cycle". Needs Docker and one finished image build (its busybox), and
+# and host key the same after a "power cycle". Needs Docker on an arm64 host and one finished image build (its busybox), and
 # rootfs/out/nft, rootfs/out/dropbearmulti and rootfs/out/sftp-server (rootfs/build-nft.sh, rootfs/build-dropbear.sh,
 # rootfs/build-sftp-server.sh).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 . "$root/tools/lib/sim.sh"
+native_arm64_test ssh-sim.sh || exit 0
 out="$root/rootfs/out"
 w="${TMPDIR:-/tmp}/oos-ssh-sim"
 rm -rf "$w"; mkdir -p "$w"
