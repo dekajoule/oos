@@ -266,6 +266,33 @@ fn refusals_write_nothing() {
     assert!(install(&mut f.card(), &f.state(), &package(5, "20261104-000000"), &[pk()], &opt).unwrap().written);
 }
 
+/// A release candidate and its final release (ADR 0119): the downgrade check reads the build, never the release tag.
+/// The final release, built after its candidates, goes over them; a candidate after it is a downgrade; the next
+/// version's candidate, built later, goes over the final release. The tags sort the other way as text.
+#[test]
+fn a_release_candidate_and_its_final_release_are_ordered_by_their_build() {
+    let f = Fake::new("candidate", Some(1));
+    let release = |n: u8, tag: &str, build: &str| {
+        let r = pkg::Release { seed: [7; 32], tag, attestation: [0xab; 32] };
+        pkg::build_release(&SEED, &r, build, "6.12.115+", &bootimg(n), &[]).unwrap()
+    };
+    let rc2 = release(2, "v0.3.0-rc.2", "20261210-100000");
+    let step = |p: &[u8], opt: &InstallOpt| {
+        let r = install(&mut f.card(), &f.state(), p, &[pk()], opt);
+        confirm(&f.state(), None).unwrap();
+        r
+    };
+    assert!(step(&rc2, &RUN).unwrap().written);
+    assert!(step(&release(3, "v0.3.0", "20261212-090000"), &RUN).unwrap().written, "the final over its candidate");
+    let e = step(&rc2, &RUN).unwrap_err();
+    assert!(e.contains("older than the installed 20261212-090000"), "{}", e);
+    assert_eq!(f.region(Region::Recovery), bootimg(3));
+    assert!(step(&release(4, "v0.3.1-rc.1", "20261215-080000"), &RUN).unwrap().written, "the next candidate");
+    let opt = InstallOpt { downgrade: true, ..RUN };
+    assert!(step(&rc2, &opt).unwrap().written, "an older candidate with --downgrade");
+    assert_eq!(f.region(Region::Recovery), bootimg(2));
+}
+
 #[test]
 fn foreign_slot_data_and_layout_are_refused() {
     let f = Fake::new("foreign", Some(1));
