@@ -181,10 +181,10 @@ proof that the full exit evidence is complete. Step 3d was added to the series a
 | 3 | open | #912, #921, #924–#927, #932, #952, #959, #961, #1022 and #1088 landed grant, hold and cadence slices, #1088 the lock per view by its rate; whole-path exit evidence remains open. |
 | 4 | open | #963 and #965 landed the near rule and multichannel code walk; shared refinement and remaining consumers are open. |
 | 5 | open | #1027 and #1045 landed dirty-row folding; screen clear and difference planes remain open. |
-| 6 | open | #970 and #973 landed band geometry and batch drawing, step 7 PR 2 Dots in the bands; remaining routes and bounds are open. |
-| 7 | open | #971 landed Dots on the codes route, PR 2 Dots in the batch bands; worst-case bounds remain open. |
+| 6 | open | #970 and #973 landed band geometry and batch drawing, #1129 the Dots in them; remaining routes and bounds are open. |
+| 7 | open | #971 landed Dots on the codes route, #1129 put them into the batch bands; worst-case bounds remain open. |
 | 8 | open | #981 landed per-frame measurements on the codes route; shared-pass statistics remain open. |
-| 9 | open | #980 landed dense zoom on the codes route, step 7 PR 2 its Dots in the zoom bands; sparse zoom and remaining gates are open. |
+| 9 | open | #980 landed dense zoom on the codes route, #1129 its Dots in the zoom bands; sparse zoom and remaining gates are open. |
 | 10 | open | #962 landed software Average from read-out words; remaining semantics and removal of replaced decode need proof. |
 
 Each item below is a PR topic; split further when required to keep review bounded. If the gate is adopted, each
@@ -1293,9 +1293,10 @@ drawer. Now they go into the batch's bands as the lines do (`bands::Bands::draw`
 band takes the samples of its global columns (`fastdraw::deposit_dots_codes_band`), each column's samples found from
 its own edge (`dots_walk` over a column range), so bands that partition the width put together are
 `deposit_dots_codes` over it, pixel for pixel. The rows a frame's Dots can take are worked out once a frame
-(`fold::dots_rows`), not once a band. The memory a batch of Dots is drawn into is one picture whatever the number of
-drawers, charged once. Cost a frame: the samples of each band once, as before over the whole width, plus a lock per
-band. Behaviour: unchanged (pictures and trigger statistics). Proof: host tests
+(`fold::dots_rows`), not once a band, so every band keeps the rows of the whole frame, also a band its samples do not
+reach (lines keep a band's own rows): the barrier then reads those rows of that band, which hold no counts. The memory
+a batch of Dots is drawn into is one picture whatever the number of drawers, charged once. Cost a frame: the samples
+of each band once, as before over the whole width, plus a lock per band. Behaviour: unchanged (pictures and trigger statistics). Proof: host tests
 `drawpipe::tests::bands::a_batch_in_bands_is_one_picture_whoever_draws_it` (lines and Dots, 1, 2 and 4 channels, the
 helper alone and 1, 2 and 4 workers: pictures and statistics equal `draw_frame`, one band set a batch, no drawer's own
 set, every charge back), `drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands` (Dots
