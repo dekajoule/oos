@@ -130,7 +130,7 @@ dependencies = [
 
 [[package]]
 name = "oos-fpgad"
-version = "0.2.3"
+version = "0.3.0-rc.1"
 dependencies = [
  "libc",
  "oos-hal",
@@ -138,7 +138,7 @@ dependencies = [
 
 [[package]]
 name = "oos-hal"
-version = "0.2.3"
+version = "0.3.0-rc.1"
 dependencies = [
  "ed25519-dalek",
  "libc",
