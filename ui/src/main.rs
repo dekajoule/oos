@@ -61,8 +61,8 @@ use oos_remote::{announce, hislip, http, vxi11};
 // the model and the settings table (ADR 0064): their paths in this crate stay `crate::model` and the like
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
-    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown,
-    sntp, ssh, sysconf, system, usbtmc,
+    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, report,
+    shutdown, sntp, ssh, sysconf, system, usbtmc,
 };
 
 use gfx::Canvas;
@@ -527,6 +527,9 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
         if let Some(p) = ui.asks.shot.take() {
             save_shot(ui, cv, p, shot_n);
         }
+        if let Some(p) = ui.asks.report.take() {
+            save_report(ui, cv, &p);
+        }
     }
     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
     for line in text.lines() {
@@ -611,6 +614,18 @@ fn save_shot(ui: &mut Ui, cv: &Canvas, p: String, n: &mut u32) {
         }
         Ok(()) => ui.toast(&format!("Saved {}", path)),
         Err(e) => ui.toast(&format!("Screenshot failed: {}", e)),
+    }
+}
+
+/// The problem report of the picture just made (ADR 0120, docs/report.md), as the control FIFO's `report <path>`
+/// asks: the tar into `path`, its size and checksum into the log.
+fn save_report(ui: &mut Ui, cv: &Canvas, path: &str) {
+    let p = std::path::Path::new(path);
+    let stem = p.file_stem().map_or("oos-report".into(), |s| s.to_string_lossy().into_owned());
+    let b = cmd::report::gather(ui, Some(store::png_of(cv)), std::path::Path::new("/")).bundle(&stem);
+    match store::write_durable(p, &b.bytes) {
+        Ok(()) => eprintln!("oos-ui: report {}: {} bytes, sha256 {}", path, b.bytes.len(), b.sha256),
+        Err(e) => eprintln!("oos-ui: report {} not saved: {}", path, e),
     }
 }
 
@@ -1419,8 +1434,8 @@ impl Device {
         if let Some(g) = self.gpu.as_mut() {
             let r: Result<(), String> = (|| {
                 // the picture comes back only for someone who wants it: the web page, a screenshot, and twice a
-                // second for SCPI and the rest
-                let shot = self.ui.asks.shot.is_some();
+                // second for SCPI and the rest; a screenshot and a report get the frame of their step
+                let shot = self.ui.asks.picture_now();
                 // and every frame for a monitor that gets the panel's picture from the CPU (its buffers could not be
                 // given to the GPU), else it would show a picture up to half a second old
                 let hdmi_cpu = self.hdmi.is_some() && self.hdmi_gpu == Some(false);
@@ -1591,6 +1606,9 @@ impl Device {
         // of a step whose picture went to the panel: a held one waits (its `cv` may be older, from the GPU)
         if let Some(p) = self.ui.asks.shot.take_if(|_| !self.disp.holding()) {
             save_shot(&mut self.ui, &self.cv, p, &mut self.shot_n);
+        }
+        if let Some(p) = self.ui.asks.report.take_if(|_| !self.disp.holding()) {
+            save_report(&mut self.ui, &self.cv, &p);
         }
         for c in self.ui.asks.panel.drain(..) {
             self.inp.send(&board::board().panel_cmd(c));
