@@ -309,6 +309,11 @@ impl Ui {
 
     /// Recomputes the active analyser from the last record (every captured sample of the window).
     pub(in crate::ui) fn analyzer_update(&mut self) {
+        self.analyzer_update_view(AnalyzerView::Panel);
+    }
+
+    /// Computes the requesting display's analyser; only the panel can end its spectrum view.
+    pub(in crate::ui) fn analyzer_update_view(&mut self, display: AnalyzerView) {
         // a source that is off shows nothing: the first channel that is on takes over
         if let Some(on) = (0..NCH).find(|&c| self.m.ch[c].on) {
             for src in [&mut self.m.spec_src, &mut self.m.eye_src] {
@@ -330,8 +335,8 @@ impl Ui {
             self.azr.spec_t = self.now;
         }
         let view = if beside { AView::Spectrum } else { self.m.view };
-        if view != AView::Spectrum {
-            // the spectrum is not shown: its rows start afresh when it comes back, as a new view does
+        if matches!(display, AnalyzerView::Panel) && view != AView::Spectrum {
+            // the panel spectrum is not shown: its rows start afresh when it comes back, as a new view does
             self.azr.peak_rows.clear();
         }
         if view == AView::Scope {
