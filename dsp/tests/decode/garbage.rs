@@ -83,7 +83,7 @@ fn per_bit(n: usize, samples_per_bit: f64) -> usize {
 }
 
 #[test]
-fn usb_family_and_modbus_hostile_samples_have_bounded_output() {
+fn garbage_on_serial_can_i3c_usb_and_modbus_has_bounded_output() {
     let mut random = rng(0x5eed_1234);
     let check = |name: &str, n: usize, spb: f64, packets: usize| {
         assert!(packets <= per_bit(n, spb), "{name}: {packets} packets from {n} samples at {spb} samples per bit");
@@ -114,8 +114,14 @@ fn usb_family_and_modbus_hostile_samples_have_bounded_output() {
                     }
                 }
                 check("usb_pd", end, 40.0, usbpd(x, 1.0 / 12e6, 1.65, 0.2).len());
+                // I3C has no configured bit rate: each output requires a clock or data transition.
+                let i3c_packets = i3c(x, y, &[0x08, 0x7e], 1.65, 0.2);
+                assert!(i3c_packets.len() <= end / 2 + 4, "i3c: {} packets", i3c_packets.len());
                 for invert in [false, true] {
+                    check("can", end, 20.0, can(x, 1e-7, 500e3, 1.65, 0.2, invert).len());
+                    check("can_fd", end, 5.0, can_fd(x, 1e-7, 500e3, 2e6, 1.65, 0.2, invert).len());
                     for parity in [Parity::None, Parity::Even, Parity::Odd] {
+                        check("uart", end, 10.0, uart(x, 1e-5, 9600.0, 8, parity, 1.65, 0.2, invert).len());
                         check("modbus_rtu", end, 10.0, modbus_rtu(x, 1e-5, 9600.0, parity, 1.65, 0.2, invert).len());
                         for bits in [7, 8] {
                             let records = modbus_ascii(x, 1e-5, 9600.0, bits, parity, 1.65, 0.2, invert);
