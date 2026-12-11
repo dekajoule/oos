@@ -4,6 +4,9 @@
 """release.py: the tags of a release and the maintainer's steps that publish one on GitHub (ADR 0119).
 
     tools/release.py kind TAG                         `final` (vX.Y.Z) or `rc` (vX.Y.Z-rc.N); exit 2 for any other tag
+    tools/release.py tree TAG                         `kind`, and exit 1 when the tree cannot be that release: the
+                                                      crates' version, changelog.d/, the notes (the release job, first)
+    tools/release.py notes TAG                        the changes of the release, for the notes of its draft
     tools/release.py status TAG                       draft, prerelease, latest and the checks below, changes nothing
     tools/release.py publish TAG [--latest] [--execute]
                                                       the draft becomes a published release: a release candidate as a
@@ -13,11 +16,17 @@
                                                       it then is no prerelease any more
     tools/release.py public TAG                       SHA256SUMS and the .GEL downloaded without a login, compared
 
+The crates (hal, dsp, ui, fpgad) are at the tag's version, X.Y.Z; a release candidate's at X.Y.Z-rc.N or at X.Y.Z,
+so the release's version pull request may come before its first candidate. A final release has nothing left in
+changelog.d/ and its notes are its section `## X.Y.Z` of CHANGELOG.md; a release candidate's are the changes in
+changelog.d/, or that section when the version pull request already wrote it. Notes without a change refuse the tag.
+
 Without --execute, publish and latest only print the `gh release edit` they would run. Before either they check the
 release: it exists, SHA256SUMS lists every file of it but the .sigstore.json bundles with the SHA-256 GitHub reports
-for that file, and `tools/release-sources.sh check` finds every source file. GitHub's own rule for latest (the newest
-by date and version) is never left to decide: every edit says `--latest` or `--latest=false`. Publishing stays the
-maintainer's act; nothing here publishes by itself, and the release workflow only drafts.
+for that file, `tools/release-sources.sh check` finds every source file, and the notes no longer ask for them.
+GitHub's own rule for latest (the newest by date and version) is never left to decide: every edit says `--latest` or
+`--latest=false`. Publishing stays the maintainer's act; nothing here publishes by itself, and the release workflow
+only drafts.
 
 The repository is $GH_REPO (default dekajoule/oos); `gh` acts with its login, or as the App through
 `tools/as-agent.sh tools/release.py ...`. Exit 0 when the step passed or would pass, 1 when a check fails, 2 for a wrong
@@ -29,14 +38,20 @@ import os
 import re
 import subprocess
 import sys
-import tempfile
 import urllib.request
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import changelog  # noqa: E402 - tools/changelog.py, beside this file
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CRATES = ("hal", "dsp", "ui", "fpgad")
+# the line of the draft's notes that the maintainer removes once the sources are attached (.github/workflows/image.yml)
+STILL_TO_ADD = "Still to add before this draft is published, the sources a release carries:"
 FINAL = re.compile(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 RC = re.compile(FINAL.pattern + r"-rc\.([1-9][0-9]*)")
 RC_LATEST = ("a release candidate as latest: /releases/latest, the install and update pages of the wiki and the "
-             "kernel source of every CI image build then point to {tag}; it stops being a prerelease")
+             "kernel source of every CI image build then point to {tag}; it stops being a prerelease for good and "
+             "stays a normal release after the final one")
 
 
 def kind(tag):
@@ -46,6 +61,59 @@ def kind(tag):
     if RC.fullmatch(tag):
         return "rc"
     return None
+
+
+def section(text, version):
+    """The lines of the section `## version` of CHANGELOG.md, without blank lines at either end ([] when none)."""
+    lines = text.split("\n")
+    if "## " + version not in lines:
+        return []
+    start = lines.index("## " + version) + 1
+    end = next((k for k in range(start, len(lines)) if lines[k].startswith("## ")), len(lines))
+    out = lines[start:end]
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def notes(root, tag):
+    """The changes of the release `tag` for its notes, as text; ValueError when there is none to name."""
+    final = kind(tag) == "final"
+    version = tag[1:].split("-rc.")[0]
+    with open(os.path.join(root, changelog.LOG), encoding="utf-8") as f:
+        text = f.read()
+    lines = section(text, version)
+    if not final:
+        # the changes in changelog.d/ after the section of the version pull request, or after `## Unreleased`
+        lines = changelog.merged(lines or changelog.split(text)[1], changelog.fragments(root))
+    if not lines:
+        where = "## " + version if final else f"changelog.d/ or a section ## {version}"
+        raise ValueError(f"no changes recorded for {tag} (in {where} of CHANGELOG.md): is the tag on the right commit?")
+    if final:
+        return "\n".join(lines) + "\n"
+    return (f"A release candidate of {version}, to try before the release: a prerelease, not the latest release. "
+            "The changes since the last release:\n\n" + "\n".join(lines) + "\n")
+
+
+def tree_problems(root, tag):
+    """Why the tree at `root` cannot be the release `tag` (a tag in the scheme); [] when it can."""
+    version = tag[1:]
+    want = [version] if kind(tag) == "final" else [version, version.split("-rc.")[0]]
+    out = []
+    for c in CRATES:
+        with open(os.path.join(root, c, "Cargo.toml"), encoding="utf-8") as f:
+            lines = f.read().split("\n")
+        if not any(f'version = "{v}"' in lines for v in want):
+            out.append(f"{c}/Cargo.toml is not at version {' or '.join(want)}")
+    try:
+        if kind(tag) == "final" and changelog.fragments(root):
+            out.append(f"changelog.d/ still holds changes: run tools/changelog.py --release {version} first")
+        notes(root, tag)
+    except ValueError as e:
+        out.append(str(e))
+    return out
 
 
 def repo():
@@ -60,8 +128,8 @@ def gh(*args):
 
 
 def view(tag):
-    """The release as GitHub reports it: isDraft, isPrerelease, assets [{name, digest}], latest (bool)."""
-    r = json.loads(gh("release", "view", tag, "--json", "tagName,isDraft,isPrerelease,assets"))
+    """The release as GitHub reports it: isDraft, isPrerelease, assets [{name, digest}], body, latest (bool)."""
+    r = json.loads(gh("release", "view", tag, "--json", "tagName,isDraft,isPrerelease,assets,body"))
     try:
         latest = json.loads(gh("release", "view", "--json", "tagName"))["tagName"]
     except subprocess.CalledProcessError:
@@ -96,9 +164,11 @@ def sums_problems(text, assets):
 def checks(tag, r):
     """The problems that keep the release from being published or made latest; [] when there are none."""
     names = [a["name"] for a in r["assets"]]
+    out = [f"the notes still say \"{STILL_TO_ADD}\": remove that part once the sources are attached"] \
+        if STILL_TO_ADD in (r.get("body") or "") else []
     if "SHA256SUMS" not in names:
-        return ["the release has no SHA256SUMS"]
-    out = sums_problems(gh("release", "download", tag, "--pattern", "SHA256SUMS", "--output", "-"), r["assets"])
+        return out + ["the release has no SHA256SUMS"]
+    out += sums_problems(gh("release", "download", tag, "--pattern", "SHA256SUMS", "--output", "-"), r["assets"])
     s = subprocess.run([os.path.join(ROOT, "tools/release-sources.sh"), "check", tag], capture_output=True, text=True,
                        env=dict(os.environ, GH_REPO=repo()))
     if s.returncode:
@@ -158,8 +228,8 @@ def main(argv):
     want_latest = "--latest" in args
     rest = [a for a in args if a not in ("--execute", "--latest")]
     usage = __doc__.strip().split("\n\n")[1]
-    if len(rest) != 2 or rest[0] not in ("kind", "status", "publish", "latest", "public") or \
-            ((execute or want_latest) and rest[0] in ("kind", "status", "public")) or \
+    if len(rest) != 2 or rest[0] not in ("kind", "tree", "notes", "status", "publish", "latest", "public") or \
+            ((execute or want_latest) and rest[0] in ("kind", "tree", "notes", "status", "public")) or \
             (want_latest and rest[0] == "latest"):
         print(usage, file=sys.stderr)
         return 2
@@ -172,6 +242,16 @@ def main(argv):
     if step == "kind":
         print(k)
         return 0
+    if step in ("tree", "notes"):
+        try:
+            problems = tree_problems(ROOT, tag)
+        except (OSError, ValueError) as e:
+            problems = [str(e)]
+        for p in problems:
+            print(f"release.py: {p}", file=sys.stderr)
+        if not problems:
+            print(k if step == "tree" else notes(ROOT, tag), end="\n" if step == "tree" else "")
+        return 1 if problems else 0
     if step == "public":
         return public(tag)
     try:
@@ -185,7 +265,7 @@ def main(argv):
         print(f"  not ready: {p}")
     if step == "status":
         if not problems:
-            print("  SHA256SUMS and the source files are complete")
+            print("  SHA256SUMS, the source files and the notes are complete")
         return 1 if problems else 0
     try:
         edit, warn = edit_args(step, tag, r, want_latest)

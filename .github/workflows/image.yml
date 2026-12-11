@@ -169,9 +169,9 @@ jobs:
             cat strict.txt
             exit 1
           fi
-  # For a tag `vX.Y.Z` or `vX.Y.Z-rc.N` (tools/release.py kind): a DRAFT of the release with what was built here,
-  # its checksums and the changelog of that version (of a release candidate: the changes in changelog.d/), a release
-  # candidate as a prerelease. Nothing is published: the maintainer looks at the draft, adds the sources that a release
+  # For a tag `vX.Y.Z` or `vX.Y.Z-rc.N` (tools/release.py tree, ADR 0119): a DRAFT of the release with what was built
+  # here, its checksums and the changelog of that version (tools/release.py notes), a release candidate as a
+  # prerelease. Nothing is published: the maintainer looks at the draft, adds the sources that a release
   # carries (tools/release-sources.sh names them, and the notes of the draft list them), and publishes it
   # (tools/release.py publish).
   # The attestation (ADR 0103) is signed with a token of this job only: id-token for the signing certificate of this
@@ -198,6 +198,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      # first: a tag outside the scheme, or a tree that cannot be that release, is neither signed nor attested
+      # (tools/release.py tree: vX.Y.Z or vX.Y.Z-rc.N, the version of the crates, changelog.d/, the notes; ADR 0119)
+      - name: The tag and the tree of the release
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          kind=$(python3 -I tools/release.py tree "$TAG") || {
+            echo "::error::$TAG is no release of this tree (the lines above say why)"
+            exit 1
+          }
+          echo "kind=$kind" >> "$GITHUB_OUTPUT"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: oos-image-ARM64
@@ -241,24 +253,6 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           version=${TAG#v}
-          # a final release or a release candidate (ADR 0119); any other tag is no release
-          kind=$(python3 -I tools/release.py kind "$TAG") || {
-            echo "::error::$TAG is no release tag: vX.Y.Z, or vX.Y.Z-rc.N for a release candidate"
-            exit 1
-          }
-          # the tag is the version of the crates
-          # the changes not yet released are in CHANGELOG.md now (tools/changelog.py --release, ADR 0065); a release
-          # candidate leaves them in changelog.d/, its notes list them
-          if [ "$kind" = final ] && ls changelog.d/*.md 2>/dev/null | grep -qv '/README.md$'; then
-            echo "::error::changelog.d/ still holds changes: run tools/changelog.py --release $version first"
-            exit 1
-          fi
-          for c in hal dsp ui fpgad; do
-            grep -qx "version = \"$version\"" "$c/Cargo.toml" || {
-              echo "::error::$c/Cargo.toml is not at version $version"
-              exit 1
-            }
-          done
           cp built/boot/out/*.GEL release/
           (cd release && sha256sum -- * > SHA256SUMS)
           # what the attestation names: every file of the draft, SHA256SUMS too, and the source archives the build
@@ -266,16 +260,8 @@ jobs:
           (cd release && sha256sum -- *) > subjects.sha256
           cat built/sources.sha256 >> subjects.sha256
           {
-            if [ "$kind" = rc ]; then
-              echo "A release candidate of ${version%-rc.*}, to try before the release: a prerelease, not the latest"
-              echo "release. The changes since the last release:"
-              echo
-              # the changes not yet released, without the heading `## Unreleased`
-              python3 -I tools/changelog.py | sed '1,2d'
-            else
-              # the section of this version in the changelog
-              awk -v v="## $version" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md
-            fi
+            # the section of this version in the changelog; of a release candidate the changes in changelog.d/
+            python3 -I tools/release.py notes "$TAG"
             echo
             echo "---"
             echo
@@ -291,6 +277,7 @@ jobs:
             echo "or \`tools/release-verify.py --tag $TAG FILE\`"
             echo "([docs/update.md]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/blob/$TAG/docs/update.md#where-a-release-comes-from))."
             echo
+            # tools/release.py publish refuses while this line is in the notes
             echo "Still to add before this draft is published, the sources a release carries:"
             echo
             echo '```'
@@ -316,6 +303,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ github.ref_name }}
+          KIND: ${{ steps.tag.outputs.kind }}
         run: |
           if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
             echo "::notice::the release $TAG exists already: nothing is changed; the files are in the artifact"
@@ -324,6 +312,6 @@ jobs:
           # a release candidate is a prerelease and never latest; whether a final release becomes latest is said when
           # it is published (tools/release.py publish)
           rc=()
-          [ "$(python3 -I tools/release.py kind "$TAG")" = rc ] && rc=(--prerelease --latest=false)
+          [ "$KIND" = rc ] && rc=(--prerelease --latest=false)
           gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag "${rc[@]}" \
             --title "OOS ${TAG#v}" --notes-file notes.md release/*

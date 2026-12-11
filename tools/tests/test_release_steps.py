@@ -4,6 +4,7 @@
 that keeps a made-up release in a file and changes it as `gh release edit` would; the release workflow's handling of a
 release candidate; tools/changelog.py, which leaves changelog.d/ to the final release. No network."""
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -18,9 +19,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 RELEASE = ROOT / "tools/release.py"
 IMAGE_YML = ROOT / ".github/workflows/image.yml"
+_spec = importlib.util.spec_from_file_location("release", RELEASE)
+release_py = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(release_py)
 
 # `gh release view|download|edit` on $FAKE_GH/state.json: {"latest": tag or null, "releases": {tag: {isDraft,
-# isPrerelease, assets: [{name, digest}], sums}}}. Every call goes to $FAKE_GH/calls as a JSON list, one per line.
+# isPrerelease, assets: [{name, digest}], sums, body}}}. Every call goes to $FAKE_GH/calls as a JSON list, one per line.
 FAKE_GH = r'''#!/usr/bin/env python3
 import json, os, sys
 d = os.environ["FAKE_GH"]
@@ -42,7 +46,7 @@ if a[:2] == ["release", "view"]:
         print("\n".join(x["name"] for x in r["assets"]))
     else:
         print(json.dumps({"tagName": a[2], "isDraft": r["isDraft"], "isPrerelease": r["isPrerelease"],
-                          "assets": r["assets"]}))
+                          "assets": r["assets"], "body": r.get("body", "")}))
 elif a[:2] == ["release", "download"]:
     sys.stdout.write(st["releases"][a[2]]["sums"])
 elif a[:2] == ["release", "edit"]:
@@ -151,6 +155,7 @@ class Steps(unittest.TestCase):
         self.assertEqual(code, 0, out)
         self.assertIn("WARNING: a release candidate as latest", out)
         self.assertIn("kernel source", out)
+        self.assertIn("stops being a prerelease for good", out)
         self.assertIn("--prerelease=false --latest", out)
         self.assertEqual(self.edits(), [])
         self.assertEqual(self.run_("latest", "v0.3.0-rc.2", "--execute")[0], 0)
@@ -180,6 +185,15 @@ class Steps(unittest.TestCase):
             self.assertIn(why, out)
             self.assertIn("nothing is changed", out)
             self.assertEqual(self.run_("status", tag)[0], 1)
+        self.assertEqual(self.edits(), [])
+
+    def test_the_notes_no_longer_ask_for_the_sources(self):
+        r = release("v0.3.0-rc.1")
+        r["body"] = "Changes\n\n" + release_py.STILL_TO_ADD + "\n\n```\nSHA256SUMS\n```\n"
+        self.state({"v0.3.0-rc.1": r})
+        code, out = self.run_("publish", "v0.3.0-rc.1", "--execute")
+        self.assertEqual(code, 1)
+        self.assertIn("the notes still say", out)
         self.assertEqual(self.edits(), [])
 
     def test_a_file_the_sums_do_not_list_and_a_line_without_a_file(self):
@@ -215,6 +229,79 @@ class Steps(unittest.TestCase):
         self.assertIn("SHA256SUMS says", out)
 
 
+class Tree(unittest.TestCase):
+    """tools/release.py tree and notes on a made-up tree: the crates' version, changelog.d/, CHANGELOG.md."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="oos-tree-"))
+        self.addCleanup(shutil.rmtree, self.root)
+        (self.root / "changelog.d").mkdir()
+        (self.root / "changelog.d/README.md").write_text("not a change\n")
+        self.at("0.3.0")
+        self.log("# Changelog\n\n## 0.2.3\n\nFixed:\n\n- old\n")
+
+    def at(self, version, only=None):
+        for c in release_py.CRATES:
+            if only in (None, c):
+                (self.root / c).mkdir(exist_ok=True)
+                (self.root / c / "Cargo.toml").write_text(f'[package]\nname = "x"\nversion = "{version}"\n')
+
+    def log(self, text):
+        (self.root / "CHANGELOG.md").write_text(text)
+
+    def change(self, name, item):
+        (self.root / "changelog.d" / name).write_text(f"Fixed:\n\n- {item}\n")
+
+    def problems(self, tag):
+        return release_py.tree_problems(self.root, tag)
+
+    def test_a_candidate_takes_the_crates_at_its_version_or_at_the_final_one(self):
+        self.change("a.md", "a fix")
+        self.assertEqual(self.problems("v0.3.0-rc.1"), [])
+        self.at("0.3.0-rc.1")
+        self.assertEqual(self.problems("v0.3.0-rc.1"), [])
+        self.assertEqual(self.problems("v0.3.0-rc.2"), ["hal/Cargo.toml is not at version 0.3.0-rc.2 or 0.3.0",
+                                                        "dsp/Cargo.toml is not at version 0.3.0-rc.2 or 0.3.0",
+                                                        "ui/Cargo.toml is not at version 0.3.0-rc.2 or 0.3.0",
+                                                        "fpgad/Cargo.toml is not at version 0.3.0-rc.2 or 0.3.0"])
+        self.at("0.2.9")
+        self.at("0.3.0", only="ui")
+        self.assertEqual(len(self.problems("v0.3.0-rc.1")), 3, "another X.Y.Z is refused, crate by crate")
+
+    def test_a_final_release_takes_only_its_version_and_an_empty_changelog_d(self):
+        self.at("0.3.0-rc.1")
+        self.log("# Changelog\n\n## 0.3.0\n\nAdded:\n\n- new\n\n## 0.2.3\n\nFixed:\n\n- old\n")
+        self.assertEqual(self.problems("v0.3.0"), ["hal/Cargo.toml is not at version 0.3.0",
+                                                   "dsp/Cargo.toml is not at version 0.3.0",
+                                                   "ui/Cargo.toml is not at version 0.3.0",
+                                                   "fpgad/Cargo.toml is not at version 0.3.0"])
+        self.at("0.3.0")
+        self.assertEqual(self.problems("v0.3.0"), [])
+        self.assertEqual(release_py.notes(self.root, "v0.3.0"), "Added:\n\n- new\n")
+        self.change("a.md", "late")
+        self.assertIn("changelog.d/ still holds changes: run tools/changelog.py --release 0.3.0 first",
+                      self.problems("v0.3.0"))
+
+    def test_the_notes_of_a_candidate(self):
+        # no change anywhere: the tag is refused
+        self.assertEqual(len(self.problems("v0.3.0-rc.1")), 1)
+        self.assertIn("no changes recorded for v0.3.0-rc.1", self.problems("v0.3.0-rc.1")[0])
+        self.assertEqual(len(self.problems("v0.3.0")), 1, "a final release without its section too")
+        # the changes in changelog.d/
+        self.change("a.md", "a fix")
+        n = release_py.notes(self.root, "v0.3.0-rc.1")
+        self.assertTrue(n.startswith("A release candidate of 0.3.0, to try before the release"), n)
+        self.assertTrue(n.endswith("\n\nFixed:\n\n- a fix\n"), n)
+        self.assertNotIn("Unreleased", n)
+        # the version pull request came first: its section, and what came after it
+        self.log("# Changelog\n\n## 0.3.0\n\nAdded:\n\n- new\n\n## 0.2.3\n\nFixed:\n\n- old\n")
+        n = release_py.notes(self.root, "v0.3.0-rc.2")
+        self.assertTrue(n.endswith("\n\nAdded:\n\n- new\n\nFixed:\n\n- a fix\n"), n)
+        os.remove(self.root / "changelog.d/a.md")
+        self.assertTrue(release_py.notes(self.root, "v0.3.0-rc.2").endswith("\n\nAdded:\n\n- new\n"))
+        self.assertNotIn("old", release_py.notes(self.root, "v0.3.0-rc.2"))
+
+
 class Workflow(unittest.TestCase):
     """The draft of a release candidate is a prerelease and never latest; the latest release, which the image build
     reads the kernel source from, is GitHub's, which is never a draft or a prerelease."""
@@ -225,15 +312,18 @@ class Workflow(unittest.TestCase):
 
     def test_the_draft_of_a_release_candidate_is_a_prerelease(self):
         draft = self.job[self.job.index("- name: The draft"):]
-        self.assertIn('[ "$(python3 -I tools/release.py kind "$TAG")" = rc ] && rc=(--prerelease --latest=false)',
-                      draft)
+        self.assertIn("KIND: ${{ steps.tag.outputs.kind }}", draft)
+        self.assertIn('[ "$KIND" = rc ] && rc=(--prerelease --latest=false)', draft)
         self.assertIn('--draft --verify-tag "${rc[@]}"', draft)
         self.assertNotIn("--draft=false", self.text, "the workflow never publishes")
 
-    def test_a_tag_outside_the_scheme_is_no_release_and_a_candidate_keeps_changelog_d(self):
-        self.assertIn('kind=$(python3 -I tools/release.py kind "$TAG") || {', self.job)
-        self.assertIn('if [ "$kind" = final ] && ls changelog.d/*.md', self.job)
-        self.assertIn("python3 -I tools/changelog.py | sed '1,2d'", self.job)
+    def test_the_tag_and_the_tree_are_checked_before_anything_is_signed(self):
+        at = [self.job.index(s) for s in ('kind=$(python3 -I tools/release.py tree "$TAG") || {',
+                                          'echo "kind=$kind" >> "$GITHUB_OUTPUT"', "id: image-provenance",
+                                          "secrets.OOS_RELEASE_KEY", 'python3 -I tools/release.py notes "$TAG"',
+                                          "id: provenance")]
+        self.assertEqual(at, sorted(at))
+        self.assertIn(f'echo "{release_py.STILL_TO_ADD}"', self.job, "the line release.py publish looks for")
 
     def test_the_kernel_source_comes_from_the_latest_release(self):
         step = re.search(r"run: (gh release download[^\n]*)", self.text).group(1)
