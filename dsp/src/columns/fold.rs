@@ -153,7 +153,10 @@ pub fn fold_packed_bands(
     Ok(())
 }
 
-#[inline]
+/// The fold loop of both callers. Always inlined, so `fold_packed_bands` (the Lines fold of every picture) gets
+/// its constant `scale` of one and keeps its plain saturating add; as a call of its own, the loop multiplied and
+/// checked each pixel at run time on the aarch64 target.
+#[inline(always)]
 fn fold_band(
     map: &mut [u16],
     band: &mut [u16],
