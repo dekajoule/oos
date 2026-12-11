@@ -40,6 +40,10 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   (`prearm_keeps_replay`: a compressed deep record with deep measurements on) and for every record the live read takes
   only part of (`plan::partly_read`: a screen window or the compression), so the ring of the last batch stays for the
   replay and the views. Prearm's gain is at short time bases; at deep records the read takes most of the batch anyway.
+  With `acq.flow = on` (opt-in, ADR 0121) batches of the live compression are armed ahead in the Auto sweep: a STOP
+  that finds one reads it first and holds on the next pass, so the record and its views are read from the ring as
+  without the switch; a STOP published together with new settings disarms it, and that STOP keeps the record of pairs
+  without its raw final frame and views read again (the ring of the batch before is given up with the disarm).
 - A STOP while such a partly read record is being recorded lets it finish: the wait for the batch ends at the STOP only
   after twice the record's length and 50 ms (`plan::hold_grace_looks`), and the record is read and stays in the ring.
   Before, the STOP cut that wait, the arm had already written the ring over the record before, and the views after the

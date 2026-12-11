@@ -37,11 +37,17 @@ impl Asks {
     }
 }
 
+/// A front-panel key awaiting its long action or repeating after an immediate action.
+#[derive(Clone, Copy)]
+enum Held {
+    Long { key: u8, since: f64, done: bool },
+    Repeat { key: u8, since: f64, next: f64 },
+}
+
 /// What the input keeps between two events (ADR 0062).
 pub(super) struct State {
-    /// a key held on the front panel that has a long press (a channel key, Measure): the key, since when, and whether
-    /// it was held long enough for its long press already (`panel_key`)
-    pub held: Option<(u8, f64, bool)>,
+    /// a key held on the front panel (`panel_key`)
+    held: Option<Held>,
     /// a finger on the card of a channel that is on, since when (a long touch: AC/DC, as the key)
     pub card: Option<(usize, f64)>,
     /// when each knob turned last, for its acceleration (`knob_accel`)
@@ -159,33 +165,53 @@ impl Ui {
     /// A key of the front panel (the panel sends a key's code when it is pressed and 0 when it is let go): as `key`,
     /// but a key with a long press acts when it is let go, and held for `LONG_PRESS` it does its long press instead (at
     /// once, while still held): a channel key switches the channel between AC and DC coupling, Measure adds the next
-    /// usual measurement. Scripts, the control FIFO and the web remote press keys through `key`, as before.
+    /// usual measurement. History keys step immediately and repeat while held. Scripts, the control FIFO and the web
+    /// remote press keys through `key`, as before.
     pub fn panel_key(&mut self, k: u8) {
         let c = k.wrapping_sub(key::CH1) as usize;
         if (c < 4 && c < n_ch()) || k == key::MEASURE {
             // a second such key while one is held: the held one counts as a short press
             self.held_release();
-            self.input.held = Some((k, self.now, false));
+            self.input.held = Some(Held::Long { key: k, since: self.now, done: false });
             return;
         }
         if k == 0 || self.input.held.is_some() {
             self.held_release();
         }
+        let repeat = matches!(k, key::NAV_BACK | key::NAV_FWD) && self.history_keys_active();
         self.key(k);
+        if repeat {
+            self.input.held = Some(Held::Repeat { key: k, since: self.now, next: self.now + LONG_PRESS });
+        }
+    }
+
+    /// History keys must not repeat an action consumed by a dialog.
+    fn history_keys_active(&self) -> bool {
+        !self.load_slot_ask && !self.power.open && self.wlan.osk.is_none() && self.dialog.is_none()
+    }
+
+    /// Whether another history step can advance, without requesting the endpoint again.
+    fn history_can_repeat(&self, k: u8) -> bool {
+        let (pos, len) = if let Some(v) =
+            self.seg.view.filter(|v| self.seg_hw_on() && v.phase == crate::board::SegPhase::Done && v.recorded > 0)
+        {
+            (self.seg.pos, v.recorded as usize)
+        } else {
+            (self.history.pos, self.history.recs.len())
+        };
+        pos.is_some_and(|i| if k == key::NAV_BACK { i > 0 } else { i + 1 < len })
     }
 
     /// A held key let go: its own action, unless it was held long enough for its long press.
     fn held_release(&mut self) {
-        if let Some((k, _, long)) = self.input.held.take() {
-            if !long {
-                self.key(k);
-            }
+        if let Some(Held::Long { key, done: false, .. }) = self.input.held.take() {
+            self.key(key);
         }
     }
 
     /// A key held for `LONG_PRESS`: its long press once (AC/DC for a channel key, a measurement for Measure); letting
     /// it go then does nothing more. A finger held on a channel's card: AC/DC as well, and the finger's lift is no
-    /// tap.
+    /// tap. History keys repeat after the same delay, at an increasing rate.
     pub(super) fn ch_hold_poll(&mut self) {
         if let Some((c, t)) = self.input.card {
             let still = self.touch.down
@@ -199,14 +225,24 @@ impl Ui {
                 self.toggle_ac_dc(c);
             }
         }
-        if let Some((k, t, false)) = self.input.held {
+        if let Some(Held::Long { key: k, since: t, done: false }) = self.input.held {
             if self.now - t >= LONG_PRESS {
-                self.input.held = Some((k, t, true));
+                self.input.held = Some(Held::Long { key: k, since: t, done: true });
                 if k == key::MEASURE {
                     self.add_usual_meas();
                 } else {
                     self.toggle_ac_dc(k.wrapping_sub(key::CH1) as usize);
                 }
+            }
+        }
+        if let Some(Held::Repeat { key: k, since, next }) = self.input.held {
+            if self.m.run != RunState::Stop || !self.history_keys_active() || !self.history_can_repeat(k) {
+                self.input.held = None;
+            } else if self.now >= next {
+                self.key(k);
+                // Start slowly, then increase the rate with time held. At most one step per poll.
+                let interval = if self.now - since >= 2.0 * LONG_PRESS { 0.1 } else { 0.25 };
+                self.input.held = Some(Held::Repeat { key: k, since, next: self.now + interval });
             }
         }
     }

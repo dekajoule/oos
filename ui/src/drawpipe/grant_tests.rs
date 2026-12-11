@@ -43,7 +43,18 @@ fn pipe() -> (Pipe, &'static Counters) {
 /// The board's ask for a batch of `cap` frames, the legal minimum five, a pool of `pool`, a source of no time.
 fn ask(cap: u32, pool: usize, ahead: bool) -> crate::board::pipe::Ask {
     let source = Some(crate::board::pipe::Source { record_ns: 0, read_ns: 0 });
-    crate::board::pipe::Ask { cap, floor: 5, pool, ahead, in_place: false, source, bytes: 0, help_ns: 0, per_step: 1 }
+    crate::board::pipe::Ask {
+        cap,
+        floor: 5,
+        pool,
+        ahead,
+        in_place: false,
+        source,
+        bytes: 0,
+        help_ns: 0,
+        per_step: 1,
+        shares: false,
+    }
 }
 
 /// `frames` acquired records fed as one batch, with `reserved` (None: charged as it is lent); the batch while the
@@ -1349,6 +1360,42 @@ fn each_step_is_meant_for_one_batch_and_the_lead_is_smoothed() {
     assert_eq!(ledger.step_for(11, 9_000, one).0, 13);
     assert_eq!(ledger.step_for(20, 9_000, one).0, 20, "a later step as asked: none skipped beyond it");
     assert_eq!(ledger.step_for(21, 9_000, one).0, 21);
+}
+
+// Break it catches (`acq.flow`, ADR 0121): a batch read back to back whose own target is the step aimed at last moved
+// to the next one (each such batch a step later than its read: the aims run ahead of the reads, the readers' places
+// fill and the reads wait for them, one batch a step again), a batch aimed at an earlier step than the one before (its
+// picture before an older one's), a step left out between two batches whose targets the drawing's lead put two steps
+// apart (it keeps its picture), or a lead not smoothed as for one batch a step; a later step not as asked.
+#[test]
+fn a_batch_read_back_to_back_may_share_the_step_of_the_one_before() {
+    let ledger = Ledger::new();
+    assert_eq!(ledger.step_shared(11, 8_000), (11, 8_000), "the first: as asked");
+    assert_eq!(ledger.step_shared(11, 16_000), (11, 9_000), "the same step again: shared; an eighth closer");
+    assert_eq!(ledger.step_shared(10, 9_000).0, 11, "an earlier step: the one aimed at last");
+    assert_eq!(ledger.step_shared(12, 9_000).0, 12, "the next step as asked");
+    assert_eq!(ledger.step_shared(14, 9_000).0, 13, "two steps on: the one between, none left out");
+    assert_eq!(ledger.step_shared(20, 9_000).0, 20, "a later step as asked (a pause): none skipped beyond it");
+    // one batch a step after it: the step after the last aimed at, as before
+    assert_eq!(ledger.step_for(20, 9_000, (1, 30_000)).0, 21);
+}
+
+// Break it catches (`acq.flow`, ADR 0121; review of #1142): the admission the board asks with `Ask::shares` aiming its
+// batch with `step_for` (the step after the last one aimed at) instead of `Ledger::step_shared`, or one without it
+// sharing the step of the batch before.
+#[test]
+fn a_batch_read_back_to_back_is_aimed_at_its_own_step_through_the_admission() {
+    for shares in [false, true] {
+        let (pipe, _, _steps) = timed_pipe();
+        let gen = lock(&pipe.view).gen;
+        lock(&pipe.cost).note((gen, None, 0), 1, 1);
+        let source = crate::board::pipe::Source { record_ns: 50_000, read_ns: 600_000 };
+        let ask = crate::board::pipe::Ask { source: Some(source), shares, ..ask(500, 3, false) };
+        let first = Pipe::admit(&pipe, ask).map(|(_, r)| r.steps());
+        let second = Pipe::admit(&pipe, ask).map(|(_, r)| r.steps());
+        let t = first.and_then(|(_, t)| t).expect("a target");
+        assert_eq!(second, Some((10, Some(if shares { t } else { t + 1 }))), "shares {}", shares);
+    }
 }
 
 // Break it catches (#998, K batches a step): a third batch aimed at a step that has its two, or the second of a step

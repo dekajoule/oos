@@ -61,7 +61,7 @@ also holds the parts listed here. Each keeps its own licence.
 | Crates of the update: `ed25519-dalek`, `curve25519-dalek`, `subtle`; `sha2`, `digest`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`, `ed25519`, `signature`; `miniz_oxide`, `adler2` ([tools/crates.txt](tools/crates.txt)) | as in `ui/Cargo.lock` and `fpgad/Cargo.lock` | BSD-3-Clause (the first three); MIT (taken from MIT OR Apache-2.0, MIT OR Zlib OR Apache-2.0); 0BSD (`adler2`) | linked into `oos-ui`, `oos-fpgad`, `oos-update` | `rust-crates.txt` | not required |
 | Roboto (roboto-classic) | as in `ui/tools/fonts/` | Apache-2.0 | its glyphs, drawn into `oos-ui` | `Apache-2.0.txt` ([ui/tools/fonts/LICENSE-Roboto.txt](ui/tools/fonts/LICENSE-Roboto.txt)) | not required |
 
-The versions are those of release 0.2.3. `rootfs/deps.lock` pins the archives the image builds from, with their
+The versions are those of release 0.3.0-rc.1. `rootfs/deps.lock` pins the archives the image builds from, with their
 checksums; the Ubuntu and Alpine packages come from the container images the build scripts name (`ubuntu:26.04`,
 `alpine:3.22`), and a release carries the source packages of the versions that were in its image. Up to 0.1.15 the
 image's BusyBox was Ubuntu's `busybox-static` package, and a release carried its source package and that of the glibc

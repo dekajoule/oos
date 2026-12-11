@@ -376,11 +376,14 @@ impl Ui {
     }
 
     pub(super) fn auto_eye_large(&self) -> bool {
+        self.eye_large_record(self.last[0].as_ref())
+    }
+
+    pub(super) fn eye_large_record(&self, rec: Option<&Record>) -> bool {
         self.auto_eye_inputs().any(|id| match id {
             WaveId::Ref(i) => self.refs.get(i).and_then(Option::as_ref).is_some_and(|r| r.v.len() > BACKGROUND_POINTS),
-            WaveId::Ch(c) => self.last[0]
-                .as_ref()
-                .and_then(|rec| self.eye_channel_samples(rec, c))
+            WaveId::Ch(c) => rec
+                .and_then(|rec| self.eye_retained_channel_samples(rec, c))
                 .is_some_and(|(values, _, _)| values.len() > BACKGROUND_POINTS),
         })
     }
@@ -492,7 +495,7 @@ impl Ui {
 
     /// Returns true when the async path or an explicit failure owns this update.
     pub(in crate::ui) fn eye_auto_update(&mut self, rec: &Record) -> bool {
-        let large = self.auto_eye_large();
+        let large = self.eye_large_record(Some(rec));
         if !self.azr.eye_auto.enabled && !large {
             return false;
         }
@@ -649,6 +652,51 @@ mod performance_and_timing_tests {
         assert_eq!(ui.azr.page.status, published_status);
         assert!(ui.azr.page.missing.is_none());
         assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn stopped_eye_rail_availability_matches_analysis_path() {
+        use crate::ui::testkit::q;
+
+        for (automatic, large) in [(true, false), (false, true), (false, false)] {
+            let (mut ui, requests, results) = controlled(1);
+            let samples = ui.refs[0].as_ref().unwrap().v[..20_000].to_vec();
+            ui.refs[0] = Some(reference(samples, 1e-12, 0.0));
+            ui.m.run = RunState::Stop;
+            ui.m.view = AView::Eye;
+            ui.m.eye_rail = Some(WaveId::Ch(1));
+            ui.m.ch[1].on = true;
+            ui.m.eye_from_record = true;
+            ui.azr.eye_auto.enabled = automatic;
+            let mut rec = Ui::blank_record();
+            rec.dt = 1e-12;
+            rec.ch[1] = vec![1.0; if large { BACKGROUND_POINTS + 1 } else { 20_000 }];
+            ui.last[0] = Some(rec.clone());
+            ui.relayout();
+            ui.eye_update(&rec);
+            if large {
+                results.send(requests.try_recv().unwrap().finish()).unwrap();
+                ui.eye_auto_poll();
+            }
+            let mut scpi = crate::scpi::Scpi::open(0);
+            let cv = Canvas::new(PANEL_W, PANEL_H);
+            let before = q(&mut scpi, &mut ui, &cv, ":EYE:ITEM? UI");
+            assert_ne!(before, "9.9E37");
+            let records = ui.azr.page.records;
+            let status = ui.azr.page.status.clone();
+            ui.m.ch[1].on = false;
+            let required = automatic || large;
+            assert_eq!(ui.eye_current_missing(), required.then_some((WaveId::Ch(1), "rail")));
+            let expected = if required { "9.9E37" } else { &before };
+            assert_eq!(q(&mut scpi, &mut ui, &cv, ":EYE:ITEM? UI"), expected);
+            assert_eq!(ui.azr.page.records, records);
+            assert_eq!(ui.azr.page.status, status);
+            assert!(!ui.azr.page.readings.is_empty());
+            assert!(ui.azr.eye.is_some());
+            ui.m.ch[1].on = true;
+            assert!(ui.eye_current_missing().is_none());
+            assert_eq!(q(&mut scpi, &mut ui, &cv, ":EYE:ITEM? UI"), before);
+        }
     }
 
     #[test]
@@ -953,6 +1001,8 @@ mod performance_and_timing_tests {
         ui.eye_update(&record);
         assert!(ui.azr.eye_res.is_none() && ui.azr.page.status[1].contains("HiRes"));
         assert!(ui.eye_samples(&record, WaveId::Ch(0)).is_none());
+        // the plot notice names the acquisition as the cause, not a missing record
+        assert_eq!(ui.eye_missing_notice(ui.eye_current_missing().unwrap()), ui.azr.page.status);
         ui.m.acq = AcqMode::Normal;
         let mut envelope = record;
         std::sync::Arc::make_mut(&mut envelope.raw.as_mut().unwrap().frame).envelope = true;
