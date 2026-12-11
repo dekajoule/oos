@@ -99,15 +99,29 @@ hardware. The lock lasts as long as the tool: its end closes the SSH session, an
 also when no cut followed.
 
 Without an outlet, `OOS_POWER=mcu` power-cycles the scope through its own Restart (ADR 0093): under the update lock, the
-card brought to a clean state, then the restart frame to the front-panel MCU, which cuts the power and starts the
-scope again ([board.md](protocols/board.md) 8.3: a real power cut, verified on the unit). Only `cycle` and `status`
-work with it; it needs a scope that answers, of the board family `dho`. `--until-started` (with `on` or `cycle`)
-waits until the scope has started and its start-up watcher has ended, prints when it went down, came up and was
-done and what `oos-update` and the start-up said, and judges the start: exit 3 for a trial that failed or was rolled
-back, a start that was not clean or a start-up that aborted, so a run on the restored older build is not taken for
-the new one; `--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle
---until-started` took 38 s, down at once, up after 8 s, done after 29 s; a trial start made with the same restart by
-hand (the dialog through the web page) was confirmed.
+card brought to a clean state, then the restart frame to the front-panel MCU, which cuts the power and starts the scope
+again ([board.md](protocols/board.md) 8.3: a real power cut, verified on the unit). Only `cycle` and `status` work with
+it; it needs a scope that answers, of the board family `dho`. `--until-started` (with `on` or `cycle`) waits until the
+scope has started and its start-up watcher has ended, prints when it went down, came up and was done and what
+`oos-update` and the start-up said, and judges the start: exit 3 for a trial that failed or was rolled back, a start
+that was not clean, a start-up that aborted or an update started by kexec that was not installed, so a run on the
+restored older build is not taken for the new one;
+`--timeout S` (default 240) ends the wait with exit 1. On the unit (2026-11-29): `cycle --until-started` took 38 s, down
+at once, up after 8 s, done after 29 s; a trial start made with the same restart by hand (the dialog through the web
+page) was confirmed. The watcher confirms a start once oos-ui has run stably for 20 s (`UI_STABLE_S`), so the traces are
+on the screen well before `done`.
+For an everyday restart `--until-up` ends there: at `ready`, when the start-up list says `end` and oos-ui runs; it
+prints what oos-update and the start-up said so far (exit 3 for `abort`, a rollback or no answer) and does not wait for
+the watcher's verdict, so it is not for trial starts. On the unit (2026-12-02): `cycle --until-up` took 20 s twice (down
+at once, up after 8 s, ready after 12 to 13 s), against 37 s for `cycle --until-started` (done after 29 s) in the same
+session. Until the watcher has judged the start, the next cut is refused ("the start-up watcher of the last start still
+runs"; on the unit a `cycle` right after `--until-up` was refused with exit 2, and OOS was selected again 9 s later,
+some 28 s after the kernel started), and in persist mode a power-on in that time would start stock, because OOS is
+selected again only when the watcher confirms. So `--until-up` saves time when the work between two restarts takes as
+long as that, as a test run does; restarts back to back wait for the watcher either way. With `on`, both waits are for a
+scope that is off: one that is on but missed the first SSH try would be taken for the new start. `--wait` (an outlet's
+off time) goes only with `cycle` and takes 0 to 300 s; `--force` only with `off` and `cycle`, `--timeout` only with a
+wait. A wait after `cycle` needs the boot id from before the cut, else nothing is switched (`--force` aside).
 
 What the tool says when it cannot be sure (host-tested with stand-ins; on the unit, 2026-12-01, the restart and the
 next-boot check, and that a session that drops cannot stop the restart script half-way):
@@ -115,10 +129,13 @@ next-boot check, and that a session that drops cannot stop the restart script ha
 - Every cut also needs the next power-on to be known to boot OOS (`oos-update status` on the scope). In one-shot
   mode, the default, or after a start that was not confirmed, it boots stock, which has no SSH; a card that cannot be
   read says nothing either. Then the tool refuses ("the next power-on is not known to boot OOS"). `--to-stock` cuts
-  anyway; the update lock and a running `oos-update` still refuse, and `--until-started` cannot go with it.
+  anyway; the update lock and a running `oos-update` still refuse, and neither wait for the start can go with it.
 - With `mcu`, a session that ends after the card was closed but before the scope said the frame was written gives
   "not known whether the restart was sent". The scope finishes by itself, either the restart or the card writable
-  again after 3 s; `status` or `--until-started` tells which. A frame that could not be written to the port, and a
+  again after 3 s; the same happens to a good restart when the cut ends the session before the scope's answer
+  arrives. With `--until-started` or `--until-up` the tool goes on into the wait, and the boot id tells which (no new
+  start: the time runs out at `down`); without one it names the boot id from before, to compare with
+  `/proc/sys/kernel/random/boot_id` on the scope. A frame that could not be written to the port, and a
   card that cannot be made writable again, are named (`/oos` then stays read-only until the next start).
 - `--until-started` counts a start as done only when it saw the start-up watcher run and end, and only with an
   answer that holds the start-up's line; without one, exit 3, "the start could not be judged".
