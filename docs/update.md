@@ -360,9 +360,10 @@ Not yet run: the first tag after this is the first release with a statement.
 A release is the tag `vX.Y.Z`; a release candidate of it is `vX.Y.Z-rc.N`, N from 1 (a SemVer pre-release,
 [ADR 0119](adr/system/0119-a-release-candidate-is-a-prerelease-and-a-release-becomes-latest-only-on-purpose.md)).
 `tools/release.py kind TAG` names the two. The first step of the release job, `tools/release.py tree TAG`, refuses
-any other tag, and a tree that cannot be that release, before anything is signed. A candidate is built, signed with the
-release statement (`release v0.3.0-rc.1`) and attested as a release, and drafted as a GitHub prerelease that is never
-latest.
+any other tag, and a tree that cannot be that release, before anything is signed. A candidate is built and attested
+as a release, and drafted as a GitHub prerelease that is never latest. As in every release, its update package
+`oos-<version>.oosupd` carries the release statement (`release v0.3.0-rc.1`); the USB install file `.GEL` keeps the
+package the image job made, without one, and is checked on a computer (`SHA256SUMS`, `tools/release-verify.py`).
 
 - The crates (`hal`, `dsp`, `ui`, `fpgad`) are at `X.Y.Z` for a final release. For a candidate they are at
   `X.Y.Z-rc.N` or at `X.Y.Z`, so the version pull request may come before the first candidate, and the final release

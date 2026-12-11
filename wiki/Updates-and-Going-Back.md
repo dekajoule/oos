@@ -86,10 +86,12 @@ dekajoule/oos (`provenance: release v...`) or not; a package that claims to be a
 **Release candidates:** before a release, a release candidate (`v0.3.0-rc.1`) can come out on the
 [releases page](https://github.com/dekajoule/oos/releases), marked "Pre-release", for those who want to try the release
 before it is one. The [latest release](https://github.com/dekajoule/oos/releases/latest) is never a candidate unless the
-maintainer makes one latest on purpose. A candidate installs like a release and says `provenance: release v0.3.0-rc.1
-of dekajoule/oos`. The final release goes over it like any newer build. Going back from the final release to a
-candidate is going back to an older build: `oos-update install FILE --downgrade --execute` in a shell, or
-`oos-reinstall.txt` with the USB stick (below)
+maintainer makes one latest on purpose. A candidate installs like a release. Its update package
+(`oos-0.3.0-rc.1.oosupd`, over the web page or `oos-update install`) says `provenance: release v0.3.0-rc.1 of
+dekajoule/oos`; the USB stick's `.GEL` carries no release statement, as in every release, so check it on a computer
+against `SHA256SUMS` before you install it. The final release goes over a candidate like any newer build. Going back
+from the final release to a candidate is going back to an older build: `oos-update install FILE --downgrade --execute`
+in a shell, or `oos-reinstall.txt` with the USB stick (below)
 ([release candidates](https://github.com/dekajoule/oos/blob/main/docs/update.md#release-candidates)).
 
 ## Going back to stock
