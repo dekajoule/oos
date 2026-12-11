@@ -49,6 +49,8 @@ enum Act {
     Set(fn(&mut Model)),
     /// new settings that change what the front ends make of the scene: the model, and the scene's view of it
     SetView(fn(&mut Model)),
+    /// new settings published as the screen publishes an edit: under a new stamp (`Shared::stamp`)
+    Edit(fn(&mut Model)),
     /// CLEAR of the average (`Shared::avg_clear`)
     AvgClear,
     /// a request of the generator (`Shared::afg`): on, Hz, Vpp, V offset, wave, modulation
@@ -98,6 +100,9 @@ enum Switch {
     Prearm,
     /// the core trim, `cal.core_offset = tight` (`trim::core_offset_tight`)
     CoreTrim,
+    /// aimed batches read back to back, those of the live compression armed ahead too, `acq.flow = on`
+    /// (`plan::flow_on`)
+    Flow,
 }
 
 /// One case of the matrix: the model as the screen sets it, the frequency of the scene's sine, the trigger period of
@@ -1172,6 +1177,7 @@ impl Drop for Switches {
         crate::board::policy::compress::force(None);
         crate::deepmeas::force(None);
         super::plan::force_prearm(None);
+        super::plan::force_flow(None);
         super::trim::force_core_offset(None);
     }
 }
@@ -1329,6 +1335,7 @@ fn run_case(case: &Case) -> Ran {
     let _switches = Switches;
     crate::board::policy::compress::force(Some(case.compress));
     super::plan::force_prearm(Some(case.switches.contains(&Switch::Prearm)));
+    super::plan::force_flow(Some(case.switches.contains(&Switch::Flow)));
     super::trim::force_core_offset(Some(case.switches.contains(&Switch::CoreTrim)));
     let want = super::settings(&m, false);
     let volts = signal(case.freq_hz, case.square);
@@ -1424,6 +1431,11 @@ fn run_case(case: &Case) -> Ran {
                     f(&mut m);
                     g.want = Some(super::settings(&m, false));
                     g.slow = super::slow_mode(&m);
+                }
+                Act::Edit(f) => {
+                    f(&mut m);
+                    g.want = Some(super::settings(&m, false));
+                    g.stamp += 1;
                 }
                 Act::SetView(f) => {
                     f(&mut m);
@@ -1792,4 +1804,5 @@ fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
     }
 }
 
+mod flow;
 mod workers;

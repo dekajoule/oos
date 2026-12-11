@@ -207,12 +207,35 @@ impl Ledger {
         let (step, i) = if joins { (aimed, n) } else { (target.max(aimed + 1), 0) };
         self.aimed.store(step, Ordering::Relaxed);
         self.in_aimed.store(i + 1, Ordering::Relaxed);
+        (step, self.lead_after(draw_ns) + (k - 1 - i) * period_ns / k)
+    }
+
+    /// The screen step a batch read back to back (`Ask::shares`, the board's `acq.flow`) is meant for, and the lead of
+    /// the drawing before it: its own `target`, at least the step aimed at last, so that two batches whose reads end in
+    /// one step are shown together and the steps go on as the reads do (batches a little shorter than a step leave no
+    /// step without one); never an earlier step than the batch before. A target two steps after the last one aimed at
+    /// takes the step between: reads shorter than a step leave none out, so that jump is the scatter of the drawing's
+    /// lead, and the step left out would keep its picture; the batch's read is planned a step before its picture
+    /// (`HELD_STEPS` of the board), which it still makes. A target further on (after a pause or a STOP) as it is. The
+    /// lead as `step_for` keeps it. One caller: the admission, on the acquisition thread.
+    pub fn step_shared(&self, target: u64, draw_ns: u64) -> (u64, u64) {
+        let aimed = self.aimed.load(Ordering::Relaxed);
+        let step = if aimed > 0 && target == aimed + 2 { aimed + 1 } else { target.max(aimed) };
+        self.per_step.store(1, Ordering::Relaxed);
+        self.aimed.store(step, Ordering::Relaxed);
+        self.in_aimed.store(1, Ordering::Relaxed);
+        (step, self.lead_after(draw_ns))
+    }
+
+    /// The lead of the drawing before a step (`step_for`, `step_shared`) with `draw_ns` of the batch admitted now,
+    /// smoothed by an eighth a batch; the first one as it is.
+    fn lead_after(&self, draw_ns: u64) -> u64 {
         let lead = match self.lead.load(Ordering::Relaxed) {
             0 => draw_ns,
             l => l - l / 8 + draw_ns / 8,
         };
         self.lead.store(lead.max(1), Ordering::Relaxed);
-        (step, lead + (k - 1 - i) * period_ns / k)
+        lead
     }
 
     /// The number of the next batch's record (from 1).

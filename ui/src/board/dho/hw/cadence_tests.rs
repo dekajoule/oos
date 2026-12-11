@@ -183,6 +183,21 @@ fn fill_end(fill: oos_hal::dho::seq::Fill, first: u64, trigger_us: u64, (grant, 
     }
 }
 
+/// `fill_end` of a fill looked at from `looked`, its first record in the ring at `first` (`acq.flow`: armed ahead at
+/// once, the records that came before the call there already).
+fn fill_from(fill: oos_hal::dho::seq::Fill, (first, looked): (u64, u64), trigger_us: u64, g: (u64, u64)) -> (u64, u64) {
+    let (grant, record_us) = g;
+    let mut now = looked;
+    loop {
+        let count = ((now - first) / trigger_us + 1).min(grant);
+        let goes_on = fill.goes_on(now - looked, count as u32, grant as u32);
+        if !goes_on || !fill.can_come(count as u32, record_us, looked - first) {
+            return (now, count);
+        }
+        now += 200;
+    }
+}
+
 /// One run of `v` from the trigger phase `phase_us`, `locked` with this change's fill and aim, else as main was before
 /// it: the fill planned when the acquisition is called, up to 25 ms after the first record, ended early where the
 /// source's deadline is sooner, never held; the target from the source plan with the 25 ms fill, several batches a
@@ -225,12 +240,15 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
     // (publication, records, target, locked) of every batch; when the workers are free (`pool`)
     let mut batches: Vec<(u64, u64, u64, bool)> = Vec::new();
     let (mut armed_at, mut read_end, mut free_at, mut most_k) = (PERIOD_US, None, 0, 0);
+    // `acq.flow`: the next batch armed `arm_us` after the read, its acquisition called after the intake (`ring_at`)
+    let (flow, mut ring_at) = (locked && FLOW.with(|f| f.get()), None);
+    plan::force_flow(Some(flow));
     while armed_at < start(STEPS + 2) {
         // the admission, at the arm: the grant, the workers' lead over it and a scattered backlog, their target
         // the lock kept on unless the board's choice is modelled (new settings measured anew reset it)
         read_cost.off = if choose { read_cost.off } else { Some(false) };
         let lifted = if v.lifted > 0 { v.lifted as u32 } else { cap };
-        let (_, help_us, most, k) = read_cost.ask(1, PERIOD_US);
+        let (source_us, help_us, most, k) = read_cost.ask(1, PERIOD_US);
         // an aimed batch asks for what a locked batch may arm (`plan::lift`), its fill's time setting its records
         let lift = locked && k > 0 && split;
         // K 0: the board left the lock off, this batch as main's
@@ -245,6 +263,7 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         };
         let read_ns = read_cost.planned_us(1, 1) * 1000;
         let at = ((share.0, share.1 * k as u64), help_us * 1000, read_ns);
+        read_cost.planned(if lift { lifted } else { cap });
         let asked = if lift { lifted } else { cap }.min(most.max(5));
         let grant = ledger::ceiling(at, asked, 5, WORKERS as usize, PERIOD_US * 1000, cost(v), 0);
         let grant = grant.expect("a grant");
@@ -253,9 +272,14 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         let lead_us = (grant + s.us(5, 4)) * v.cost_us / WORKERS;
         let (target, lead_us) = if locked {
             // the source planned a held step longer (`plan::admit`), read that much before its deadline (`Slot::new`)
-            let pre = (record_us + read_cost.planned_us(1, 1) + lead_us + held_us) * 1000;
-            let t = ledger::target(snap(armed_at), armed_at * 1000, pre).expect("a step clock");
-            let (t, lead) = ledger.step_for(t, lead_us * 1000, (k as u64, PERIOD_US * 1000));
+            let read_us = if flow { source_us } else { read_cost.planned_us(1, 1) };
+            let pre = (record_us + read_us + lead_us + held_us) * 1000;
+            let admitted = ring_at.unwrap_or(armed_at);
+            let t = ledger::target(snap(admitted), admitted * 1000, pre).expect("a step clock");
+            let (t, lead) = match read_cost.flow {
+                true => ledger.step_shared(t, lead_us * 1000),
+                false => ledger.step_for(t, lead_us * 1000, (k as u64, PERIOD_US * 1000)),
+            };
             (t, lead / 1000)
         } else {
             let pre = (record_us + (grant - 1) * record_us).min(record_us + 25_000) + lead_us;
@@ -265,15 +289,19 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         let way_us = if locked { ledger::way_ns(PERIOD_US * 1000) / 1000 + held_us } else { 0 };
         let due = start(target).saturating_sub(lead_us + way_us);
         let call = armed_at + v.arm_us;
-        // the first record after the arm
-        let first = (call.saturating_sub(phase_us)).div_ceil(v.trigger_us) * v.trigger_us + phase_us + record_us;
+        // the first record after the arm (`acq.flow`: armed right after the read, looked at from the call on)
+        let ring = ring_at.unwrap_or(call);
+        let first = (ring.saturating_sub(phase_us)).div_ceil(v.trigger_us) * v.trigger_us + phase_us + record_us;
+        let (first, looked) = (first.min(call.max(first)), call.max(first));
         let fill = if locked {
-            plan::planned_fill(&p, Some(due), first, read_cost.plan(1), (PERIOD_US, k))
+            let mut f = plan::planned_fill(&p, Some(due), looked, read_cost.plan(1), (PERIOD_US, k));
+            f.hold &= !flow;
+            f
         } else {
             let wait = (25_000u64).min(due.saturating_sub(call).saturating_sub(record_us));
             oos_hal::dho::seq::Fill { wait_us: wait, hold: false, frame_ns: 0, least_us: 0, full_us: 0 }
         };
-        let (mut end, mut records) = fill_end(fill, first, v.trigger_us, (grant, record_us));
+        let (mut end, mut records) = fill_from(fill, (first, looked), v.trigger_us, (grant, record_us));
         // the funding: read only once a buffer is back, the batch `pool - 1` before this one published
         let funded = v.pool.checked_sub(1).and_then(|n| batches.len().checked_sub(n)).map_or(0, |i| batches[i].0);
         if funded > end {
@@ -284,11 +312,12 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         let read = s.us(v.read_us + v.frame_us * (records - lead), v.jitter_us);
         // the board measures held fills only, those that went past their slot to their end too (`Slot::read_done`)
         if locked || !choose {
-            read_cost.took(1, read, records as u32, end - first);
-            read_cost.prep(read_end.map(|e: u64| first.saturating_sub(e)), (end + read).saturating_sub(due));
-            // the ring from the call: full with its grant, or to the fill's end
+            read_cost.took(1, read, records as u32, end - looked);
+            read_cost.prep(read_end.map(|e: u64| looked.saturating_sub(e)), (end + read).saturating_sub(due));
+            // the ring from its start: full with its grant, or to the fill's end
             let full = if records == grant { (first + (grant - 1) * v.trigger_us).min(end) } else { end };
-            read_cost.ring(read_end.map(|e: u64| call.saturating_sub(e)), (full - call) * 1000 / records.max(1));
+            let ring_ns = full.saturating_sub(ring) * 1000 / records.max(1);
+            read_cost.ring(read_end.map(|e: u64| ring.saturating_sub(e)), ring_ns);
         }
         read_end = Some(end + read);
         // every read counts in the lock's trial, the records the model shows (`ReadCost::trial_read`); the screen's
@@ -303,7 +332,9 @@ fn run_lock(v: &View, phase_us: u64, locked: bool, share: (u64, u64), with: (boo
         free_at = published;
         batches.push((published, records, target, locked));
         armed_at = end + read + intake;
+        ring_at = flow.then_some(end + read + v.arm_us);
     }
+    plan::force_flow(None);
     let shown_at = |b: &(u64, u64, u64, bool)| (b.0.div_ceil(PERIOD_US)).max(if b.3 { b.2 } else { 0 });
     // locked: the batches aimed at a step go together, once the last of them is published (`drawpipe::later`)
     let group = |b: &(u64, u64, u64, bool)| batches.iter().filter(|o| o.3 && o.2 == b.2).map(shown_at).max();
@@ -348,6 +379,9 @@ fn the_locked_cadence_gives_each_step_one_batch_of_even_records() {
 }
 
 thread_local! {
+    /// whether a locked run reads with `acq.flow` (`plan::flows`): its batches back to back, each armed right after the
+    /// read before, aimed at the step its own read makes
+    static FLOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// whether the read leaves out the frames of a long batch that are left out unseen, as the board's does. Off for
     /// the views above, whose records a step were fitted to the unit before it did (the workers' drawing in them is
     /// counted for every frame of the batch, which the two unread ones never cost); on in the test of what it gains
@@ -763,4 +797,31 @@ fn the_frames_left_out_unseen_are_not_read_and_the_step_holds_more_records() {
         before / n,
         gain * 100.0
     );
+}
+
+// Break it catches (`acq.flow`, ADR 0121; 4 ch 10 us/div on the DHO924S, 750 records a second locked against the
+// fork's 887): a fill still held to its slot with the switch on, the next batch not armed until the intake is done,
+// batches that take the whole step (a step now and then without one: kept, late), or one aimed at the step after the
+// last one aimed at whatever its read (the aims run ahead of the reads, the readers' places fill: one batch a step
+// again). Read back to back, a step shows one batch or two, none late or kept, and the records a second rise by more
+// than a tenth.
+#[test]
+fn batches_read_back_to_back_fill_every_step_and_read_more() {
+    let steps = (STEPS - WARM) as f64;
+    for phase_us in (0..CH4_K7.trigger_us).step_by(27) {
+        let locked = run(&CH4_K7, phase_us, true);
+        FLOW.with(|f| f.set(true));
+        let m = run(&CH4_K7, phase_us, true);
+        FLOW.with(|f| f.set(false));
+        let what = format!(
+            "phase {} us: {:.0} records a second against {:.0} locked, {:?}",
+            phase_us,
+            records_s(&m),
+            records_s(&locked),
+            (m.mean(), m.reads, m.late, m.kept, m.doubled)
+        );
+        assert!(m.late == 0 && m.kept == 0, "late or kept, {}", what);
+        assert!(m.reads as f64 > 1.05 * steps, "more than a batch a step, {}", what);
+        assert!(records_s(&m) > 1.1 * records_s(&locked), "a tenth more, {}", what);
+    }
 }

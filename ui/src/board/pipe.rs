@@ -250,6 +250,9 @@ pub struct Ask {
     /// the batches the board reads a step, of equal records, a step's share apart (0 and 1: one; #998, the locked
     /// cadence, `ReadCost::split`): the workers aim that many at a step and grant each its share of it
     pub per_step: u32,
+    /// one batch a step read back to back (`acq.flow`), its source the fill and read of the whole batch: the workers
+    /// aim it at the step its source makes, the step of the batch before included (`Ledger::step_shared`)
+    pub shares: bool,
 }
 
 /// The board's plan of a batch's source (`Ask::source`), in ns: how long one record lasts, and the read of one record
