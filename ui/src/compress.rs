@@ -33,6 +33,12 @@ pub fn live(f: &Frame) -> bool {
     f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
 }
 
+/// A raw frame of a view the live compression runs in: while it runs, the raw read of its batch's newest frame (at
+/// most one per `RAW_PERIOD`).
+pub fn live_raw(f: &Frame) -> bool {
+    !f.envelope && !f.roll && !f.scan && f.acq.1 <= MAX_DEPTH as usize
+}
+
 /// A frame of the live compression that holds a crop of its record (the played window,
 /// `board::policy::compress::crop`), not all of it: at least one group of 8 points (8 x k samples) fewer than the
 /// record. The FPGA sends whole groups of 8 points (record-play.md 3.4), so the whole record played lacks fewer than
