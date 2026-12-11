@@ -293,6 +293,21 @@ fn disabled_eye_source_and_clock_ignore_samples_retained_in_the_last_record() {
     assert_eq!(ui.azr.page.records, records);
 }
 
+#[test]
+fn stopped_eye_missing_notice_does_not_need_an_earlier_update() {
+    let mut ui = page(CLEAN, 0);
+    ui.m.ch[0].on = false;
+    let missing = ui.eye_current_missing().unwrap();
+    assert!(ui.azr.page.readings.is_empty());
+    assert!(ui.azr.page.missing.is_none());
+    let mut before = Canvas::new(PANEL_W, PANEL_H);
+    ui.draw_eye(&mut before);
+    ui.azr.page.missing = Some(ui.eye_missing_notice(missing));
+    let mut after = Canvas::new(PANEL_W, PANEL_H);
+    ui.draw_eye(&mut after);
+    assert!(before.px == after.px, "the stopped notice must not depend on the cached page");
+}
+
 /// Every figure the page draws has one number for SCPI, including the ones that came out missing.
 #[test]
 fn every_figure_has_one_number() {

@@ -101,6 +101,9 @@ impl Ui {
     }
 
     pub(super) fn eye_missing_notice(&self, (id, role): (WaveId, &str)) -> [String; 2] {
+        if let Some(problem) = self.last[0].as_ref().and_then(|rec| self.eye_input_problem(rec, id)) {
+            return [self.wave_name(id), problem.into()];
+        }
         match id {
             WaveId::Ch(c) if c < n_ch() && self.m.ch[c].on => {
                 [format!("CH{} has no samples", c + 1), format!("Wait for a record on the {role}")]
