@@ -1218,17 +1218,10 @@ impl Ui {
                 // statistics clear is shown but not counted (`Ui::statistics_epoch`)
                 self.meas_bg.want = true;
                 self.meas_bg.want_epoch = self.statistics_epoch();
-                // raw deep reads: this raw record is the one to measure, even when pair records (held) follow
-                // before the worker is free; measuring the newest then measured a pair record (Mean NaN live)
-                // (only a raw deep record: a clone of every record cost the screen rate, 26 instead of 27 frames a
-                // second with GPU and HDMI Layout, unit 2026-11-15)
-                let raw_deep = self.last[0]
-                    .as_ref()
-                    .and_then(|r| r.raw.as_ref())
-                    .is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame));
-                if raw_deep && crate::deepmeas::want(&self.m).is_some() {
-                    self.meas_bg.pending = self.last[0].clone().map(|r| (r, self.statistics_epoch()));
-                }
+                // Keep a raw record that held pairs can replace before the worker is free.
+                self.meas_bg.pending = self
+                    .retain_raw_for_measurement(shown)
+                    .then(|| (self.last[0].clone().expect("raw record"), self.statistics_epoch()));
             } else {
                 self.measure_last();
                 let drawn = super::records::drawn_by_workers(self.last[0].as_ref());

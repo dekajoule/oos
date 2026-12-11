@@ -637,6 +637,40 @@ mod fence {
         }
     }
 
+    /// A raw record waiting behind a busy background worker must not be replaced by the next pair picture.
+    #[test]
+    fn live_pair_measurement_rows_keep_the_waiting_raw_record() {
+        let (_, mut ui, _, shared) = stepped();
+        ui.m.meas = vec![(Meas::Vavg, WaveId::Ch(0)), (Meas::Vrms, WaveId::Ch(0))];
+        ui.measure_in_background();
+        ui.step(0.05);
+        let stamp = ui.m.hw_stamp;
+        shared.lock().unwrap().queue.push_back(capture(1, false, 0.25, stamp));
+        ui.step(0.05);
+        ui.meas_settle_background();
+        let expected = ui.measurement_row_values_for_test();
+        assert_eq!(expected.len(), 2);
+        assert!(expected.iter().all(|v| v.is_finite()));
+        ui.meas_worker_busy_for_test(true);
+        shared.lock().unwrap().queue.push_back(capture(2, false, 0.5, stamp));
+        ui.step(0.05);
+        shared.lock().unwrap().queue.push_back(capture(3, true, 0.4, stamp));
+        ui.step(0.05);
+        ui.meas_worker_busy_for_test(false);
+        ui.meas_settle_background();
+        assert_eq!(ui.meas_shown_frame(), Some((3, true)));
+        let raw = ui.measurement_row_values_for_test();
+        assert!(raw[0].is_finite() && raw[0].abs() < 0.002, "Mean: {raw:?}");
+        assert_eq!(raw[1], 0.5, "RMS of the waiting raw record, not the preceding raw or pair");
+        for seq in 4..7 {
+            shared.lock().unwrap().queue.push_back(capture(seq, true, 0.4, stamp));
+            ui.step(0.05);
+            ui.meas_settle_background();
+            assert_eq!(ui.measurement_row_values_for_test(), raw);
+        }
+        crate::deepmeas::force(None);
+    }
+
     /// Break it catches (review of #1026, point 1, deep memory): with raw deep reads (`deepmeas::hold`) a pair frame
     /// of a deep record of the new settings keeps the measurement of the last raw window, of the settings before; the
     /// query released on the pair frame's stamp answered that value. Raw, change, pair, then raw and pair in one step,
