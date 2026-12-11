@@ -120,7 +120,7 @@ flowchart TB
         modelc["Model and settings table<br/>what the user has set, its ladders and number formats, one row per setting"]
     end
     subgraph sysP["oos-system (ui/system/), a crate of the workspace ui/"]
-        sys["System services<br/>mDNS, SNTP, SSH, USBTMC, net.allow, reply budget, clock, system.conf, thread placement, problem report"]
+        sys["System services<br/>mDNS, SNTP, SSH, USBTMC, net.allow, reply budget, clock, system.conf, thread placement"]
     end
     subgraph fpgadP["oos-fpgad (fpgad/)"]
         cli["Command line<br/>plan, run, cold-boot, status"]

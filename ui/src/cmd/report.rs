@@ -94,8 +94,11 @@ pub fn gather(ui: &Ui, png: Option<Vec<u8>>, root: &Path) -> Report {
         r.add("cadence", "Cadence log", &cadence[cadence.len().saturating_sub(60)..]);
     }
     r.add("crash", "Crash archive", report::crash_lines(root));
-    if let Some(png) = png {
-        r.png(png);
+    // a picture is not redacted line by line: none while a page or a dialog shows what identifies the unit
+    match png {
+        Some(_) if ui.screen_shows_identity() => r.note("screenshot omitted: the page shows device identity"),
+        Some(png) => r.png(png),
+        None => {}
     }
     r
 }
@@ -147,5 +150,11 @@ mod tests {
         );
         assert!(text.contains("Panic: at x.x.x.x on <removed>") && text.contains("state fps "), "{}", text);
         assert!(r.preview().last().is_some_and(|p| p == &("Screenshot".to_string(), 3)));
+        // the network page shows the address: no screenshot then
+        crate::cmd::run(&mut ui, "menu System");
+        crate::cmd::run(&mut ui, "do Network");
+        let r = gather(&ui, Some(vec![1, 2, 3]), &root);
+        assert!(r.preview().iter().all(|p| p.0 != "Screenshot"));
+        assert!(r.text().contains("screenshot omitted: the page shows device identity"));
     }
 }

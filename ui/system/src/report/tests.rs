@@ -29,13 +29,30 @@ fn addresses_are_masked() {
         ("peer 198.51.100.23:5555 closed.", "peer x.x.x.x:5555 closed."),
         ("at 172.20.1.0.", "at 172.20.x.x."),
         ("172.32.1.0 is public", "x.x.x.x is public"),
+        // glued to a word
+        ("lease198.51.100.7 ip_198.51.100.7 a198.51.100.7", "leasex.x.x.x ip_x.x.x.x ax.x.x.x"),
         ("inet6 fe80::1c2:3ff:fe04:506%eth0 and 2001:db8::7", "inet6 x:x::x%eth0 and x:x::x"),
         ("full 2001:db8:0:0:0:0:0:1 ::ffff:198.51.100.2", "full x:x::x x:x::x"),
+        ("[2001:db8::1]:8080 lease2001:db8::5 x=fe80::2", "[x:x::x]:8080 leasex:x::x x=x:x::x"),
         ("hw aa:bb:cc:01:02:03 or AA-BB-CC-01-02-03", "hw xx:xx:xx:xx:xx:xx or xx:xx:xx:xx:xx:xx"),
-        ("glued mac aa:bb:cc:01:02:03oos", "glued mac xx:xx:xx:xx:xx:xxoos"),
-        ("scope.local answered, lab-3.local.", "<removed>.local answered, <removed>.local."),
+        (
+            "glued mac aa:bb:cc:01:02:03oos bssidaa:bb:cc:01:02:03",
+            "glued mac xx:xx:xx:xx:xx:xxoos bssidxx:xx:xx:xx:xx:xx",
+        ),
+        (
+            "bssid=aabbcc010203 mac aabb.cc01.0203 mac aa:bb:cc:1:2:3",
+            "bssid=<removed> mac xx:xx:xx:xx:xx:xx mac xx:xx:xx:xx:xx:xx",
+        ),
+        ("scope.local answered, lab-3.local.", "<removed> answered, <removed>."),
+        ("oos-ui: NTP time.home.lan: offset 2 ms", "oos-ui: NTP <removed>: offset 2 ms"),
+        ("mount //nas.fritz.box/scope; resolved scope.lab.example.com", "mount //<removed>/scope; resolved <removed>"),
+        (
+            "tz = Europe/Berlin; time zone America/Argentina/Buenos_Aires (-03)",
+            "tz = <removed>; time zone <removed> (-03)",
+        ),
         ("serial QXZ7Q000000012 (SN-QXZ7Q000000012)", "serial <removed> (SN-<removed>)"),
-        ("key AAAAC3NzaC1lZDI1NTE5AAAAIHpflgL", "key <removed>"),
+        ("key AAAAC3NzaC1lZDI1NTE5AAAAIGh/q2Xz9k/Lmn0pQrSt/UvWxYz12345678 end", "key <removed> end"),
+        ("pw 0123456789abcdef0123, token ab12cd34ef56gh78", "pw <removed>, token <removed>"),
     ] {
         assert_eq!(r.line(a), b, "{}", a);
     }
@@ -46,10 +63,13 @@ fn what_is_no_address_stays() {
     let r = Redact::default();
     for l in [
         "12:34:56.789 oos_ui::board::dho: frame 12 at 2026-12-11",
-        "oos-ui 0.2.3 build 20261201-100152 kernel 6.12.40-oos",
+        "oos-ui 0.2.3 build 20261201-100152 kernel 6.12.40-oos, v0.3.0-rc.1 of dekajoule/oos",
         "fps 29.9 frames 1234 run Run status Trig'd t 12.5 step 33.1 ms",
         "FPGA 0x12345678 DHO924S 4 channels, 250 MHz, SHA256SUMS ok, Ok(Source::Live)",
-        "MemTotal: 1012345 kB, load 0.52 0.40 0.31 1/123 4567",
+        "MemTotal: 1012345 kB, load 0.52 0.40 0.31 1/123 4567, depth 1.0E+05",
+        "/tmp/oos-ui.log oos-ui.new report.json /sys/devices/platform/fe330000.mmc xdma.ko e.g. a.b",
+        "pacing.clock = flip, acq.cadence_log on, https://github.com/dekajoule/oos pool.ntp.org",
+        "192.168.x.x x.x.x.x x:x::x xx:xx:xx:xx:xx:xx <removed>",
     ] {
         assert_eq!(r.line(l), l);
     }
@@ -69,8 +89,9 @@ fn the_unit_s_own_words_go_wherever_they_stand() {
 fn a_private_key_keeps_its_name_not_its_value() {
     let r = redact();
     let conf = "net.name = lab-scope-3\nnet.allow = 192.168.7.0/24\nntp.server = time.example.org\n\
-                ssh.password = on\nwlan.psk = secret\n# OOS setup v1: key = value\n# eth.mac = aa:bb:cc:01:02:03\nlicence_key = ABCD-1234\n\
-                graphics = gpu\nremote.ssh = on\nch1.label = from 198.51.100.4\nd2.ser.addr_max = 127\n";
+                ssh.password = on\nwlan.psk = secret\n# OOS setup v1: key = value\n# eth.mac = aa:bb:cc:01:02:03\n\
+                licence_key = ABCD-1234\ntz = CET-1CEST,M3.5.0,M10.5.0/3\ntz.fallback = UTC0\ngraphics = gpu\n\
+                remote.ssh = on\nch1.label = from 198.51.100.4\nd2.ser.addr_max = 127\npacing.clock = flip\n";
     let out: Vec<String> = conf.lines().map(|l| r.conf_line(l)).collect();
     assert_eq!(
         out,
@@ -83,16 +104,19 @@ fn a_private_key_keeps_its_name_not_its_value() {
             "# OOS setup v1: key = value",
             "# eth.mac = <removed>",
             "licence_key = <removed>",
+            "tz = <removed>",
+            "tz.fallback = <removed>",
             "graphics = gpu",
             "remote.ssh = on",
             "ch1.label = from x.x.x.x",
             "d2.ser.addr_max = 127",
+            "pacing.clock = flip",
         ]
     );
 }
 
 /// Hostile input (ADR 0047): any bytes as a line; the redaction does not panic, and an address or a serial number put
-/// into the line anywhere is gone afterwards.
+/// into the line anywhere, also right after a letter, `_`, `=`, `/`, `(`, `"` or `:`, is gone afterwards.
 #[test]
 fn hostile_lines_lose_their_addresses() {
     let r = redact();
@@ -101,17 +125,19 @@ fn hostile_lines_lose_their_addresses() {
         b"QXZ7Q000000012\tlab-scope-3.local\x00\xff\xfe::",
         "Z\u{fc}rich 198.51.100.200 \u{1f600} 2001:db8:1:2:3:4:5:6".as_bytes(),
     ];
+    let addresses = ["198.51.100.77", "aa:bb:cc:44:55:66", "2001:db8:77::9", "nas.home.lan"];
     crate::hostile::run("report::Redact::line", &seeds, 1, |b| {
         let s = String::from_utf8_lossy(b);
         let _ = r.line(&s);
         let _ = r.conf_line(&s);
-        for put in [" 198.51.100.77 ", " aa:bb:cc:44:55:66 ", " QXZ7Q000000077 ", " 2001:db8:77::9 "] {
-            let at = s.char_indices().map(|(i, _)| i).nth(s.chars().count() / 2).unwrap_or(s.len());
-            let l = r.line(&format!("{}{}{}", &s[..at], put, &s[at..]));
-            for bad in ["198.51.100.77", "aa:bb:cc:44:55:66", "QXZ7Q000000077", "2001:db8:77::9"] {
-                if l.contains(bad) {
-                    return Err(format!("{} left in {:?}", bad, l));
-                }
+        let at = s.char_indices().map(|(i, _)| i).nth(s.chars().count() / 2).unwrap_or(s.len());
+        let puts = addresses.iter().flat_map(|a| ["x", "_", "=", "/", "(", "\"", ":", " "].map(|p| (p, *a)));
+        // a serial number is a word of its own: after a letter it is another word
+        let puts = puts.chain(["_", "=", "/", "(", "\"", ":", " "].map(|p| (p, "QXZ7Q000000077")));
+        for (p, a) in puts {
+            let l = r.line(&format!("{} {}{} {}", &s[..at], p, a, &s[at..]));
+            if l.contains(a) {
+                return Err(format!("{} left in {:?}", a, l));
             }
         }
         Ok(())
@@ -263,4 +289,34 @@ fn the_files_of_the_system_are_read_below_the_root() {
     put("tmp/oos-ui.log", "first\nsecond\nthird\n");
     assert_eq!(read_tail(&root.join(UI_LOG), 9).unwrap(), "third\n");
     assert_eq!(last_lines("a\nb\nc\n", 2), ["b", "c"]);
+}
+
+#[test]
+fn the_folder_of_the_tar_is_one_plain_name() {
+    let rep = report();
+    for (stem, name) in
+        [("..", "oos-report"), (".", "oos-report"), ("", "oos-report"), (".hidden", "hidden"), ("../x", "x")]
+    {
+        let b = rep.bundle(stem);
+        assert_eq!(b.name, format!("{}.tar", name), "{:?}", stem);
+        assert!(untar(&b.bytes).iter().all(|f| f.0.starts_with(&format!("{}/", name))), "{:?}", stem);
+    }
+}
+
+#[test]
+fn the_control_command_writes_only_to_the_reports_and_the_stick() {
+    for ok in ["/oos/reports/a.tar", "/mnt/usb/OOS/a.tar"] {
+        assert!(path_ok(Path::new(ok)), "{}", ok);
+    }
+    for bad in [
+        "/rigol/data/a.tar",
+        "/oos/reports/../system.conf",
+        "/mnt/usb/../../rigol/data/a.tar",
+        "/oos/reports",
+        "/oos/reportsx/a.tar",
+        "oos/reports/a.tar",
+        "/tmp/a.tar",
+    ] {
+        assert!(!path_ok(Path::new(bad)), "{}", bad);
+    }
 }

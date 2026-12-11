@@ -25,225 +25,21 @@ pub const LOG_LINES: usize = 200;
 /// The log of oos-ui (`oos-ui-loop`), the crash archives (docs/boot.md), below the root.
 pub const UI_LOG: &str = "tmp/oos-ui.log";
 pub const CRASH_DIR: &str = "oos/crash";
+/// Where the control command `report <path>` may write (ADR 0009): the card's folder of reports and the stick.
+pub const WRITE_DIRS: [&str; 2] = ["/oos/reports", "/mnt/usb"];
+
+/// A file below one of `WRITE_DIRS`, with no `.` or `..` on the way.
+pub fn path_ok(p: &Path) -> bool {
+    use std::path::Component;
+    WRITE_DIRS.iter().any(|d| p.starts_with(d) && p != Path::new(d))
+        && p.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+}
+
 /// What stands where something was removed.
 pub const REMOVED: &str = "<removed>";
 
-/// Keys of `system.conf` and of a setup whose value never goes into a report: names, addresses, passwords, keys.
-const PRIVATE_PREFIXES: [&str; 5] = ["net.", "ssh.", "wlan.", "wifi.", "eth."];
-const PRIVATE_PARTS: [&str; 12] =
-    ["pass", "psk", "secret", "token", "key", "ssid", "serial", "licen", "mail", "host", "mac", "server"];
-
-/// The one redaction of a report. Every line passes `line`: the words of this unit that are private wherever they
-/// stand (`new`), then IPv4, IPv6 and MAC addresses, names that end in `.local`, words shaped like a serial number and
-/// long runs of base64 or hex (keys, hashes). An IPv4 address of a private range keeps its first two numbers
-/// (`192.168.x.x`), any other becomes `x.x.x.x`.
-#[derive(Clone, Debug, Default)]
-pub struct Redact {
-    known: Vec<String>,
-}
-
-impl Redact {
-    /// With the private words of this unit: its serial number, MAC address, names, addresses, WLAN names, the SSH
-    /// password. A word shorter than 4 characters is not taken: it would match everywhere.
-    pub fn new<I: IntoIterator<Item = String>>(known: I) -> Redact {
-        let mut known: Vec<String> =
-            known.into_iter().map(|w| w.trim().to_string()).filter(|w| w.chars().count() >= 4).collect();
-        // longest first, so a word that holds another goes as a whole
-        known.sort_by_key(|w| std::cmp::Reverse(w.len()));
-        known.dedup();
-        Redact { known }
-    }
-
-    /// One line, redacted; control characters become spaces.
-    pub fn line(&self, s: &str) -> String {
-        let mut s: String = s.chars().map(|c| if c.is_control() && c != '\t' { ' ' } else { c }).collect();
-        for w in &self.known {
-            s = replace_ci(&s, w, REMOVED);
-        }
-        words(&addresses(&s))
-    }
-
-    /// A `key = value` line of `system.conf` or a setup: a private key keeps its name, not its value.
-    pub fn conf_line(&self, l: &str) -> String {
-        match l.split_once('=') {
-            Some((k, _)) if private_key(k) => format!("{} = {}", k.trim(), REMOVED),
-            _ => self.line(l),
-        }
-    }
-}
-
-/// A key whose value is private, also behind a comment sign.
-pub fn private_key(k: &str) -> bool {
-    let k = k.trim().trim_start_matches(['#', ' ']).to_ascii_lowercase();
-    // a comment with words before its `=` is no key
-    !k.contains(char::is_whitespace)
-        && (PRIVATE_PREFIXES.iter().any(|p| k.starts_with(p)) || PRIVATE_PARTS.iter().any(|p| k.contains(p)))
-}
-
-/// `s` with every occurrence of `w` replaced, ASCII case ignored.
-fn replace_ci(s: &str, w: &str, by: &str) -> String {
-    let (low, wl) = (s.to_ascii_lowercase(), w.to_ascii_lowercase());
-    let mut out = String::with_capacity(s.len());
-    let mut at = 0;
-    // the lower case keeps every byte where it was: the indices of `low` are those of `s`
-    while let Some(i) = low[at..].find(&wl) {
-        out.push_str(&s[at..at + i]);
-        out.push_str(by);
-        at += i + wl.len();
-    }
-    out.push_str(&s[at..]);
-    out
-}
-
-fn word_byte(c: u8) -> bool {
-    c.is_ascii_alphanumeric() || c == b'_'
-}
-
-/// Runs of hex digits, `:`, `.` and `-` that start a word (no letter, digit or `_` before them) and are, or hold
-/// between their dashes, an address: masked.
-fn addresses(s: &str) -> String {
-    let b = s.as_bytes();
-    let run = |c: u8| c.is_ascii_hexdigit() || matches!(c, b':' | b'.' | b'-');
-    let (mut out, mut i) = (String::with_capacity(s.len()), 0);
-    while i < b.len() {
-        let start_ok = i == 0 || !word_byte(b[i - 1]);
-        if !(start_ok && run(b[i])) {
-            let n = s[i..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(&s[i..i + n]);
-            i += n;
-            continue;
-        }
-        let mut j = i;
-        while j < b.len() && run(b[j]) {
-            j += 1;
-        }
-        // a letter right after it does not save it: privacy before a word that only looks like an address
-        let r = &s[i..j];
-        if let Some(m) = mac(r) {
-            out.push_str(&m);
-        } else {
-            out.push_str(&r.split('-').map(address).collect::<Vec<_>>().join("-"));
-        }
-        i = j;
-    }
-    out
-}
-
-/// One piece of a run: an address masked, with the dots and colons that end a sentence kept; else as it was.
-fn address(p: &str) -> String {
-    let core = p.trim_end_matches(['.', ':']);
-    let m = ipv4(p).or_else(|| mac(p)).or_else(|| ipv6(p));
-    match m {
-        Some(m) => m,
-        None if core.len() < p.len() => match ipv4(core).or_else(|| mac(core)).or_else(|| ipv6(core)) {
-            Some(m) => m + &p[core.len()..],
-            None => p.to_string(),
-        },
-        None => p.to_string(),
-    }
-}
-
-fn octets(a: &str) -> Option<[u8; 4]> {
-    let v: Vec<&str> = a.split('.').collect();
-    if v.len() != 4 || v.iter().any(|o| o.is_empty() || o.len() > 3 || !o.bytes().all(|c| c.is_ascii_digit())) {
-        return None;
-    }
-    let n: Vec<u8> = v.iter().filter_map(|o| o.parse().ok()).collect();
-    n.try_into().ok()
-}
-
-fn mask4(o: [u8; 4]) -> String {
-    let private =
-        matches!(o, [10 | 127 | 0, ..] | [192, 168, ..] | [169, 254, ..]) || (o[0] == 172 && (16..32).contains(&o[1]));
-    if private {
-        format!("{}.{}.x.x", o[0], o[1])
-    } else {
-        "x.x.x.x".into()
-    }
-}
-
-/// `a.b.c.d`, also with `:port`.
-fn ipv4(p: &str) -> Option<String> {
-    let (a, port) = match p.split_once(':') {
-        Some((a, port)) if !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()) => (a, Some(port)),
-        Some(_) => return None,
-        None => (p, None),
-    };
-    let m = mask4(octets(a)?);
-    Some(port.map_or(m.clone(), |port| format!("{}:{}", m, port)))
-}
-
-/// Six pairs of hex digits between `:` or `-`.
-fn mac(p: &str) -> Option<String> {
-    let sep = if p.contains(':') { ':' } else { '-' };
-    let v: Vec<&str> = p.split(sep).collect();
-    (v.len() == 6 && v.iter().all(|g| g.len() == 2 && g.bytes().all(|c| c.is_ascii_hexdigit())))
-        .then(|| "xx:xx:xx:xx:xx:xx".into())
-}
-
-/// Groups of up to four hex digits between colons, with `::` or eight groups; the last may be an IPv4 address, or
-/// what is left of one.
-fn ipv6(p: &str) -> Option<String> {
-    let v: Vec<&str> = p.split(':').collect();
-    if !(p.contains("::") || v.len() == 8) || v.len() < 3 || v.len() > 9 || p.contains(":::") {
-        return None;
-    }
-    let last = v.len() - 1;
-    let ok = v.iter().enumerate().all(|(i, g)| {
-        (g.len() <= 4 && g.bytes().all(|c| c.is_ascii_hexdigit()))
-            || (i == last && g.bytes().all(|c| c.is_ascii_digit() || c == b'.'))
-    });
-    (ok && p.bytes().any(|c| c.is_ascii_hexdigit())).then(|| "x:x::x".into())
-}
-
-/// Words that name a unit without being an address: `<name>.local`, a word of capitals and digits shaped like a
-/// serial number (8 characters or more, at least 2 capitals and 4 digits), and a run of 24 or more base64 or hex
-/// characters with a letter and a digit (a key, a hash, a password).
-fn words(s: &str) -> String {
-    let (b, mut out, mut i) = (s.as_bytes(), String::with_capacity(s.len()), 0);
-    let name = |c: u8| word_byte(c) || matches!(c, b'.' | b'-');
-    let blob = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'=');
-    while i < b.len() {
-        let after = |f: &dyn Fn(u8) -> bool| i == 0 || !f(b[i - 1]);
-        // a name with dots and dashes
-        if name(b[i]) && after(&name) {
-            let mut j = i;
-            while j < b.len() && name(b[j]) {
-                j += 1;
-            }
-            let n = &s[i..j];
-            let bare = n.trim_end_matches('.');
-            if bare.len() > 6 && bare.to_ascii_lowercase().ends_with(".local") {
-                out.push_str(REMOVED);
-                out.push_str(".local");
-                out.push_str(&n[bare.len()..]);
-                i = j;
-                continue;
-            }
-        }
-        if !(blob(b[i]) && after(&blob)) {
-            let n = s[i..].chars().next().map_or(1, char::len_utf8);
-            out.push_str(&s[i..i + n]);
-            i += n;
-            continue;
-        }
-        // one word of letters, digits, `+` and `=`
-        let mut j = i;
-        while j < b.len() && blob(b[j]) {
-            j += 1;
-        }
-        let w = &s[i..j];
-        let (digits, caps) = (w.bytes().filter(u8::is_ascii_digit).count(), w.bytes().filter(u8::is_ascii_uppercase));
-        let serial = w.len() >= 8
-            && w.bytes().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-            && caps.count() >= 2
-            && digits >= 4;
-        let long = w.len() >= 24 && digits > 0 && w.bytes().any(|c| c.is_ascii_alphabetic());
-        out.push_str(if serial || long { REMOVED } else { w });
-        i = j.max(i + 1);
-    }
-    out
-}
+mod redact;
+pub use redact::{private_key, Redact};
 
 /// A section of the report: its key in `report.json`, its title and its lines (redacted).
 #[derive(Clone, Debug, PartialEq)]
@@ -377,7 +173,9 @@ impl Report {
     /// `report.txt`: the same for a person.
     pub fn text(&self) -> String {
         let mut t = format!("OOS problem report ({} v{})\nOOS {}, made {}\n", SCHEMA, VERSION, self.oos, self.created);
-        t.push_str("Contains no serial numbers, network addresses, names or keys.\n");
+        t.push_str("The text parts contain no serial numbers, network addresses, names or keys.\n");
+        t.push_str("The screenshot shows the screen as it was; it is left out while a page or a dialog showed what\n");
+        t.push_str("identifies the unit.\n");
         for s in &self.sections {
             t.push_str(&format!("\n== {} ==\n", s.title));
             for l in &s.lines {
@@ -402,7 +200,12 @@ impl Report {
     /// The tar `<stem>.tar` with the folder `<stem>/`: `report.json`, `report.txt`, `screen.png`, `SHA256SUMS`. When
     /// it would be larger than `MAX_BYTES`, without the screenshot.
     pub fn bundle(&self, stem: &str) -> Bundle {
+        // one plain folder: no `/`, no `.` or `..`, no name that starts with a dot
         let stem: String = stem.chars().filter(|c| c.is_ascii_alphanumeric() || "-_.".contains(*c)).take(60).collect();
+        let stem = match stem.trim_start_matches('.') {
+            "" => "oos-report",
+            s => s,
+        };
         let mut r = self.clone();
         loop {
             let (json, text) = (r.json(), r.text());
