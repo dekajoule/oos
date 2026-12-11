@@ -29,11 +29,25 @@ const MODE_KEYS: [&str; 14] = [
     "hdmi",
 ];
 
+/// The names of the settings, which a log line may quote: the keys of the setup, of `system.conf` as written and as
+/// the defaults have it.
+fn setting_names(setup: &str, conf: Option<&str>, ui: &Ui) -> Vec<String> {
+    let defaults = crate::sysconf::SysConf::parse("").0.text();
+    [setup, conf.unwrap_or(""), &ui.sys.text(), &defaults]
+        .iter()
+        .flat_map(|t| t.lines())
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k.trim().trim_start_matches(['#', ' ']).to_string()))
+        .filter(|k| !k.is_empty() && !k.contains(char::is_whitespace))
+        .collect()
+}
+
 /// The report of `ui` now, with the screenshot `png`; the system's files are read below `root` (`/` on the unit).
 pub fn gather(ui: &Ui, png: Option<Vec<u8>>, root: &Path) -> Report {
     let p = oos_hal::model::platform();
-    let mut r =
-        Report::new(Redact::new(ui.private_words()), env!("CARGO_PKG_VERSION"), crate::clock::unix_now() as i64);
+    let setup = crate::store::setup_text(&ui.m);
+    let conf = ui.sys_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
+    let redact = Redact::new(ui.private_words()).settings(setting_names(&setup, conf.as_deref(), ui));
+    let mut r = Report::new(redact, env!("CARGO_PKG_VERSION"), crate::clock::unix_now() as i64);
     r.add(
         "software",
         "Software",
@@ -63,7 +77,6 @@ pub fn gather(ui: &Ui, png: Option<Vec<u8>>, root: &Path) -> Report {
         sys.push(format!("/oos free {} of {} kB", free / 1024, total / 1024));
     }
     r.add("system", "System", sys);
-    let setup = crate::store::setup_text(&ui.m);
     let (rate, depth) = ui.src.rate_depth(&ui.m);
     let mut state = vec![
         format!("source {} run {:?} status {:?}", ui.src.name(), ui.m.run, ui.m.status),
@@ -83,7 +96,6 @@ pub fn gather(ui: &Ui, png: Option<Vec<u8>>, root: &Path) -> Report {
     let counts = crate::board::pipe::counters().answer(|| ui.src.hw_queued(), ui.held_candidate());
     let pipe = [format!("count {}", counts), format!("stages {}", crate::stages::answer())];
     r.add("pipeline", "Pipeline", pipe.into_iter().chain([format!("pictures {}", crate::stages::pictures().answer())]));
-    let conf = ui.sys_path.as_deref().and_then(|p| std::fs::read_to_string(p).ok());
     r.add_conf("settings", "System settings", conf.as_deref().unwrap_or("(no system.conf)"));
     r.add_conf("setup", "Setup", &setup);
     // the log's end; the lines of `acq.cadence_log` (one a second) from a longer stretch, when it is on
@@ -126,7 +138,8 @@ mod tests {
         put(
             "tmp/oos-ui.log",
             "oos-ui: address 198.51.100.23 on eth0\nudhcpc: lease of 198.51.100.23 from 198.51.100.1\n\
-             oos-ui: mdns lab-scope-3.local\nssh: password abcd-efgh-jkmn-pqrs\noos-ui hw: cadence: 30 held reads\n\
+             oos-ui: mdns lab-scope-3.local\nssh: password abcd-efgh-jkmn-pqrs\n\
+             oos-ui hw: cadence: 30 held reads\nset ch1.vdiv = 0.5\n\
              wlan: joined 'Home Office Net' bssid aa:bb:cc:01:02:03\n",
         );
         put(
@@ -143,6 +156,8 @@ mod tests {
         for bad in ["198.51.100", "lab-scope-3", "abcd-efgh", "hunter22", "aa:bb:cc:01:02:03", "QXZ7Q000000012"] {
             assert!(!json.contains(bad) && !text.contains(bad), "{} in the report:\n{}", bad, text);
         }
+        // the names of the settings that `gather` hands the redaction stay in the log
+        assert!(text.contains("set ch1.vdiv = 0.5"), "{}", text);
         assert!(text.contains("graphics = gpu") && text.contains("net.name = <removed>"), "{}", text);
         assert!(
             text.contains("oos-ui: address <removed> on eth0\nudhcpc: lease of <removed> from x.x.x.x")
@@ -156,5 +171,21 @@ mod tests {
         let r = gather(&ui, Some(vec![1, 2, 3]), &root);
         assert!(r.preview().iter().all(|p| p.0 != "Screenshot"));
         assert!(r.text().contains("screenshot omitted: the page shows device identity"));
+    }
+
+    /// A log line that quotes a setting keeps its name (`ch1.vdiv`, `net.allow`), while a name on a network goes.
+    #[test]
+    fn the_names_of_the_settings_stay_in_the_log() {
+        let ui = crate::ui::testkit::demo_ui();
+        let setup = crate::store::setup_text(&ui.m);
+        let names = setting_names(&setup, Some("net.allow = 198.51.100.0/24\nacq.cadence_log = on\n"), &ui);
+        for k in ["ch1.vdiv", "net.allow", "net.show_addr", "ssh.password", "remote.web", "acq.cadence_log", "tz"] {
+            assert!(names.iter().any(|n| n == k), "{} missing", k);
+        }
+        let r = Redact::new(Vec::new()).settings(names.clone());
+        for k in names.iter().filter(|k| k.contains('.')) {
+            assert_eq!(r.line(&format!("set {} = 1", k)), format!("set {} = 1", k));
+        }
+        assert_eq!(r.line("ntp from time.home.lan"), "ntp from <removed>");
     }
 }

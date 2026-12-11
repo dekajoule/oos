@@ -617,12 +617,16 @@ fn save_shot(ui: &mut Ui, cv: &Canvas, p: String, n: &mut u32) {
     }
 }
 
-/// The problem report of the picture just made (ADR 0120, docs/report.md), as the control FIFO's `report <path>`
-/// asks: the tar into `path`, its size and checksum into the log.
+/// The problem report of the picture just made (ADR 0120, docs/report.md): for Report a problem (an empty `path`) to
+/// its page, else, as the control FIFO's `report <path>` asks, the tar into `path`, its size and checksum into the log.
 fn save_report(ui: &mut Ui, cv: &Canvas, path: &str) {
+    let r = cmd::report::gather(ui, Some(store::png_of(cv)), std::path::Path::new("/"));
+    if path.is_empty() {
+        return ui.report_made(r);
+    }
     let p = std::path::Path::new(path);
     let stem = p.file_stem().map_or("oos-report".into(), |s| s.to_string_lossy().into_owned());
-    let b = cmd::report::gather(ui, Some(store::png_of(cv)), std::path::Path::new("/")).bundle(&stem);
+    let b = r.bundle(&stem);
     match store::write_durable(p, &b.bytes) {
         Ok(()) => eprintln!("oos-ui: report {}: {} bytes, sha256 {}", path, b.bytes.len(), b.sha256),
         Err(e) => eprintln!("oos-ui: report {} not saved: {}", path, e),

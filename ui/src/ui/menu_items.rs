@@ -418,6 +418,8 @@ impl Ui {
         if self.history.pos.is_some() {
             disp.extend([NavBack, NavFwd]);
         }
+        // a line holds six: the screenshot is of the display, Report a problem takes its place under System
+        disp.push(Shot);
         // System > Features: what is left out is not offered
         let ana: Vec<Item> = analysers::ANALYSERS
             .iter()
@@ -456,7 +458,7 @@ impl Ui {
             ("Analysers", ana),
             ("Instruments", ins),
             ("Display", disp),
-            ("System", vec![Open(MenuId::Utility), Open(MenuId::Storage), Shot, QuickRun, LockAct, PowerAct]),
+            ("System", vec![Open(MenuId::Utility), Open(MenuId::Storage), ReportAct, QuickRun, LockAct, PowerAct]),
         ];
         g.retain(|x| !x.1.is_empty());
         g

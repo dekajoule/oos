@@ -6,6 +6,13 @@ keeps it; it never sends it anywhere. Host-tested; not yet verified on hardware.
 
 ## Making one
 
+- **Menu > System > Report a problem** ([wiki](../wiki/Reporting-a-Problem.md)): the menu closes, the main loop makes
+  the report of the next picture and opens the page Report a problem (`ui/src/ui/report.rs`) with what it holds (the
+  preview, also under Show contents). **Save on USB stick** writes it into `/mnt/usb/OOS` (the folder of screenshots
+  and setups), **Keep on the scope** into `/oos/reports`, as `oos-report-<YYYYMMDD-HH00>.tar` of the report's hour
+  (`-2` and on after the highest number there), with a temporary file, fsync and rename (`store::write_durable`). The
+  card keeps the last 5 reports and 8 MiB at most; the oldest go first, never the one just saved. The report stays in
+  memory only while its page is open.
 - The control FIFO and host scripts (`ui/src/cmd.rs`): `report <path>` makes the report of the next picture and
   writes it to `path`, which has to be below `/oos/reports` or `/mnt/usb` with no `.` or `..` on the way (ADR 0009;
   another path is refused with a line in the log); the log gets a line
@@ -14,8 +21,9 @@ keeps it; it never sends it anywhere. Host-tested; not yet verified on hardware.
 
 ## The file
 
-An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (redacted like a line, then letters, digits,
-`-`, `_` and `.`, never starting with a dot; `oos-report` when nothing is left):
+GitHub takes no `.tar` as an attachment: a person packs it first (zip, or `gzip` to a `.tar.gz`); the preview, the
+wiki and the issue template say so. An uncompressed tar (ustar), `<stem>.tar`, with one folder `<stem>/` (redacted
+like a line, then letters, digits, `-`, `_` and `.`, never starting with a dot; `oos-report` when nothing is left):
 
 | File | What |
 |---|---|
@@ -69,12 +77,17 @@ more than it must rather than less:
    `x.x.x.x`, a port stays; IPv6 becomes `x:x::x` (not when a letter follows: `board::dho` is a path of Rust); MAC
    addresses, six groups of one or two hex digits between `:` or `-` or three of four between dots, become
    `xx:xx:xx:xx:xx:xx`.
+   IPv4 with dashes (`ip-198-51-100-7`) is masked too; a number with a leading zero is no part of an address
+   (`00.01.03.00` is a version), so a zero-padded address (`198.051.100.007`, which the tools on the scope do not
+   print) stays. The user and password of a URL (`smb://name@host`, up to the last `@` before the path) become
+   `<removed>`.
 3. Names on a network: labels of letters (also not ASCII), digits and `-` between dots whose last label has two
-   letters or more (`time.home.lan`, `scope.local`) become `<removed>`, except file and device names (an ending such as `.log`,
-   `.json`, `.conf`, `.tar`, `.new`, or a first label of 6 or more hex digits as in `fe330000.mmc`), a setting quoted
-   in the log (`pacing.clock`), and the public names `github.com`, `githubusercontent.com`, `github.io`,
-   `pool.ntp.org`. Versions (`0.3.0`, `v0.3.0-rc.1`) and builds (`20261210-170016`) end in a number and stay.
-   Time zone names (`Europe/Berlin`) become `<removed>`.
+   letters or more (`time.home.lan`, `scope.local`) become `<removed>`, except file and device names (an ending such
+   as `.log`, `.json`, `.conf`, `.tar`, `.new`, or a first label of 6 or more hex digits as in `fe330000.mmc`), a
+   setting quoted in the log (a key of the setup or of `system.conf` such as `net.allow` or `ch1.vdiv`, or of a group
+   such as `pacing.`), and the public names `github.com`, `githubusercontent.com`, `github.io`, `pool.ntp.org`.
+   Versions (`0.3.0`, `v0.3.0-rc.1`) and builds (`20261210-170016`) end in a number and stay. Time zone names
+   (`Europe/Berlin`) become `<removed>`.
 4. Words: a run of 24 or more base64 characters (with `+`, `/`, `-`, `_`) holding capitals, small letters and a digit (a
    key); a word of capitals and digits shaped like a serial number (8 or more, at least 2 capitals and 4 digits);
    12 hex digits (a MAC address without separators); 16 or more letters and digits with both (a hash, a token, a
