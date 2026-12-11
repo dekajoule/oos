@@ -8,7 +8,10 @@
     tools/changelog.py --release X.Y.Z   write them into CHANGELOG.md as `## X.Y.Z` and remove them (the release PR)
 
 A release candidate (`X.Y.Z-rc.N`, ADR 0119) leaves changelog.d/ as it is: its notes are what the first form prints,
-and `--release` refuses it, so the final release gets every change in its section.
+and `--release` refuses it, so the final release gets every change in its section. When the newest section is
+`## X.Y.Z` already (the release's pull request came before a candidate), `--release X.Y.Z` adds the changes to it, as
+it adds them to `## Unreleased`, and leaves out an item that is there already; with `## Unreleased` as well, or with
+`## X.Y.Z` further down, it refuses, as that is not clear.
 
 A change is a file `changelog.d/<short-name>.md`: a first line that names its part, one of `Added:`, `Interface:`,
 `Removed:`, `Changed:`, `Fixed:`, an empty line, then one or more items (`- ` and their text, lines of at most 120
@@ -103,6 +106,31 @@ def split(text):
     return lines[:start], section, lines[end:]
 
 
+def released(text, changes, version):
+    """The lines of CHANGELOG.md with `changes` in the section `## version`: a new section above the newest release,
+    or the newest section when it is that version already. ValueError when that is not clear."""
+    lines = text.rstrip("\n").split("\n")
+    head = "## " + version
+    if head not in lines:
+        before, section, after = split(text)
+        return before + [head, ""] + merged(section, changes) + ([""] + after if after else [])
+    start = lines.index(head)
+    if UNRELEASED in lines:
+        raise ValueError("%s has both %s and %s: move one into the other by hand" % (LOG, UNRELEASED, head))
+    if lines.count(head) > 1 or start != next(k for k, line in enumerate(lines) if line.startswith("## ")):
+        raise ValueError("%s is not the newest section of %s, or there twice: a release that is out stays as it is"
+                         % (head, LOG))
+    end = next((k for k in range(start + 1, len(lines)) if lines[k].startswith("## ")), len(lines))
+    section = lines[start + 1:end]
+    while section and section[0] == "":
+        section.pop(0)
+    while section and section[-1] == "":
+        section.pop()
+    there = "\n".join(section)
+    fresh = [c for c in changes if "\n".join(c[2]) not in there]
+    return lines[:start] + [head, ""] + merged(section, fresh) + ([""] + lines[end:] if end < len(lines) else [])
+
+
 def main(argv):
     args = argv[1:]
     try:
@@ -120,7 +148,8 @@ def main(argv):
             raise ValueError("%s is a release candidate: it leaves %s/ as it is, its notes are what "
                              "tools/changelog.py prints; --release is for X.Y.Z (ADR 0119)" % (args[1], FOLDER))
         if len(args) == 2 and args[0] == "--release" and re.fullmatch(r"\d+\.\d+\.\d+", args[1]):
-            out = before + ["## " + args[1], ""] + lines + ([""] + after if after else [])
+            with open(os.path.join(ROOT, LOG), encoding="utf-8") as f:
+                out = released(f.read(), changes, args[1])
             with open(os.path.join(ROOT, LOG), "w", encoding="utf-8") as f:
                 f.write("\n".join(out) + "\n")
             for name, _, _ in changes:

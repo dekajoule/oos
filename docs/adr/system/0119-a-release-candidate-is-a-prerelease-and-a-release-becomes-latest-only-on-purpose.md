@@ -44,7 +44,9 @@ prerelease that is never latest; a release, candidate or final, becomes latest o
   notes are the section `## X.Y.Z`, when the version pull request has written it, with the changes still in
   `changelog.d/` added; without that section, the changes in `changelog.d/`. A candidate with no change in either is
   refused (a tag on the wrong commit). A final release, as before, has an empty `changelog.d/`, and its notes are its
-  section.
+  section. When that section was written before a candidate, `tools/changelog.py --release X.Y.Z` adds the later
+  changes to it (an item that is there already is left out) instead of writing a second one; it refuses when that is
+  not clear (`## Unreleased` as well, or the section not the newest).
 - The job `draft-release` drafts a candidate with `--prerelease --latest=false`; it never publishes anything.
 - `tools/release.py` is the maintainer's way after the draft, a dry run unless `--execute`. `publish` makes the draft a
   release: a candidate stays a prerelease and is never latest; a final release is latest only with `--latest`.

@@ -302,6 +302,49 @@ class Tree(unittest.TestCase):
         self.assertNotIn("old", release_py.notes(self.root, "v0.3.0-rc.2"))
 
 
+    def release_pr(self, version):
+        """What `tools/changelog.py --release` does in the version pull request, on this tree."""
+        cl = release_py.changelog
+        changes = cl.fragments(self.root)
+        lines = cl.released((self.root / "CHANGELOG.md").read_text(), changes, version)
+        self.log("\n".join(lines) + "\n")
+        for name, _, _ in changes:
+            os.remove(self.root / "changelog.d" / name)
+
+    def test_a_fix_after_the_version_pull_request_goes_into_its_section(self):
+        # the version pull request before the first candidate, a fix after it, then the final release
+        self.change("a.md", "early fix A")
+        self.release_pr("0.3.0")
+        self.assertIn("early fix A", release_py.notes(self.root, "v0.3.0-rc.1"))
+        self.change("b.md", "late fix B")
+        self.change("c.md", "early fix A")  # the same item again is not repeated
+        n = release_py.notes(self.root, "v0.3.0-rc.2")
+        self.assertIn("early fix A", n)
+        self.assertIn("late fix B", n)
+        self.assertIn("changelog.d/ still holds changes", " ".join(self.problems("v0.3.0")))
+        self.release_pr("0.3.0")
+        self.assertEqual(self.problems("v0.3.0"), [])
+        log = (self.root / "CHANGELOG.md").read_text()
+        self.assertEqual(log.split("\n").count("## 0.3.0"), 1, log)
+        self.assertEqual(release_py.notes(self.root, "v0.3.0"), "Fixed:\n\n- early fix A\n- late fix B\n")
+        self.assertTrue(log.endswith("## 0.2.3\n\nFixed:\n\n- old\n"), log)
+
+    def test_a_section_that_is_not_clear_is_refused(self):
+        cl = release_py.changelog
+        self.change("a.md", "fix")
+        changes = cl.fragments(self.root)
+        old = "# Changelog\n\n## 0.3.0\n\nAdded:\n\n- new\n\n## 0.2.3\n\nFixed:\n\n- old\n"
+        for text, why in ((old.replace("## 0.3.0", "## Unreleased\n\n## 0.3.0"), "both"),
+                          (old, "not the newest"),
+                          (old.replace("## 0.2.3", "## 0.3.0"), "there twice")):
+            version = "0.2.3" if why == "not the newest" else "0.3.0"
+            with self.assertRaises(ValueError) as e:
+                cl.released(text, changes, version)
+            self.assertIn(why, str(e.exception))
+        # a new version above the newest release, as before
+        self.assertEqual(cl.released(old, changes, "0.3.1")[:6], ["# Changelog", "", "## 0.3.1", "", "Fixed:", ""])
+
+
 class Workflow(unittest.TestCase):
     """The draft of a release candidate is a prerelease and never latest; the latest release, which the image build
     reads the kernel source from, is GitHub's, which is never a draft or a prerelease."""
