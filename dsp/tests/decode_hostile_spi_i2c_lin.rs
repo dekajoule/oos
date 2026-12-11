@@ -19,7 +19,7 @@ fn check(a: &[f32], b: &[f32], c: &[f32]) {
 }
 
 #[test]
-fn empty_equal_and_truncated_captures_are_bounded() {
+fn hostile_empty_equal_and_truncated_captures_are_bounded() {
     for n in 0..=96 {
         for value in [-1.0, 0.0, 1.0, f32::NAN] {
             let a = vec![value; n];
@@ -29,7 +29,7 @@ fn empty_equal_and_truncated_captures_are_bounded() {
 }
 
 #[test]
-fn deterministic_noise_and_every_prefix_are_bounded() {
+fn hostile_deterministic_noise_and_every_prefix_are_bounded() {
     let mut state = 0x1234_5678u32;
     let mut line = || -> Vec<f32> {
         (0..256)
