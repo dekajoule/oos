@@ -181,7 +181,7 @@ proof that the full exit evidence is complete. Step 3d was added to the series a
 | 3 | open | #912, #921, #924–#927, #932, #952, #959, #961, #1022 and #1088 landed grant, hold and cadence slices, #1088 the lock per view by its rate; whole-path exit evidence remains open. |
 | 4 | open | #963 and #965 landed the near rule and multichannel code walk; shared refinement and remaining consumers are open. |
 | 5 | open | #1027 and #1045 landed dirty-row folding; screen clear and difference planes remain open. |
-| 6 | open | #970 and #973 landed band geometry and batch drawing, #1129 the Dots in them; remaining routes and bounds are open. |
+| 6 | open | #970 and #973 landed band geometry and batch drawing, #1129 the Dots in them, #1144 a frame only into the bands it reaches; remaining routes and bounds are open. |
 | 7 | open | #971 landed Dots on the codes route, #1129 put them into the batch bands; worst-case bounds remain open. |
 | 8 | open | #981 landed per-frame measurements on the codes route; shared-pass statistics remain open. |
 | 9 | open | #980 landed dense zoom on the codes route, #1129 its Dots in the zoom bands; sparse zoom and remaining gates are open. |
@@ -1093,6 +1093,18 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   Host tests: `cadence_tests.rs`
   (`the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`), `grant_tests.rs`
   (`the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`). Not verified on hardware.
+- **Batches read back to back, aimed at the step their own read makes** (`acq.flow = on`, off by default; ADR 0121):
+  where the lock is on and the read bounds a batch (not the workers' grant, not its plan), the fill is not held, the
+  batch arms what fits fifteen sixteenths of a step, the next one is armed right after the read (the live compression's
+  too, in the Auto sweep) and the workers aim each at the step its read makes, two at times at one step
+  (`Ledger::step_shared`), a quarter of a step to spare. The fork's cadence with the aim kept: 4 ch 10 us/div 884 to 895
+  records a second on the DHO924S over five sessions against 752 to 765 locked and the fork's 887, pictures of one batch
+  or two, none late (verified on the unit, 2026-12-11, `bench/gate.py`). Host tests: `cadence_tests.rs`
+  (`batches_read_back_to_back_fill_every_step_and_read_more`), `grant_tests.rs`
+  (`a_batch_read_back_to_back_fits_fifteen_sixteenths_of_a_step_and_is_aimed_by_its_own_read`,
+  `a_batch_read_back_to_back_may_share_the_step_of_the_one_before`,
+  `a_batch_read_back_to_back_is_aimed_at_its_own_step_through_the_admission`), `liverun/flow.rs`
+  (`compressed_batches_armed_ahead_keep_the_stop_exact`, `a_stop_with_new_settings_reads_no_batch_of_them`).
 - **A line a second of the held fills and reads, for a unit's measurement** (`acq.cadence_log = on` in system.conf or
   `OOS_CADENCE_LOG=1`, off by default; `hw/cadence_log.rs`): the held reads of the last second under one setting and
   their records a read, whether the lock is on, and the means of the fill from the first record, the read after it, the
@@ -1272,6 +1284,21 @@ writes two entries a column.
 
 With step 7 PR 1 and step 8 PR 1, Dots and the frames of a view with per-frame measurements take the codes route too,
 first into the drawer's own set. Step 7 PR 2 moves the Dots into the bands; the measurements fold there later.
+
+**6 PR 3: a frame draws only into the bands it reaches.** A drawer took the lock of every band for every frame and
+entered the kernel there, also for a record covering only part of the picture (the open point of PR 2). Now each lane
+on is projected once into global columns (`Map::reached`, the columns the kernels walk), its columns are turned into a
+range of bands, and the ranges of the lanes are merged into one union (`Picture::band_indices`, four ranges on the
+stack); the drawer walks that union in its rotated order from its own band, a band another drawer holds still after
+the others. A lane without samples or with a non-positive `x_per_sample` reaches no band. On 970 columns a record
+reaching one, two or four bands takes 1, 2 or 4 locks (4 each before); a record over the whole width takes the same
+bands in the same order as before. A Dots band the frame does not reach no longer keeps the frame's rows (step 7 PR
+2), as it holds no counts. Behaviour: unchanged (pictures and trigger statistics). Proof: host tests
+`drawpipe::tests::bands::partial_records_visit_only_reached_bands` (records over one, two and four bands, left of,
+right of and on band boundaries, lanes reaching different bands; lines and Dots, every start band: the band order and
+the gathered picture equal to `deposit_lanes` and `deposit_dots_codes` over the whole width),
+`a_record_visits_the_bands_its_columns_overlap` (every half column from -1050 to 1000, pictures of one, two and four
+bands), `tools/compare-base.sh` equal. Not verified on hardware: the rate on the unit.
 
 ### Step 7: Dots from the codes
 

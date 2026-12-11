@@ -130,11 +130,11 @@ dependencies = [
 
 [[package]]
 name = "oos-dsp"
-version = "0.2.3"
+version = "0.3.0-rc.1"
 
 [[package]]
 name = "oos-hal"
-version = "0.2.3"
+version = "0.3.0-rc.1"
 dependencies = [
  "ed25519-dalek",
  "libc",
@@ -178,7 +178,7 @@ dependencies = [
 
 [[package]]
 name = "oos-ui"
-version = "0.2.3"
+version = "0.3.0-rc.1"
 dependencies = [
  "libc",
  "oos-dsp",
