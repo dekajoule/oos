@@ -18,7 +18,10 @@
 //!   do <label>               presses an item of the open menu (an action or a sub-menu)
 //!   pick <label>             opens the grid of all options of an item of the open menu (as a tap on its value)
 //!   stat [path]              write fps / frame count / state to /tmp/oos-ui.stat
+//!   report <path>            a problem report of the next picture: an uncompressed tar (docs/report.md)
 //!   quit
+
+pub mod report;
 
 use crate::gfx::Canvas;
 use crate::model::TEXT_SIZES;
@@ -116,6 +119,7 @@ pub fn run(ui: &mut Ui, line: &str) -> Out {
         }
         "frames" if w.len() > 1 => return Out::Frames(num(w[1]).max(0) as u32),
         "shot" if w.len() > 1 => return Out::Shot(w[1].to_string()),
+        "report" if w.len() > 1 => ui.asks.report = Some(w[1].to_string()),
         "scpi" if w.len() > 2 => {
             // the message as written, with its spaces: everything after the path
             let rest = line.trim_start()[4..].trim_start();

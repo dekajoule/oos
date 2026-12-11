@@ -1,0 +1,57 @@
+// Copyright (C) 2026 dekajoule
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+//! What the screen knows for the problem report (ADR 0120, docs/report.md): the words of this unit that never go
+//! into one. `cmd::report` puts the report together, `crate::report` (oos-system) redacts and packs it.
+
+use super::*;
+
+impl Ui {
+    /// The words of this unit that are private wherever they stand: its serial number and MAC address (also without
+    /// separators), its names on the network, its addresses, the WLAN networks it knows and sees with their addresses,
+    /// and the SSH password.
+    pub fn private_words(&self) -> Vec<String> {
+        let p = oos_hal::model::platform();
+        let mut v: Vec<String> = p.serial.iter().cloned().collect();
+        for m in p.mac.iter().chain(std::iter::once(&self.wlan.link.status.mac)) {
+            v.extend([m.clone(), m.replace(':', "-"), m.replace(':', "")]);
+        }
+        v.push(self.net_name());
+        v.extend(std::fs::read_to_string("/proc/sys/kernel/hostname").ok().map(|h| h.trim().to_string()));
+        v.push(self.net.addr.clone());
+        v.extend(self.net.ifs.iter().map(|i| i.1.clone()));
+        let st = &self.wlan.link.status;
+        v.push(st.ip.clone());
+        let ssids = self.wlan.link.saved.iter().map(|s| &s.ssid).chain(self.wlan.nets.iter().map(|n| &n.ssid));
+        for s in ssids.chain(std::iter::once(&st.ssid)) {
+            v.extend([String::from_utf8_lossy(s).into_owned(), oos_hal::wlan::name(s)]);
+        }
+        v.extend(self.ssh.dir.as_deref().and_then(crate::ssh::password));
+        v.retain(|w| !w.trim().is_empty());
+        v
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_private_words_name_the_network_and_the_wlan() {
+        let mut u = crate::ui::testkit::demo_ui();
+        u.net.addr = "198.51.100.23".into();
+        u.net.ifs = vec![("wlan0".into(), "198.51.100.24".into())];
+        u.wlan.link.saved = vec![oos_hal::wlan::Saved {
+            id: 0,
+            ssid: b"Home Office Net".to_vec(),
+            temp_disabled: false,
+            disabled: false,
+        }];
+        u.wlan.link.status.mac = "aa:bb:cc:01:02:03".into();
+        let w = u.private_words();
+        for want in
+            ["198.51.100.23", "198.51.100.24", "Home Office Net", "aa:bb:cc:01:02:03", "aabbcc010203", &u.net_name()]
+        {
+            assert!(w.iter().any(|x| x == want), "{} missing in {:?}", want, w);
+        }
+        assert!(w.iter().all(|x| !x.is_empty()));
+    }
+}

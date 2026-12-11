@@ -21,6 +21,8 @@ pub struct Power {
 pub struct Asks {
     /// a screenshot: its file, or empty for the default name
     pub shot: Option<String>,
+    /// a problem report of the next picture: its file (ADR 0120)
+    pub report: Option<String>,
     /// the end of the program (the command file's `quit`, the tests)
     pub quit: bool,
     /// commands for the front panel (the power handshake)

@@ -28,6 +28,7 @@ and in our own words. The code of OOS is written to them
 - [models.md](models.md): model identity, capabilities, limits, overclocking, `/oos/limits.conf` and unit profiles.
 - [scpi.md](scpi.md): the SCPI reference: transports, syntax, every command OOS answers.
 - [http.md](http.md): the HTTP reference: every route of the web remote and the MCP tools, with their marks.
+- [report.md](report.md): the problem report: how it is made, its file, its sections and what the redaction removes.
 - [reference-analysis.md](reference-analysis.md): loaded waveforms, zoom, the measurement page and automatic analysis
   (eye, jitter, serial decoding of references).
 - [protocol-modules.md](protocol-modules.md): adding a protocol decoder as a module: one file, one registration.

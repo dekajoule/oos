@@ -176,11 +176,11 @@ impl Ui {
     }
 
     /// The second line of a link box: the address only where System > Network > Show address is on, since
-    /// pictures and photos of the screen are passed on; else none while the link has one (the green dot says it), a
-    /// dash where it has none.
+    /// pictures and photos of the screen are passed on, and never in the picture of a problem report (ADR 0120); else
+    /// none while the link has one (the green dot says it), a dash where it has none.
     pub(super) fn link_line<'a>(&self, addr: Option<&'a str>) -> &'a str {
         match addr {
-            Some(a) if self.sys.show_addr => a,
+            Some(a) if self.sys.show_addr && self.asks.report.is_none() => a,
             Some(_) => "",
             None => "-",
         }
@@ -851,6 +851,10 @@ mod tests {
         let addr = ui.addr_of("eth0");
         assert_eq!(ui.link_line(addr), "203.0.113.255");
         assert_eq!(ui.link_line(None), "-");
+        // the picture of a problem report shows none
+        ui.asks.report = Some("r.tar".into());
+        assert_eq!(ui.link_line(Some("203.0.113.255")), "");
+        ui.asks.report = None;
         // the box is as wide as what it shows: narrow with the dash, wide for an address only while one is shown
         assert!(dash <= hidden && hidden < ui.net_box().w, "{} {} {}", dash, hidden, ui.net_box().w);
     }

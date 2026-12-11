@@ -102,6 +102,7 @@ mod picture;
 mod reference_decode;
 mod reference_search;
 mod remote;
+mod report;
 #[cfg(test)]
 mod session_tests;
 mod setting_items;
