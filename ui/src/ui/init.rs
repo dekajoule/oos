@@ -116,6 +116,7 @@ impl Ui {
             sys_path: None,
             ntp: Default::default(),
             ssh: Default::default(),
+            report: Default::default(),
             remote: Default::default(),
             clock_known: false,
             times: acquire::FrameTimes::default(),

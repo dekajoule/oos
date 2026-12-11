@@ -6,6 +6,13 @@ keeps it; it never sends it anywhere. Host-tested; not yet verified on hardware.
 
 ## Making one
 
+- **Menu > System > Report a problem** ([wiki](../wiki/Reporting-a-Problem.md)): the menu closes, the main loop makes
+  the report of the next picture and opens the page Report a problem (`ui/src/ui/report.rs`) with what it holds (the
+  preview, also under Show contents). **Save on USB stick** writes it into `/mnt/usb/OOS` (the folder of screenshots
+  and setups), **Keep on the scope** into `/oos/reports`, as `oos-report-<YYYYMMDD-HH00>.tar` of the report's hour
+  (`-2` and on after the highest number there), with a temporary file, fsync and rename (`store::write_durable`). The
+  card keeps the last 5 reports and 8 MiB at most; the oldest go first, never the one just saved. The report stays in
+  memory only while its page is open.
 - The control FIFO and host scripts (`ui/src/cmd.rs`): `report <path>` makes the report of the next picture and
   writes it to `path`, which has to be below `/oos/reports` or `/mnt/usb` with no `.` or `..` on the way (ADR 0009;
   another path is refused with a line in the log); the log gets a line

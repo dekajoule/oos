@@ -50,6 +50,13 @@ body:
     validations:
       required: true
   - type: textarea
+    id: report
+    attributes:
+      label: Report bundle
+      description: >-
+        Attach the file from Menu > System > Report a problem (drag the `.tar` into this field). It holds the build,
+        the settings and the log with serial numbers, addresses and keys taken out.
+  - type: textarea
     id: logs
     attributes:
       label: Logs

@@ -19,6 +19,7 @@ OOS is an open operating system for the Rigol DHO800/DHO900: its own Linux kerne
 - [[SCPI and VXI-11]]: control the scope from a computer: VISA, Python, every command family, waveform transfer
 - [[Updates and Going Back]]: new versions, returning to stock
 - [[Troubleshooting]]: what to do when something goes wrong
+- [[Reporting a Problem]]: one file with what a bug report needs, made on the scope
 - [[Contributing]]: test reports, bugs, code
 
 ## Reference
