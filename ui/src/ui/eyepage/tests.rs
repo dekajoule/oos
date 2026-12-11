@@ -306,6 +306,16 @@ fn stopped_eye_missing_notice_does_not_need_an_earlier_update() {
     let mut after = Canvas::new(PANEL_W, PANEL_H);
     ui.draw_eye(&mut after);
     assert!(before.px == after.px, "the stopped notice must not depend on the cached page");
+    let plot = layout(ui.eye_page_rect(), ui.full_on()).plot;
+    let amber = |cv: &Canvas| {
+        (plot.y..plot.y + plot.h).any(|y| (plot.x..plot.x + plot.w).any(|x| cv.px[(y * cv.w + x) as usize] == AMBER))
+    };
+    assert!(amber(&before), "the notice is drawn on the plot");
+    ui.m.ch[0].on = true;
+    ui.azr.page.missing = None;
+    let mut present = Canvas::new(PANEL_W, PANEL_H);
+    ui.draw_eye(&mut present);
+    assert!(!amber(&present), "no notice once the source is back");
 }
 
 /// Every figure the page draws has one number for SCPI, including the ones that came out missing.

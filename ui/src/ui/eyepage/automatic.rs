@@ -1001,6 +1001,8 @@ mod performance_and_timing_tests {
         ui.eye_update(&record);
         assert!(ui.azr.eye_res.is_none() && ui.azr.page.status[1].contains("HiRes"));
         assert!(ui.eye_samples(&record, WaveId::Ch(0)).is_none());
+        // the plot notice names the acquisition as the cause, not a missing record
+        assert_eq!(ui.eye_missing_notice(ui.eye_current_missing().unwrap()), ui.azr.page.status);
         ui.m.acq = AcqMode::Normal;
         let mut envelope = record;
         std::sync::Arc::make_mut(&mut envelope.raw.as_mut().unwrap().frame).envelope = true;
