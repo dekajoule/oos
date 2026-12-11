@@ -1,17 +1,17 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Bands of one picture (draw-pipeline plan, step 6): on the codes route (`draw_frame_codes`) a batch is drawn into
-//! one picture split into bands of columns (`Bands`), whoever draws its frames, instead of a full picture per drawer.
-//! A drawer refines a frame once (the trigger, the statistics), then draws its lanes into each reached band in turn, each
-//! band under its own lock, starting at a band of its own so the drawers rarely meet (`Bands::draw`). A band's columns
-//! are the whole picture's (`fastdraw::deposit_lanes_band`: boundaries in global columns), so the bands put together
-//! are the picture `draw_frame` draws, pixel for pixel. At the barrier the bands go into one set for the screen
-//! (`Bands::gather`) and to the mailbox's spares for the next batch. The memory a batch draws into is one picture
-//! however many drawers draw it. With the zoom on, the zoom picture is a second set of bands of the same batch
-//! (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom maps. Each band
-//! keeps the rows its maps were drawn into (the dirty fold, step 5: `fold::Rows`), and only those are put together.
-//! Dots go into the bands the same way (step 7), each band taking the samples of its global columns
+//! Bands of one picture (draw-pipeline plan, step 6): on the codes route (`draw_frame_codes`) a batch is drawn into one
+//! picture split into bands of columns (`Bands`), whoever draws its frames, instead of a full picture per drawer. A
+//! drawer refines a frame once (the trigger, the statistics), then draws its lanes into each band they reach in turn
+//! (`Picture::band_indices`), each band under its own lock, starting at a band of its own so the drawers rarely meet
+//! (`Bands::draw`). A band's columns are the whole picture's (`fastdraw::deposit_lanes_band`: boundaries in global
+//! columns), so the bands put together are the picture `draw_frame` draws, pixel for pixel. At the barrier the bands go
+//! into one set for the screen (`Bands::gather`) and to the mailbox's spares for the next batch. The memory a batch
+//! draws into is one picture however many drawers draw it. With the zoom on, the zoom picture is a second set of bands
+//! of the same batch (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom
+//! maps. Each band keeps the rows its maps were drawn into (the dirty fold, step 5: `fold::Rows`), and only those are
+//! put together. Dots go into the bands the same way (step 7), each band taking the samples of its global columns
 //! (`fastdraw::deposit_dots_codes_band`).
 
 use super::fold::Rows;
@@ -199,9 +199,9 @@ impl Bands {
         ((self.main.w, self.main.h), self.zoom.as_ref().map_or((1, 1), |z| (z.w, z.h)))
     }
 
-    /// One frame's `lanes` (the channels on, mapped on the whole main picture) into every band, as lines or as `dots`
-    /// (step 7), from band `start` on: a band another drawer holds is taken after the others. Cost: the column pass of
-    /// the frame (Dots: its samples), split over the bands, and a lock per band.
+    /// One frame's `lanes` (the channels on, mapped on the whole main picture) into each band they reach, as lines or
+    /// as `dots` (step 7), from band `start` on: a band another drawer holds is taken after the others. Cost: the
+    /// column pass of the frame (Dots: its samples), split over the bands it reaches, and a lock per band reached.
     pub fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
         self.main.draw(lanes, start, dots);
     }

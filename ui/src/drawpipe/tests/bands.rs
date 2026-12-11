@@ -83,15 +83,36 @@ fn the_bands_cover_the_picture() {
     assert!(cols(0).is_empty());
 }
 
-// The lock pass must visit only bands reached by the record, in the worker's rotated order.
-// On 970 columns the old pass acquired 4 locks per picture; one, two and four bands now take 1, 2 and 4.
+/// One lane over `bytes[..2 * n]` at half a column a sample from column `x0`, or none.
+fn lane_at(bytes: &[u8], n: usize, x0: Option<f64>) -> Option<crate::fastdraw::Lane<'_>> {
+    use crate::fastdraw::{Codes, Lane, Map};
+    x0.map(|x0| Lane {
+        codes: Codes {
+            bytes: &bytes[..2 * n],
+            words: None,
+            stride: 1,
+            word: 0,
+            n,
+            affine: (1.0, 0.0),
+            volt: |x, _| x as f32,
+        },
+        map: Map { ti: 0.0, x_per_sample: 0.5, x0, y_per_volt: 1.0, y0: 0.0 },
+    })
+}
+
+// Break it catches: a band a record reaches left out (its pixels lost) or one it does not reach visited (a lock and a
+// kernel entry for nothing), lanes merged twice into one band, the drawer's rotated order lost, `draw` walking every
+// band again (a Dots band it does not reach keeps the frame's rows), for one, two and four bands reached, records
+// left of, right of and on band boundaries, and lanes that reach different bands. On 970 columns a record reaching one,
+// two and four bands takes 1, 2 and 4 locks (4 each before).
 #[test]
 fn partial_records_visit_only_reached_bands() {
-    use crate::fastdraw::{Codes, Lane, Map};
     let (w, h) = (970, 48);
     let bytes: Vec<u8> = (0..1940).flat_map(|i| ((i % 31) as u16).to_le_bytes()).collect();
     for (starts, n, expected) in [
         ([Some(250.0), None, None, None], 100, vec![1]),
+        ([Some(243.0), None, None, None], 100, vec![1]),
+        ([Some(437.0), None, None, None], 100, vec![1, 2]),
         ([Some(470.0), None, None, None], 100, vec![1, 2]),
         ([Some(0.0), None, None, None], 1940, vec![0, 1, 2, 3]),
         ([Some(-100.0), None, None, None], 100, vec![]),
@@ -99,20 +120,7 @@ fn partial_records_visit_only_reached_bands() {
         ([Some(970.0), None, None, None], 100, vec![]),
         ([Some(750.0), Some(0.0), Some(10.0), None], 100, vec![0, 3]),
     ] {
-        let lanes = std::array::from_fn(|c| {
-            starts[c].map(|x0| Lane {
-                codes: Codes {
-                    bytes: &bytes[..2 * n],
-                    words: None,
-                    stride: 1,
-                    word: 0,
-                    n,
-                    affine: (1.0, 0.0),
-                    volt: |x, _| x as f32,
-                },
-                map: Map { ti: 0.0, x_per_sample: 0.5, x0, y_per_volt: 1.0, y0: 0.0 },
-            })
-        });
+        let lanes = std::array::from_fn(|c| lane_at(&bytes, n, starts[c]));
         for dots in [false, true] {
             for start in 0..4 {
                 let mut picture = crate::drawpipe::bands::Picture::new((w, h));
@@ -123,7 +131,10 @@ fn partial_records_visit_only_reached_bands() {
                 assert_eq!(picture.band_indices(&lanes, start).collect::<Vec<_>>(), order);
                 picture.draw(&lanes, start, dots);
                 let mut got = std::array::from_fn(|_| vec![0; w * h]);
-                picture.gather(&mut got, &mut Default::default(), &used);
+                let mut rows: [crate::drawpipe::fold::Rows; NCH] = Default::default();
+                picture.gather(&mut got, &mut rows, &used);
+                // no band reached, none drawn into: no rows to put together
+                assert!(!expected.is_empty() || rows.iter().all(|r| r.is_empty()), "starts={starts:?}, dots={dots}");
                 let mut want = std::array::from_fn(|_| vec![0; w * h]);
                 if dots {
                     for (map, lane) in want.iter_mut().zip(&lanes) {
@@ -135,6 +146,28 @@ fn partial_records_visit_only_reached_bands() {
                     crate::fastdraw::deposit_lanes(&mut want, w, h, &lanes, 24);
                 }
                 assert_eq!(got, want, "starts={starts:?}, n={n}, dots={dots}, start={start}");
+            }
+        }
+    }
+}
+
+// Break it catches: the band of a column worked out at another width than the bands' (`columns`), a band boundary
+// rounded the wrong way at either end of a record, a picture of one or two bands walked as four.
+#[test]
+fn a_record_visits_the_bands_its_columns_overlap() {
+    let bytes: Vec<u8> = (0..1940).flat_map(|i| ((i % 31) as u16).to_le_bytes()).collect();
+    for w in [970, 486, 100] {
+        let picture = crate::drawpipe::bands::Picture::new((w, 1));
+        let bands: Vec<_> = crate::drawpipe::bands::columns(w).collect();
+        for n in [1, 100, 1940] {
+            for x0 in (-2100..=2000).map(|k| k as f64 / 2.0) {
+                let lanes = [lane_at(&bytes, n, Some(x0)), None, None, None];
+                let l = lanes[0].as_ref().unwrap();
+                let r = l.map.reached(n, 0..w).unwrap();
+                let want: Vec<_> =
+                    (0..bands.len()).filter(|&i| bands[i].start < r.end && r.start < bands[i].end).collect();
+                let got: Vec<_> = picture.band_indices(&lanes, 0).collect();
+                assert_eq!(got, want, "w={w}, n={n}, x0={x0}");
             }
         }
     }
