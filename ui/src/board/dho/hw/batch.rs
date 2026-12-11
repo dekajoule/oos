@@ -479,28 +479,31 @@ impl BatchRun {
         (b, p, count): (&Settings, &hz::Params, u32),
         deep_want: Option<crate::board::policy::deep::Want>,
     ) -> bool {
-        let hold = lock(out).hold;
-        if flow_on() && self.raw_after && !hold {
-            self.raw_before_prearm(bus, clock, out, (b, p, count));
-        }
-        let raw_due = self.raw_after && !self.raw_taken;
-        prearm_compressed(b, p, raw_due, deep_want) && !hold
+        let raw_due = match flow_on() && self.raw_after && !lock(out).hold {
+            // a failed read leaves the ring to be read again: nothing is armed ahead over it
+            true => !self.raw_before_prearm(bus, clock, out, (b, p, count)),
+            false => self.raw_after,
+        };
+        // the hold read again: a STOP that came during the raw read arms nothing after it either
+        prearm_compressed(b, p, raw_due, deep_want) && !lock(out).hold
     }
 
     /// The raw read of `raw_again` before the prearm (`acq.flow`): the bytes of the newest frame taken while the ring
     /// still holds it, so the next batch can be armed ahead at once and its ring fills while they are decoded after the
     /// feed (`raw_after_feed`). Read with the frame decoded after it (live compression, `RAW_PERIOD`), this thread took
-    /// some 10 ms of a batch at 4 ch 10 us/div on the DHO924S (2026-12-11), its next batch armed only then.
+    /// some 10 ms of a batch at 4 ch 10 us/div on the DHO924S (2026-12-11), its next batch armed only then. False where
+    /// the read failed (reported): nothing is decoded after the feed and, as for a raw read after the feed, none is
+    /// tried again before the next `RAW_PERIOD`.
     fn raw_before_prearm<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
         bus: (&mut seq::State, &mut B, &mut R),
         clock: &mut C,
         out: &crate::board::HwShared,
         batch: (&Settings, &hz::Params, u32),
-    ) {
+    ) -> bool {
         self.raw_taken = self.raw_read(bus, clock, out, batch);
-        // a failed read decodes nothing after the feed either, and the batch is not armed ahead (`raw_due`)
         self.raw_after = self.raw_taken;
+        self.raw_taken
     }
 
     /// The raw read of the newest of the `count` frames of `b` into `raw_dma`; false (reported) where it failed.
