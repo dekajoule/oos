@@ -1643,7 +1643,10 @@ From mho-dev-35 on, also **not yet verified on hardware**:
   is armed and read, a few milliseconds without points. The TPU's sweep words are put back after roll.
 - **Logic analyser:** 0x4008 bit 26 and the deskew 0x128c = 283 (12.4); after each analog read the DHO800/DHO900's
   raw LA window ([la.md](la.md) 4.2) is read as the LA's words, at the analog points' spacing (**assumed**). From
-  mho-dev-36 on the screen's thresholds go to 0x12d4 with the zero codes of 12.4 (`oos_hal::mho::la`).
+  mho-dev-36 on the screen's thresholds go to 0x12d4 with the zero codes of 12.4 (`oos_hal::mho::la`). **Verified on the unit** (WilltoBe2's MHO954 with
+  a PLA2216, mho-dev-98, issue #4): D0 and D8 toggle with the probe compensation square at 1.4 V, at 0.5 V and not at
+  3.3 V, their edges within 0.5 us of CH1's at 20 us/div, and a binary counter on D0 to D13 (an ATmega328 at 100 us a
+  step) came out on every line in order, both pods with the right polarity, from 200 us/div to 100 ms/div.
 - `oos-mho-report` collects the build, the start's report, the screen's log, the fan and temperatures and the lines
   of these units into `/oos/mho-report-<date>.txt` ([mho.md](../mho.md#reporting-back)).
 
