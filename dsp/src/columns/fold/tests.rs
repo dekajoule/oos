@@ -125,3 +125,21 @@ fn every_band_width_matches_full_width_fold() {
         }
     }
 }
+
+#[test]
+fn record_grant_bounds_both_signed_endpoints() {
+    let mut map = [0; 2];
+    let mut plane = [0; 3];
+    let mut band = RecordBand::new(&mut map, &mut plane, 1, 1).unwrap();
+    for _ in 0..MAX_DIFFERENCE_RECORDS {
+        assert_eq!(band.deposit(0, &[(0, 1)]), 0);
+    }
+    assert_eq!(band.differences, &[i16::MAX as u16, 0, (-i16::MAX) as u16]);
+    assert_eq!(band.deposit(0, &[(0, 0)]), 1);
+    // The full grant is folded before the next record is taken: the map holds
+    // the first records and the plane only the new one.
+    assert_eq!((&*band.map, &*band.differences, band.pending), (&[32_767, 32_767][..], &[1, u16::MAX, 0][..], 1));
+    band.fold();
+    assert_eq!(map, [32_768, 32_767]);
+    assert_eq!(plane, [0; 3]);
+}
