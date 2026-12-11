@@ -833,6 +833,8 @@ struct GpuPending {
     buffer: usize,
     monitor: Option<(gpu::Ticket, usize)>,
     capture: Option<shots::panel::Capture>,
+    /// what its picture shows, for the canvas it is read back into (`Reports::canvas`)
+    shown: ui::report::Shown,
 }
 
 #[cfg(target_os = "linux")]
@@ -1110,12 +1112,13 @@ impl Device {
     /// 2026-11-26).
     fn show_finished_frame(&mut self) {
         let Some(g) = self.gpu.as_mut().filter(|g| self.gpu_pending.is_some() && g.answered()) else { return };
-        let Some(GpuPending { panel, buffer, monitor, capture }) = self.gpu_pending.take() else { return };
+        let Some(GpuPending { panel, buffer, monitor, capture, shown }) = self.gpu_pending.take() else { return };
         let mut mark = stages::Mark::now();
         let back = panel.reads();
         let r = (|| -> Result<(), String> {
             g.collect(panel, Some(&mut self.cv))?;
             if back {
+                self.ui.reports.canvas = shown;
                 device_panel_read_back(&self.live, &self.cv, capture);
             }
             self.disp.flip(buffer);
@@ -1444,12 +1447,15 @@ impl Device {
                 let tl = Instant::now();
                 self.gl.draw(&mut self.ui, self.cv.w, self.cv.h, false);
                 let layers = tl.elapsed().as_secs_f32() * 1e3;
+                // what this frame shows, for the canvas once its picture is read back (`/report.tar`)
+                let shown_now = self.ui.shown();
                 // 2. the last frame: shown once it is done (its picture into `cv` when it was asked for)
                 let mut wait = 0.0;
-                if let Some(GpuPending { panel, buffer, monitor, capture }) = self.gpu_pending.take() {
+                if let Some(GpuPending { panel, buffer, monitor, capture, shown }) = self.gpu_pending.take() {
                     let back = panel.reads();
                     g.collect(panel, Some(&mut self.cv))?;
                     if back {
+                        self.ui.reports.canvas = shown;
                         device_panel_read_back(&self.live, &self.cv, capture);
                     }
                     wait += g.times.wait;
@@ -1499,6 +1505,7 @@ impl Device {
                 hdmi_done = th.is_some() || (self.hdmi_gpu == Some(true) && hdmi_frame);
                 if shot {
                     g.collect(tp, Some(&mut self.cv))?;
+                    self.ui.reports.canvas = shown_now;
                     device_panel_read_back(&self.live, &self.cv, capture);
                     self.disp.flip(b);
                     if let Some((t2, b2)) = th {
@@ -1508,7 +1515,8 @@ impl Device {
                         }
                     }
                 } else {
-                    self.gpu_pending = Some(GpuPending { panel: tp, buffer: b, monitor: th, capture });
+                    self.gpu_pending =
+                        Some(GpuPending { panel: tp, buffer: b, monitor: th, capture, shown: shown_now });
                 }
                 let t = g.times;
                 self.ui.times.gpu = Some([layers, copy, wait, t.upload, t.draw, t.read]);

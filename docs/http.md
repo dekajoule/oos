@@ -278,12 +278,14 @@ the body is why it failed (`Site::answer`), 202 for an MCP notification, else 20
   [ADR 0120](adr/system/0120-a-problem-report-is-a-redacted-bundle-the-scope-never-sends.md)): an uncompressed tar
   with the folder `oos-report/` (`report.json`, `report.txt`, `screen.png`, `SHA256SUMS`), at most 2 MiB, every line
   through the one redaction. The report is gathered in the frame loop; the screen is copied there, and the picture is
-  encoded and the tar packed on one of the two sender threads of the large answers. No screenshot, with a note, while
-  the screen shows what identifies the unit (a page with addresses or names, a dialog), and while System > Network >
-  Show address is on: the picture is the frame already drawn, whose top bar may hold the address (the menu's report
-  draws a frame of its own without it). A request within a second of the last one for the same state of the screen
-  takes the report gathered then (a fresh screenshot still), so repeated requests cost the frame loop one gather a
-  second at most. 503 while two large answers are being sent. Nothing is written on the scope.
+  encoded and the tar packed on one of the two sender threads of the large answers. The picture is the frame already
+  drawn (with System > Graphics = GPU the one read back last), not one drawn for the report as the menu's report is,
+  and may be of a state a frame or more before the screen's now. No screenshot, with a note, when that picture or the
+  screen now shows what identifies the unit (a page with addresses or names, a dialog), or when System > Network >
+  Show address was on for that picture or is on now: its top bar may hold the address. A request within a second of
+  the last report gathered for a remote request (this route or `:SYSTem:REPort?`) takes that report again; whether
+  it gets a screenshot is decided for each request, so repeated requests cost the frame loop one gather a second at
+  most. 503 while two large answers are being sent. Nothing is written on the scope.
 - net.allow: yes (403 `refused` outside it): the report says what the scope runs and how it is set.
 
 ### `GET /cmd`

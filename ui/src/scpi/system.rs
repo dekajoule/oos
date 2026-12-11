@@ -74,9 +74,9 @@ impl Scpi {
                 return t(crate::cmd::stat_text(ui).trim());
             }
             // OOS's own: the problem report's report.json (ADR 0120, docs/report.md), redacted, without the
-            // screenshot, as a definite-length block
+            // screenshot, as a definite-length block; gathered at most once a second, the web's `/report.tar` alike
             if kw(nodes[1], "REPort") && query {
-                let r = crate::cmd::report::gather(ui, None, std::path::Path::new("/"));
+                let r = crate::cmd::report::recent(ui, std::time::Instant::now());
                 return Some(super::block(r.json().as_bytes()));
             }
             // the boot card's bus timing, its clock and the device tree's maximum (docs/boot.md), OOS's own
@@ -358,7 +358,7 @@ mod cores_budget_tests {
 #[cfg(test)]
 mod report_tests {
     /// `:SYSTem:REPort?` (ADR 0120): the problem report's JSON as a definite-length block, its schema and sections,
-    /// without the screenshot and without the scope's address.
+    /// without the screenshot and without the scope's address; within a second the report gathered last.
     #[test]
     fn the_report_query_answers_the_json_in_a_block() {
         let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
@@ -373,6 +373,12 @@ mod report_tests {
         assert!(json.contains("\"files\":[]") && !json.contains("198.51.100.23"));
         let short = scpi.exec_line(&mut ui, &cv, ":SYST:REP?");
         assert!(short.starts_with(b"#9"));
+        // asked again within the second: the report gathered then, not a new gather in the frame loop
+        let mut marked = crate::report::Report::new(Default::default(), "0.2.3", 0);
+        marked.add("log", "Log", ["gathered before"]);
+        ui.reports.last = Some((std::time::Instant::now(), marked));
+        let again = scpi.exec_line(&mut ui, &cv, ":SYST:REP?");
+        assert!(String::from_utf8_lossy(&again).contains("gathered before"));
         assert_eq!(crate::ui::testkit::q(&mut scpi, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
     }
 }

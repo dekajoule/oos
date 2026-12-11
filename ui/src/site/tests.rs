@@ -1231,34 +1231,33 @@ fn the_problem_report_downloads_as_a_tar_and_only_from_allowed_peers() {
     let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
     let text = String::from_utf8_lossy(&raw);
     assert!(!text.contains("oos-report/screen.png") && text.contains("screenshot omitted"), "Show address");
+    // turned off again, the picture still the one drawn with it (the web is served before the next frame): none
+    ui.render(&mut cv);
     ui.sys.show_addr = false;
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("show the address"), "address drawn before");
     // a page with the address open: the tar says why it has no screenshot
+    ui.render(&mut cv);
     crate::cmd::run(&mut ui, "menu System");
     crate::cmd::run(&mut ui, "do Network");
     let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
     let text = String::from_utf8_lossy(&raw);
-    assert!(!text.contains("oos-report/screen.png") && text.contains("screenshot omitted"), "no screenshot");
+    assert!(!text.contains("oos-report/screen.png") && text.contains("device identity"), "no screenshot");
+    // the page drawn, then closed before the next frame: the picture still shows it
+    ui.render(&mut cv);
+    crate::cmd::run(&mut ui, "close");
+    assert!(!ui.screen_shows_identity());
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("device identity"), "identity drawn before");
+    // a frame of the screen as it is now: the screenshot again
+    ui.render(&mut cv);
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    assert!(String::from_utf8_lossy(&raw).contains("oos-report/screen.png"), "drawn without identity");
     // outside net.allow
     h.acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
     h.acl.peers_as(Some("198.51.100.7".parse().unwrap()));
     let r = request(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
     assert!(r.starts_with("HTTP/1.1 403") && r.ends_with("refused"), "{r}");
-}
-
-/// `/report.tar` gathers at most once a second for one state of the screen: the report made then is taken again within
-/// the second, a new one after it or for another state.
-#[test]
-fn the_report_of_the_web_is_gathered_once_a_second() {
-    let slot = LastReport::new(None);
-    let t0 = Instant::now();
-    let made = |n: &str| {
-        let mut r = crate::report::Report::new(Default::default(), "0.2.3", 0);
-        r.add("log", "Log", [n]);
-        r
-    };
-    let line = |r: &crate::report::Report| r.sections()[0].lines[0].clone();
-    assert_eq!(line(&reuse(&slot, t0, (false, false), || made("first"))), "first");
-    assert_eq!(line(&reuse(&slot, t0 + Duration::from_millis(900), (false, false), || made("second"))), "first");
-    assert_eq!(line(&reuse(&slot, t0 + Duration::from_millis(950), (false, true), || made("third"))), "third");
-    assert_eq!(line(&reuse(&slot, t0 + Duration::from_millis(2000), (false, true), || made("fourth"))), "fourth");
 }
