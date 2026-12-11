@@ -83,7 +83,7 @@ impl Ui {
                 }
                 None => "none".into(),
             },
-            Item::RepTakenOut => "serials, addresses, keys".into(),
+            Item::RepTakenOut => "text: serials, addresses, keys".into(),
             Item::RepSendTo => "github.com/dekajoule/oos".into(),
             _ => return None,
         })

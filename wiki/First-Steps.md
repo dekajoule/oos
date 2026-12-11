@@ -198,6 +198,10 @@ and the stick can be pulled whenever nothing is being saved. Without a stick the
 lost at power-off, unless you set another directory with `--store-dir`. The web remote saves them to your computer
 too.
 
+**Screenshot** is in the Display group of the start menu (Menu at the bottom left; it used to be under System, where
+**Report a problem** now stands: [[Reporting a Problem]]). F12 saves one too, and the Quick key when it is set to
+Screenshot.
+
 **Waveform files.** Storage saves CSV and a compact binary file `wave-NNN.bin` (`wave-<date>-<time>.bin` once the
 clock is set), little endian: `OOSW`, u32 version (1), u32 channels, u64 samples per channel, f64 dt, f64 t0, then per
 channel its number (u32) and the samples (f32, volts). Both hold the record on the screen. A binary file with fewer
