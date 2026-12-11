@@ -317,6 +317,51 @@ fn a_running_record_whose_trigger_moves_shows_the_value_of_the_record_before() {
     assert!(freq(&u).is_nan() && u.meas_rows()[0].computing, "a value of the channel before inverting is not shown");
 }
 
+/// The value that stands in is the analysis whose settings were checked (`computing_like_last`), not the frame loop's
+/// own measurement of the shown record, which `Ui::meas_set` puts into `measured` at 10 and 90 %: Rise at 20 and 80 %
+/// of a trapezoid whose edges take 1000 samples (1 us) reads 0.6 us, not the 0.8 us between 10 and 90 %.
+#[test]
+fn the_value_of_the_record_before_is_the_analysis_whose_settings_were_checked() {
+    let mut u = native(600_000);
+    u.m.meas = vec![(Meas::Rise, WaveId::Ch(0))];
+    u.m.meas2.clear();
+    u.m.run = RunState::Run;
+    (u.m.meas_lpct, u.m.meas_hpct) = (0.2, 0.8);
+    let values: Vec<f32> = (0..600_000)
+        .map(|k| match k % 200_000 {
+            p @ 0..1000 => -0.25 + p as f32 / 2000.0,
+            1000..100_000 => 0.25,
+            p @ 100_000..101_000 => 0.25 - (p - 100_000) as f32 / 2000.0,
+            _ => -0.25,
+        })
+        .collect();
+    let basic = crate::board::BasicStats::of(&values);
+    let frame = crate::board::Frame {
+        seq: 1,
+        dt: 1e-9,
+        pre: 300_000,
+        ch: [values, Vec::new(), Vec::new(), Vec::new()],
+        basic: [basic, Default::default(), Default::default(), Default::default()],
+        ..Default::default()
+    };
+    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, 600e-6, -300e-6));
+    let row = |u: &Ui| u.meas_at(WaveId::Ch(0), Meas::Rise);
+    let query = |u: &Ui| u.fact_meas(Meas::Rise, WaveId::Ch(0));
+    next_record(&mut u, 0);
+    assert!(row(&u).is_nan(), "nothing is measured yet");
+    next_record(&mut u, 0);
+    answer(&mut u);
+    assert!(u.computing_like_last(0), "the record shown is still on the worker");
+    assert!((row(&u) - 0.6e-6).abs() < 5e-9, "{}", row(&u));
+    // the frame loop's measurement of the shown record arrives
+    let shown = u.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| Arc::clone(&r.frame)).unwrap();
+    let theirs = analyze_samples(&shown.ch[0], shown.dt, 0.4 * u.m.ch[0].volts_per_div() as f64, 0.1, 0.9, false);
+    assert!((theirs.rise_time - 0.8e-6).abs() < 5e-9, "{}", theirs.rise_time);
+    u.measured.ch[0] = Arc::new(theirs);
+    assert!((row(&u) - 0.6e-6).abs() < 5e-9, "a row reads the frame loop's 10-90 % time: {}", row(&u));
+    assert!((query(&u) - 0.6e-6).abs() < 5e-9, "a query reads the frame loop's 10-90 % time: {}", query(&u));
+}
+
 /// In roll and scan the last finished value can be from before a change of the signal: it does not stand in.
 #[test]
 fn a_running_roll_or_scan_record_does_not_show_the_value_of_the_record_before() {
