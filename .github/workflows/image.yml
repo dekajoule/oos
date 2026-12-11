@@ -12,9 +12,10 @@
 # With `sims` (the weekly run asks for it): the simulations run on what was built (tools/check.sh sim).
 #
 # For a tag `vX.Y.Z` the last job drafts the release: the image, the update package, the install file, SHA256SUMS
-# and the changelog of that version. A draft, not a publication. It also signs a build-provenance attestation of these
-# files and of the source archives the build read (ADR 0103): the identity of this file at the tag is the only one
-# tools/release-verify.py and docs/update.md accept, so this file keeps its name.
+# and the changelog of that version. A draft, not a publication. A release candidate `vX.Y.Z-rc.N` is drafted the
+# same way, as a prerelease, never as latest (ADR 0119); tools/release.py publishes either. It also signs a
+# build-provenance attestation of these files and of the source archives the build read (ADR 0103): the identity of
+# this file at the tag is the only one tools/release-verify.py and docs/update.md accept, so this file keeps its name.
 name: Image
 on:
   workflow_dispatch:
@@ -73,6 +74,7 @@ jobs:
           fi
           export PATH="$HOME/.cargo/bin:$PATH"
           rustup toolchain install --no-self-update
+      # GitHub's latest release is never a draft and never a prerelease: a release candidate is not read here
       - name: Kernel source (from the latest release, kernel/base.sha256 checks it)
         env:
           GH_TOKEN: ${{ github.token }}
@@ -167,9 +169,11 @@ jobs:
             cat strict.txt
             exit 1
           fi
-  # For a tag `vX.Y.Z`: a DRAFT of the release with what was built here, its checksums and the changelog of that
-  # version. Nothing is published: the maintainer looks at the draft, adds the sources that a release carries
-  # (tools/release-sources.sh names them, and the notes of the draft list them), and publishes it.
+  # For a tag `vX.Y.Z` or `vX.Y.Z-rc.N` (tools/release.py kind): a DRAFT of the release with what was built here,
+  # its checksums and the changelog of that version (of a release candidate: the changes in changelog.d/), a release
+  # candidate as a prerelease. Nothing is published: the maintainer looks at the draft, adds the sources that a release
+  # carries (tools/release-sources.sh names them, and the notes of the draft list them), and publishes it
+  # (tools/release.py publish).
   # The attestation (ADR 0103) is signed with a token of this job only: id-token for the signing certificate of this
   # workflow at the tag, attestations to store it on GitHub; no key of ours for it. Only a tag push of this file itself
   # signs: in a call (workflow_call) the github context is the caller's, its event, ref and workflow_ref, so a Weekly
@@ -237,9 +241,15 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           version=${TAG#v}
+          # a final release or a release candidate (ADR 0119); any other tag is no release
+          kind=$(python3 -I tools/release.py kind "$TAG") || {
+            echo "::error::$TAG is no release tag: vX.Y.Z, or vX.Y.Z-rc.N for a release candidate"
+            exit 1
+          }
           # the tag is the version of the crates
-          # the changes not yet released are in CHANGELOG.md now (tools/changelog.py --release, ADR 0065)
-          if ls changelog.d/*.md 2>/dev/null | grep -qv '/README.md$'; then
+          # the changes not yet released are in CHANGELOG.md now (tools/changelog.py --release, ADR 0065); a release
+          # candidate leaves them in changelog.d/, its notes list them
+          if [ "$kind" = final ] && ls changelog.d/*.md 2>/dev/null | grep -qv '/README.md$'; then
             echo "::error::changelog.d/ still holds changes: run tools/changelog.py --release $version first"
             exit 1
           fi
@@ -256,8 +266,16 @@ jobs:
           (cd release && sha256sum -- *) > subjects.sha256
           cat built/sources.sha256 >> subjects.sha256
           {
-            # the section of this version in the changelog
-            awk -v v="## $version" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md
+            if [ "$kind" = rc ]; then
+              echo "A release candidate of ${version%-rc.*}, to try before the release: a prerelease, not the latest"
+              echo "release. The changes since the last release:"
+              echo
+              # the changes not yet released, without the heading `## Unreleased`
+              python3 -I tools/changelog.py | sed '1,2d'
+            else
+              # the section of this version in the changelog
+              awk -v v="## $version" '$0 == v { on = 1; next } /^## / { on = 0 } on' CHANGELOG.md
+            fi
             echo
             echo "---"
             echo
@@ -303,5 +321,9 @@ jobs:
             echo "::notice::the release $TAG exists already: nothing is changed; the files are in the artifact"
             exit 0
           fi
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag \
+          # a release candidate is a prerelease and never latest; whether a final release becomes latest is said when
+          # it is published (tools/release.py publish)
+          rc=()
+          [ "$(python3 -I tools/release.py kind "$TAG")" = rc ] && rc=(--prerelease --latest=false)
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --draft --verify-tag "${rc[@]}" \
             --title "OOS ${TAG#v}" --notes-file notes.md release/*

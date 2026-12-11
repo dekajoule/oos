@@ -7,6 +7,9 @@
     tools/changelog.py --check           exit 1 when a file of changelog.d/ is not a change as below (check.sh text)
     tools/changelog.py --release X.Y.Z   write them into CHANGELOG.md as `## X.Y.Z` and remove them (the release PR)
 
+A release candidate (`X.Y.Z-rc.N`, ADR 0119) leaves changelog.d/ as it is: its notes are what the first form prints,
+and `--release` refuses it, so the final release gets every change in its section.
+
 A change is a file `changelog.d/<short-name>.md`: a first line that names its part, one of `Added:`, `Interface:`,
 `Removed:`, `Changed:`, `Fixed:`, an empty line, then one or more items (`- ` and their text, lines of at most 120
 columns, the next lines of an item indented by two spaces). A pull request adds its own file, so two of them never
@@ -113,6 +116,9 @@ def main(argv):
         if not args:
             print("\n".join([UNRELEASED, ""] + lines))
             return 0
+        if len(args) == 2 and args[0] == "--release" and re.fullmatch(r"\d+\.\d+\.\d+-rc\.\d+", args[1]):
+            raise ValueError("%s is a release candidate: it leaves %s/ as it is, its notes are what "
+                             "tools/changelog.py prints; --release is for X.Y.Z (ADR 0119)" % (args[1], FOLDER))
         if len(args) == 2 and args[0] == "--release" and re.fullmatch(r"\d+\.\d+\.\d+", args[1]):
             out = before + ["## " + args[1], ""] + lines + ([""] + after if after else [])
             with open(os.path.join(ROOT, LOG), "w", encoding="utf-8") as f:
