@@ -55,8 +55,9 @@ Presentation. The source reserves credit before acquisition; the worker hand-off
 copying B S bytes. Worker notification channels have 16 batch references each; these are not 16 additional
 DMA buffers per worker. When a channel is full, its notification is skipped; other claimers take the frames
 from the shared batch, or the remaining frames are dropped and counted. Claims and the live-batch bound limit
-outstanding work. The acquisition helper can draw while waiting. A reservation refusal is a lost arm opportunity, not an acquired record. A read failure or a
-filtered record must not be counted as a contribution.
+outstanding work. The acquisition thread draws its own share while it waits for the next batch. A reservation
+refusal is a lost arm opportunity, not an acquired record. A read failure or a filtered record must not be counted
+as a contribution.
 
 The newest tap carries capture identity independently of the drawing lease. Retained STOP data belongs to
 the kept record, not the DMA buffer. Readers of retained samples can outlive the batch. A vector copy pays
