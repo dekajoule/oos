@@ -268,13 +268,21 @@ fn refusals_write_nothing() {
 
 /// A release candidate and its final release (ADR 0119): the downgrade check reads the build, never the release tag.
 /// The final release, built after its candidates, goes over them; a candidate after it is a downgrade; the next
-/// version's candidate, built later, goes over the final release. The tags sort the other way as text.
+/// version's candidate, built later, goes over the final release. As text the tags would sort the other way.
+///
+/// The packages carry release statements, signed with a test release key that the tree does not trust: each
+/// statement checks against that key (so the tags are in the packages), but `install` keeps no release
+/// (`current.release` is none), and the order is the builds' alone, whatever the release line says. That a statement
+/// of a trusted key is checked and kept is `release.rs`'s `the_state_keeps_only_a_checked_release`.
 #[test]
-fn a_release_candidate_and_its_final_release_are_ordered_by_their_build() {
+fn a_release_candidate_and_its_final_release_are_ordered_by_their_build_whatever_the_release_line_says() {
     let f = Fake::new("candidate", Some(1));
     let release = |n: u8, tag: &str, build: &str| {
         let r = pkg::Release { seed: [7; 32], tag, attestation: [0xab; 32] };
-        pkg::build_release(&SEED, &r, build, "6.12.115+", &bootimg(n), &[]).unwrap()
+        let p = pkg::build_release(&SEED, &r, build, "6.12.115+", &bootimg(n), &[]).unwrap();
+        let m = pkg::verify_header(&p, &[pk()]).unwrap().manifest;
+        assert_eq!(Entry::checked(&m, &[ed25519::public_key(&[7; 32])]).release.as_deref(), Some(tag));
+        p
     };
     let rc2 = release(2, "v0.3.0-rc.2", "20261210-100000");
     let step = |p: &[u8], opt: &InstallOpt| {
@@ -283,6 +291,7 @@ fn a_release_candidate_and_its_final_release_are_ordered_by_their_build() {
         r
     };
     assert!(step(&rc2, &RUN).unwrap().written);
+    assert_eq!(f.st().current.unwrap().release, None, "a test release key is not trusted");
     assert!(step(&release(3, "v0.3.0", "20261212-090000"), &RUN).unwrap().written, "the final over its candidate");
     let e = step(&rc2, &RUN).unwrap_err();
     assert!(e.contains("older than the installed 20261212-090000"), "{}", e);
