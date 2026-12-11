@@ -6,16 +6,16 @@
 # together by oos-gpu (OOS_GPU_SOFT=1). gpu/compare.py then names the pictures that differ more than rounding. Then
 # gpu/bench.txt with a monitor in each mode: a monitor frame must not cost more per pixel than a panel frame.
 #
-#   gpu/test-host.sh            needs: ui built for aarch64-unknown-linux-musl, Docker (arm64 host or QEMU)
+#   gpu/test-host.sh            needs: ui built for aarch64-unknown-linux-musl, Docker on an arm64 host
 set -eu
 cd "$(dirname "$0")/.."
+. tools/lib/portable.sh
+. tools/lib/docker.sh
+native_arm64_test gpu/test-host.sh || exit 0
+need_docker_arm64
 out=$PWD/ui/target/gpu-check
 rm -rf "$out"
 mkdir -p "$out/cpu" "$out/gpu"
-# arm64 whatever the host is: the scope's oos-ui runs in it (on x86-64 through QEMU)
-. tools/lib/portable.sh
-. tools/lib/docker.sh
-need_docker_arm64
 image=$(oos_image oos-gpu-host-test linux/arm64 <<'EOF'
 FROM @UBUNTU@
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \

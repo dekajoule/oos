@@ -34,6 +34,9 @@ Debian or Ubuntu; other distributions need the same things. Run everything as yo
 
    Log out and in again. `docker run --rm hello-world` has to work without sudo.
 
+   The image builds also need Docker's Buildx plugin: `docker buildx version` has to work. Ubuntu's `docker.io`
+   comes without it; install the package `docker-buildx` (Docker's own packages bring it as `docker-buildx-plugin`).
+
 2. **Rust from rustup**, not from apt. The packages of the distribution lack the target and `rust-lld`.
 
    ```sh

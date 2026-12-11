@@ -47,8 +47,8 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `code-size.py [BASE] [TREE]` | no | the lines of code of the four crates, without tests, comments and empty lines; with two trees the difference as a table, which CI puts into the summary of the `compare` job |
 | `tests/` | no | the tests of the Python host tools and start-up scripts, including the opt-in kexec warm restart, the DHCP DNS lease lifecycle with fake network commands, checked card writes, one-shot updater/fallback paths and bounded card discovery, run by `check.sh test`; the updater fixture enables HAL `sim` for sparse images on Linux arm64 too |
 | `oosclient.py` | no (a library) | the SCPI transport of `device-test.py`, `scpi_validate.py` and `sim_validate.py`: lines and definite blocks, read exactly |
-| `fw-sim.sh` | no; Docker | oos-firewall (an explicit list, none: this network only, the IPv4 and IPv6 prefixes on the link), `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft; `oos-net6` and `oos-net6 off` on the interfaces of a second one (IPv6 on, and off on all but lo) |
-| `ssh-sim.sh` | no; Docker | `/bin/oos-ssh` and Dropbear in an arm64 container: password, key, scp, sftp and the guards |
+| `fw-sim.sh` | no; Docker on an arm64 host | oos-firewall (an explicit list, none: this network only, the IPv4 and IPv6 prefixes on the link), `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft; `oos-net6` and `oos-net6 off` on the interfaces of a second one (IPv6 on, and off on all but lo) |
+| `ssh-sim.sh` | no; Docker on an arm64 host | `/bin/oos-ssh` and Dropbear in an arm64 container: password, key, scp, sftp and the guards |
 | `usb-sim.sh` | no; Docker, QEMU | `/bin/oos-usb` in a virtual machine with simulated disks, pulled while mounted |
 | `wlan-sim.sh` | no; Docker, QEMU | the WLAN path in a virtual machine with simulated radios and access points |
 | `gel-sim.sh [do_update.sh]` | no; Docker on a Linux kernel with loop devices | the USB install file through the steps of the stock update, on a file laid out like a stock card, attached as a loop device that sysfs shows on the board's SD controller (the installer takes no file); the file's name, the stock partition table and the places of boot, recovery and backup are those of the family `OOS_BOARD` (its `etc/oos-board`) |
@@ -94,12 +94,13 @@ from `OOS_CAL_DIR` (default `local/cal`) and touch no scope.
 | `ssh-keys.py --data-dir DIR add / list / remove` | an offline mounted data directory only | manage Ed25519 public keys without a network connection; [SSH setup](../docs/ssh.md) |
 
 `lib/` holds what several scripts source: `adb.sh` (connect to a stock system as root), `sim.sh` (the image's busybox,
-`rootfs/out/busybox`, and the virtual machine of the sims), `docker.sh` (the base images with their digests, the arm64 check, and the build
-images tagged with a hash of their Dockerfile, so an edit is built again), `board.sh` (the board family of `OOS_BOARD`,
+`rootfs/out/busybox`, and the virtual machine of the sims), `docker.sh` (the base images with their digests, the Buildx and arm64 checks, and the build
+images tagged with a hash of their Dockerfile and requested platform, with their explicit platform checked before use), `board.sh` (the board family of `OOS_BOARD`,
 checked, and the families of the tree, `dho` first), `portable.sh` (what differs between Linux, macOS and the BSDs: a
 SHA-1 or SHA-256 digest from whichever tool the computer has, and the order of `sort -V`, which the sort of OpenBSD
 and NetBSD lacks; `docker.sh` and `../rootfs/deps.sh` need it sourced first). `check.sh sim` runs every sim and
-`../gpu/test-host.sh`; CI runs `../gpu/test-host.sh` and the kernel tests in its job `gpu` for a change of `gpu/`, `ui/src/gpu.rs`, `ui/tests/`
+`../gpu/test-host.sh`; the firewall, SSH and GPU host tests report a skip on non-arm64 hosts.
+CI runs `../gpu/test-host.sh` and the kernel tests in its job `gpu` for a change of `gpu/`, `ui/src/gpu.rs`, `ui/tests/`
 or a kernel (ADR 0087).
 
 `device-test.py` also has the tiers `la` (`--pico <port>`: D0-D2 on GP2-GP4 of a Pico with the openSciLab firmware) and `rf`
