@@ -9,6 +9,7 @@ use super::worker::Worker;
 use super::{Canvas, Item, Kind, MenuId, Rect, Ui, BG, DARK_TEXT, GREEN, HDIV, LINE, NCH, NREF, RED, TEXT};
 use crate::gfx::{mix, rgb, scale, Rgb};
 use crate::model::{n_ch, si, BusKind, WaveId};
+use crate::trig::pair_means;
 use oos_dsp::decode::{i2c_at, Kind as DecKind, Packet};
 
 /// The bus trace. Kept off the channel palette so the line stays its own colour.
@@ -58,6 +59,8 @@ struct Src<'a> {
     t0: f64,
     dt: f64,
     v: &'a [f32],
+    /// The points are minimum and maximum in turn (`Record::alternates`): the decoder reads their means.
+    pairs: bool,
     thr: f32,
     hyst: f32,
 }
@@ -265,12 +268,12 @@ impl Ui {
                     return None;
                 }
                 let rec = self.last[0].as_ref()?;
-                let (v, dt, t0) = if let Some(raw) =
+                let (v, dt, t0, pairs) = if let Some(raw) =
                     rec.raw.as_ref().filter(|raw| !raw.frame.envelope && raw.frame.ch[c].len() >= 2)
                 {
-                    (&raw.frame.ch[c][..], raw.frame.dt, raw.t0 - raw.i0 as f64 * raw.frame.dt)
+                    (&raw.frame.ch[c][..], raw.frame.dt, raw.t0 - raw.i0 as f64 * raw.frame.dt, false)
                 } else {
-                    (&rec.ch[c][..], rec.dt, rec.t0)
+                    (&rec.ch[c][..], rec.dt, rec.t0, rec.alternates())
                 };
                 if v.len() < 2 || !dt.is_finite() || dt <= 0.0 {
                     return None;
@@ -279,6 +282,7 @@ impl Ui {
                     t0: self.source_time_origin(id, t0),
                     dt,
                     v,
+                    pairs,
                     thr,
                     hyst: (0.1 * self.m.ch[c].volts_per_div()).max(1e-6),
                 })
@@ -292,6 +296,7 @@ impl Ui {
                     t0: self.source_time_origin(id, r.t0),
                     dt: r.dt,
                     v: &r.v,
+                    pairs: false,
                     thr,
                     hyst: (0.1 * r.vpd).max(1e-6),
                 })
@@ -326,8 +331,8 @@ impl Ui {
         let key = format!(
             "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
             (self.m.bus.clk, self.m.bus.data, self.m.bus.clk_thr.to_bits(), self.m.bus.data_thr.to_bits()),
-            (data.v.as_ptr() as usize, data.v.len(), data.t0.to_bits(), data.dt.to_bits()),
-            (clk.v.as_ptr() as usize, clk.v.len(), clk.t0.to_bits(), clk.dt.to_bits()),
+            (data.v.as_ptr() as usize, data.v.len(), data.t0.to_bits(), data.dt.to_bits(), data.pairs),
+            (clk.v.as_ptr() as usize, clk.v.len(), clk.t0.to_bits(), clk.dt.to_bits(), clk.pairs),
             (lo.to_bits(), hi.to_bits()),
             (data.hyst.to_bits(), clk.hyst.to_bits()),
             self.workflow_epoch,
@@ -352,6 +357,10 @@ impl Ui {
             return Vec::new();
         };
         let background = sd.2.len().max(sc.2.len()) > 262_144;
+        // the means are taken of the window only, on the line's own grid, before the lines are aligned
+        let (md, mc) = (data.pairs.then(|| pair_means(sd.2)), clk.pairs.then(|| pair_means(sc.2)));
+        let sd = (sd.0, sd.1, md.as_deref().unwrap_or(sd.2));
+        let sc = (sc.0, sc.1, mc.as_deref().unwrap_or(sc.2));
         // Alignment is display-bounded to2M points. It does not replace the exact
         // native interval used by the decoder table, Search or software trigger.
         let Some((sda, scl, t0, dt)) = align(sd, sc) else {
@@ -665,6 +674,33 @@ mod tests {
         assert!(crate::store::parse_setup("bus_kind = Spi\n").is_err());
         assert_eq!(bus_label("ab\ncd"), "abcd");
         assert_eq!(bus_label("0123456789EXTRA"), "0123456789");
+    }
+
+    /// The points of a record that alternates are minimum and maximum in turn: the trace reads their means, as the
+    /// decoder table does, and a record without pairs is read as it is.
+    #[test]
+    fn a_record_that_alternates_is_read_by_the_means_of_neighbours() {
+        let (scl, sda, dt) = xfer();
+        let minmax = |v: &[f32]| -> Vec<f32> {
+            (0..v.len())
+                .flat_map(|i| {
+                    let (a, b) = (v[i], v[(i + 1).min(v.len() - 1)]);
+                    [a.min(b), a.max(b)]
+                })
+                .collect()
+        };
+        let mut u = ui();
+        put_channels(&mut u, scl.clone(), sda.clone(), dt);
+        let plain = u.bus_words();
+        assert_eq!(plain, ["50", "00", "12", "50", "AB", "CD"]);
+        for (peak, pairs) in [(true, false), (false, true)] {
+            put_channels(&mut u, minmax(&scl), minmax(&sda), dt / 2.0);
+            u.m.bus.clk_thr = 1.0;
+            u.m.bus.data_thr = 1.0;
+            let rec = u.last[0].as_mut().unwrap();
+            (rec.peak, rec.pairs) = (peak, pairs);
+            assert_eq!(u.bus_words(), plain, "peak {peak} pairs {pairs}");
+        }
     }
 
     fn count(cv: &Canvas, c: Rgb) -> usize {
