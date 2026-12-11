@@ -1,9 +1,10 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `CARD?` (the boot card's bus timing), `GRAPhics`, `PIPeline` (kept
-//! for scripts: Batch is the only draw path), `PIPeline:STAGes?` (the stage clocks), `PIPeline:COUNt?` (the frame
-//! counters) and `PIPeline:PICTures?` (the pictures of the steps), `AOUTput`, `LOG`, `SET` and `GET`, and the fork's
+//! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `REPort?` (the problem report's JSON), `CARD?` (the boot card's
+//! bus timing), `GRAPhics`, `PIPeline` (kept for scripts: Batch is the only draw path), `PIPeline:STAGes?` (the stage
+//! clocks), `PIPeline:COUNt?` (the frame counters) and `PIPeline:PICTures?` (the pictures of the steps), `AOUTput`,
+//! `LOG`, `SET` and `GET`, and the fork's
 //! `:SYSTem:DEBug:...` nodes with the raw state of the FPGA units and the error budget of the ADC cores. A new command
 //! goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its line in docs/scpi.md and its query in
 //! ui/tests/scpi.txt (AGENTS.md).
@@ -72,6 +73,12 @@ impl Scpi {
             }
             if kw(nodes[1], "STATe") && query {
                 return t(crate::cmd::stat_text(ui).trim());
+            }
+            // OOS's own: the problem report's report.json (ADR 0120, docs/report.md), redacted, without the
+            // screenshot, as a definite-length block
+            if kw(nodes[1], "REPort") && query {
+                let r = crate::cmd::report::gather(ui, None, std::path::Path::new("/"));
+                return Some(super::block(r.json().as_bytes()));
             }
             // the boot card's bus timing, its clock and the device tree's maximum (docs/boot.md), OOS's own
             if kw(nodes[1], "CARD") && query {
@@ -346,5 +353,27 @@ mod cores_budget_tests {
         assert!(any.starts_with("none") || any.starts_with("f="), "{}", any);
         assert_eq!(q(&mut ui, ":SYSTem:DEBug:CORes? 9,0"), any);
         assert_eq!(q(&mut ui, ":SYST:ERR?").split(',').next(), Some("0"));
+    }
+}
+
+#[cfg(test)]
+mod report_tests {
+    /// `:SYSTem:REPort?` (ADR 0120): the problem report's JSON as a definite-length block, its schema and sections,
+    /// without the screenshot and without the scope's address.
+    #[test]
+    fn the_report_query_answers_the_json_in_a_block() {
+        let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
+        ui.net.addr = "198.51.100.23".into();
+        let a = scpi.exec_line(&mut ui, &cv, ":SYSTem:REPort?");
+        assert!(a.starts_with(b"#9"), "IEEE block");
+        let n: usize = std::str::from_utf8(&a[2..11]).unwrap().parse().unwrap();
+        let json = std::str::from_utf8(&a[11..11 + n]).unwrap();
+        let j = crate::json::parse(json).unwrap();
+        assert_eq!(j.get("schema").and_then(|s| s.str()), Some("oos-report"));
+        assert!(json.contains("\"key\":\"software\"") && json.contains("\"key\":\"state\""));
+        assert!(json.contains("\"files\":[]") && !json.contains("198.51.100.23"));
+        let short = scpi.exec_line(&mut ui, &cv, ":SYST:REP?");
+        assert!(short.starts_with(b"#9"));
+        assert_eq!(crate::ui::testkit::q(&mut scpi, &mut ui, &cv, ":SYST:ERR?"), "0,\"No error\"");
     }
 }

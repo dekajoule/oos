@@ -155,6 +155,8 @@ scpi $S/scpi-answers.txt :MATH1:EXPRession?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:STAGes?
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:COUNt?
+# :SYSTem:REPort? is not asked: its answer holds the hour, the uptime and times of the computer (its test is
+# report_tests in ui/src/scpi/system.rs)
 scpi $S/scpi-answers.txt :SYSTem:PIPeline:PICTures?
 scpi $S/scpi-answers.txt :SYSTem:GRAPhics?
 scpi $S/scpi-answers.txt :SYSTem:CARD?

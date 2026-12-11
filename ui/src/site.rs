@@ -110,6 +110,20 @@ impl oos_remote::http::Site for Ctx<'_> {
                 let most = crate::scpi::bmp_len(&shot);
                 Some(("image/bmp", Body::Later { most, make: Box::new(move || crate::scpi::bmp(&shot)) }, false))
             }
+            // the problem report (ADR 0120, docs/report.md): gathered here, its screenshot encoded and the tar packed
+            // on a sender thread; while the screen shows what identifies the unit, `gather` gets an empty picture,
+            // leaves it out and says so
+            "/report.tar" => {
+                let shot = (!ui.screen_shows_identity()).then(|| snapshot(self.cv));
+                let mut r = crate::cmd::report::gather(ui, shot.is_none().then(Vec::new), std::path::Path::new("/"));
+                let make = move || {
+                    if let Some(s) = shot {
+                        r.png(crate::store::png_of(&s));
+                    }
+                    r.bundle("oos-report").bytes
+                };
+                Some(("application/x-tar", Body::Later { most: crate::report::MAX_BYTES, make: Box::new(make) }, false))
+            }
             "/mcp" => match mcp(&String::from_utf8_lossy(body), self) {
                 Some(b) => Some(("application/json", b, false)),
                 None => ok("", Vec::new()),
