@@ -94,8 +94,8 @@ from `OOS_CAL_DIR` (default `local/cal`) and touch no scope.
 | `ssh-keys.py --data-dir DIR add / list / remove` | an offline mounted data directory only | manage Ed25519 public keys without a network connection; [SSH setup](../docs/ssh.md) |
 
 `lib/` holds what several scripts source: `adb.sh` (connect to a stock system as root), `sim.sh` (the image's busybox,
-`rootfs/out/busybox`, and the virtual machine of the sims), `docker.sh` (the base images with their digests, the arm64 check, and the build
-images tagged with a hash of their Dockerfile, so an edit is built again), `board.sh` (the board family of `OOS_BOARD`,
+`rootfs/out/busybox`, and the virtual machine of the sims), `docker.sh` (the base images with their digests, the Buildx and arm64 checks, and the build
+images tagged with a hash of their Dockerfile and requested platform, with their explicit platform checked before use), `board.sh` (the board family of `OOS_BOARD`,
 checked, and the families of the tree, `dho` first), `portable.sh` (what differs between Linux, macOS and the BSDs: a
 SHA-1 or SHA-256 digest from whichever tool the computer has, and the order of `sort -V`, which the sort of OpenBSD
 and NetBSD lacks; `docker.sh` and `../rootfs/deps.sh` need it sourced first). `check.sh sim` runs every sim and
