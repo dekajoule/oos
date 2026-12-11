@@ -371,7 +371,8 @@ latest.
 - `CHANGELOG.md` has no sections of candidates: `tools/changelog.py --release` takes only `X.Y.Z`. A candidate's notes
   (`tools/release.py notes TAG`) are the section `## X.Y.Z` when the version pull request has written it, with the
   changes still in `changelog.d/` added; without that section, the changes in `changelog.d/`. A candidate with no
-  change in either is refused (a tag on the wrong commit).
+  change in either is refused (a tag on the wrong commit). Before the final release, `tools/changelog.py --release
+  X.Y.Z` adds those later changes to the section `## X.Y.Z` instead of writing a second one.
 
 GitHub's latest release, which `/releases/latest`, the wiki and the image build in CI (the kernel base, also in the
 weekly run) read, is never a draft or a prerelease: a candidate changes none of them. On the scope the update compares
