@@ -1434,8 +1434,8 @@ impl Device {
         if let Some(g) = self.gpu.as_mut() {
             let r: Result<(), String> = (|| {
                 // the picture comes back only for someone who wants it: the web page, a screenshot, and twice a
-                // second for SCPI and the rest
-                let shot = self.ui.asks.shot.is_some();
+                // second for SCPI and the rest; a screenshot and a report get the frame of their step
+                let shot = self.ui.asks.picture_now();
                 // and every frame for a monitor that gets the panel's picture from the CPU (its buffers could not be
                 // given to the GPU), else it would show a picture up to half a second old
                 let hdmi_cpu = self.hdmi.is_some() && self.hdmi_gpu == Some(false);
