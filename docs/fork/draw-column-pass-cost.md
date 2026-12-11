@@ -97,9 +97,9 @@ does not cover weight 24.
 The tree has two banded paths. Neither is the model that the table below counts.
 
 - The codes route (`ui/src/drawpipe/bands.rs`) draws a batch into one picture of maps in bands of 243 columns, `h` rows
-  each, with no difference plane. Any drawer draws a frame into every band, each under its lock. Its walk
-  (`deposit_lanes_band`) loads the join again in every nonempty column with `a > 0`: at most 1,940 B per record and
-  channel (step 4).
+  each, with no difference plane. Any drawer draws a frame into each band the frame reaches, each under its lock. Its
+  walk (`deposit_lanes_band`) loads the join again in every nonempty column with `a > 0`: at most 1,940 B per record
+  and channel (step 4).
 - The packed fold (`ui/src/ui/acquire.rs`) keeps a difference plane of `w * (h + 1)` entries per active channel,
   871,060 B, and splits it into jobs whose width depends on the helpers and the channels on.
 

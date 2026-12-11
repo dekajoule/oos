@@ -1065,7 +1065,10 @@ impl Pipe {
             let draw = cost.map(|c| (before + n as u64).saturating_mul(c) / workers.max(1) as u64);
             let pre = draw.zip(ask.source).map(|(d, s)| s.ns().saturating_add(d));
             let aim = at.zip(pre).and_then(|(at, pre)| ledger::target(at, now, pre)).zip(draw);
-            let aim = aim.map(|(t, d)| ledger.step_for(t, d, (ask.per_step as u64, period)));
+            let aim = aim.map(|(t, d)| match ask.shares {
+                true => ledger.step_shared(t, d),
+                false => ledger.step_for(t, d, (ask.per_step as u64, period)),
+            });
             let deadline = at.zip(aim).map(|(at, (t, lead))| record::Record::deadlines(at, t, lead));
             let target = aim.map(|(t, _)| t);
             self.locked.store(target.is_some(), Ordering::Relaxed);

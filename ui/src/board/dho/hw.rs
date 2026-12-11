@@ -409,7 +409,16 @@ impl<P: port::Port> Loop<P> {
             disarm(&mut self.armed, &mut self.state, &mut self.bar, &mut self.c2h, &mut self.clock);
             return;
         }
-        let Some((hold, final_req)) = self.hold_step(last_read.as_ref(), &req.want, stamp) else { return };
+        // a STOP while a batch of the live compression is armed ahead (`acq.flow`): this pass reads that
+        // batch as a RUN would, arming nothing after it, and the hold comes on the next pass, with the batch's newest
+        // frame still in the ring for its raw read and the views after it (the wait is cut as for any STOP)
+        let defer = !self.stop.paused && lock(&self.out).hold && self.armed.compressed_ahead(stamp);
+        let Some((hold, final_req)) = (match defer {
+            true => Some((false, lock(&self.out).final_req)),
+            false => self.hold_step(last_read.as_ref(), &req.want, stamp),
+        }) else {
+            return;
+        };
         if self.armed.unconfirmed {
             self.clock.sleep_us(20_000);
             return;

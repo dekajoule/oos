@@ -56,6 +56,14 @@ impl Ui {
         if c >= n_ch() || !self.m.ch[c].on {
             return None;
         }
+        self.eye_retained_channel_samples(rec, c)
+    }
+
+    /// Retained record size does not depend on the current channel visibility.
+    pub(super) fn eye_retained_channel_samples<'a>(&self, rec: &'a Record, c: usize) -> Option<(&'a [f32], f64, f64)> {
+        if c >= n_ch() {
+            return None;
+        }
         let (values, dt, t0) = if let Some(raw) = &rec.raw {
             if raw.frame.envelope || self.m.acq == AcqMode::HiRes {
                 return None;
@@ -86,7 +94,8 @@ impl Ui {
 
     /// Required inputs share one availability check, for analysis and current readings.
     fn eye_missing_id(&self, rec: Option<&Record>) -> Option<(WaveId, &'static str)> {
-        [(Some(self.m.eye_src), "source"), (self.m.eye_b, "clock")]
+        let rail = self.m.eye_rail.filter(|_| self.azr.eye_auto.enabled || self.eye_large_record(rec));
+        [(Some(self.m.eye_src), "source"), (self.m.eye_b, "clock"), (rail, "rail")]
             .into_iter()
             .filter_map(|(id, role)| id.map(|id| (id, role)))
             .find(|(id, _)| match *id {
@@ -101,6 +110,9 @@ impl Ui {
     }
 
     pub(super) fn eye_missing_notice(&self, (id, role): (WaveId, &str)) -> [String; 2] {
+        if let Some(problem) = self.last[0].as_ref().and_then(|rec| self.eye_input_problem(rec, id)) {
+            return [self.wave_name(id), problem.into()];
+        }
         match id {
             WaveId::Ch(c) if c < n_ch() && self.m.ch[c].on => {
                 [format!("CH{} has no samples", c + 1), format!("Wait for a record on the {role}")]
