@@ -47,8 +47,8 @@ pub(super) struct BatchRun {
     /// one due after the batch went to the deposit workers (`reads`)
     comp_last: Option<u64>,
     raw_after: bool,
-    /// the bytes of that raw read taken before the prearm (`acq.flow`, `raw_before_prearm`), in `raw_dma`, decoded after
-    /// the feed (`raw_after_feed`)
+    /// the bytes of that raw read taken before the prearm (`acq.flow`, `raw_before_prearm`), in `raw_dma`, decoded
+    /// after the feed (`raw_after_feed`)
     raw_taken: bool,
     /// read-out buffers made so far: this one, and up to `POOL` in all lent to the deposit workers in batch mode
     pool_made: usize,

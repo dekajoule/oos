@@ -1038,11 +1038,12 @@ fn a_batch_arms_no_more_records_than_its_way_ring_and_read_fit_in_the_step() {
     assert_eq!(c.frames(2, 30_800), u32::MAX, "other settings");
 }
 
-// Break it catches (`acq.flow`, ADR 0121): batches read back to back that may take the whole step (a step without
-// one now and then: late), the share taken where the switch is off, the lock is off, the workers' grant bounds a
-// batch (their drawing already takes the step) or its plan does (several batches a step, each with its way); or an admission told the read of one record (aimed at the step its
-// first record makes, its own read then ends past that step's deadline) instead of the fill and read of the records
-// it may arm and the margin; or told a batch's time before the ring is measured.
+// Break it catches (`acq.flow`, ADR 0121): batches read back to back that may take the whole step (a step without one
+// now and then: late), the share taken where the switch is off, the lock is off, the workers' grant bounds a batch
+// (their drawing already takes the step) or its plan does (several batches a step, each with its way); or an admission
+// told the read of one record (aimed at the step its first record makes, its own read then ends past that step's
+// deadline) instead of the fill and read of the records it may arm and the margin; or told a batch's time before the
+// ring is measured.
 #[test]
 fn a_batch_read_back_to_back_fits_fifteen_sixteenths_of_a_step_and_is_aimed_by_its_own_read() {
     let _flow = Flow;
@@ -1089,6 +1090,32 @@ fn a_batch_read_back_to_back_fits_fifteen_sixteenths_of_a_step_and_is_aimed_by_i
     free.off = Some(true);
     assert_eq!(free.ask(1, 30_800), (440, 30_800 - 2 * plan::FILL_MIN_US, u32::MAX, 0));
     assert!(!free.flow);
+}
+
+// Break it catches (`acq.flow`, ADR 0121 item 2; review of #1142): the slot the board runs holding a fill to its slot
+// with the switch (the ring full early, the read held anyway), or not holding it without; the fill read back to back
+// measured to the slot instead of to the last look before the ring was full, so the read is taken as longer.
+#[test]
+fn a_slot_read_back_to_back_does_not_hold_its_fill() {
+    let p = oos_hal::dho::hz::prep(3, 1_000_000_000, 100_000, 0);
+    let held = plan::Slot::of(31_000, (0, 500_000), 31_000, 0, false);
+    assert!(held.fill(&p, 1_000).hold, "the lock: held to the slot");
+    let slot = plan::Slot::of(31_000, (0, 500_000), 31_000, 0, true);
+    let f = slot.fill(&p, 1_000);
+    assert!(!f.hold && f.wait_us > 0, "back to back: planned, not held: {:?}", f);
+    // looks at the ring every 200 us from the first record (the HAL's loop), each with fewer than the 20 armed; full
+    // before the fourth, which ends the fill without a look
+    let mut helper = Default::default();
+    let mut idle = plan::help_in_fill(None, &mut helper, (&slot, 20));
+    for (k, count) in [5, 10, 15].into_iter().enumerate() {
+        idle(f.end_us(count).saturating_sub(200 * k as u64), count);
+    }
+    drop(idle);
+    let mut c = plan::ReadCost::default();
+    slot.read_done(&mut c, 1, 1_000 + 10_800, 20);
+    // the fill to a look after the last one (400 + 200 us after the first record), the read 10.2 ms for 20 records;
+    // held to the slot it would be measured from its end, not from the ring's
+    assert_eq!(c.plan(1), (0, 510_000));
 }
 
 /// `acq.flow` back to the switch's own value when the test ends.

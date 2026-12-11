@@ -79,6 +79,7 @@ struct Port;
 impl Drop for Port {
     fn drop(&mut self) {
         plan::force_prearm(None);
+        plan::force_flow(None);
     }
 }
 impl port::Port for Port {
@@ -899,6 +900,49 @@ fn a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record() {
     let g = lock(&l.out);
     let newest = g.queue.back().expect("the newest frame queued");
     assert!(newest.drawn && !newest.envelope, "the raw read, not the pairs, marked as drawn by the workers");
+}
+
+// Break it catches (`acq.flow`, ADR 0121; review of #1142): a raw read of the newest frame that failed before the
+// prearm taken as done, so the next batch of the live compression is armed ahead over the ring it was to read, and a
+// STOP after it no longer reads that record raw; or a batch not armed ahead where the read did not fail.
+#[test]
+fn with_flow_a_failed_raw_read_arms_nothing_over_its_ring() {
+    for fail in [false, true] {
+        let (mut l, f) = fixture();
+        let c = own_counters(&mut l);
+        plan::force_prearm(Some(true));
+        plan::force_flow(Some(true));
+        crate::board::policy::compress::force(Some(true));
+        lock(&l.out).want.as_mut().unwrap().compress = 4;
+        let w: &'static Admit = Box::leak(Box::new(Admit {
+            c,
+            admit: true,
+            gen: 3.into(),
+            asked: Default::default(),
+            fed: Default::default(),
+        }));
+        let _workers = crate::board::pipe::stand_in(w);
+        // the batch is the first transfer, the raw read of its newest frame (due at once) the second
+        f.borrow_mut().stall = if fail { 2 } else { 0 };
+        l.pass();
+        assert_eq!(f.borrow().reads, 2, "fail {}: the batch and the raw read", fail);
+        assert_eq!(l.armed.is_some(), !fail, "fail {}: the next batch armed ahead only after a raw read", fail);
+        if !fail {
+            continue;
+        }
+        // STOP: the newest frame read raw from the ring the failed read left
+        {
+            let mut g = lock(&l.out);
+            (g.hold, g.final_req) = (true, 1);
+            g.queue.clear();
+        }
+        l.pass();
+        let g = lock(&l.out);
+        assert_eq!(g.final_ack, 1, "the STOP answered");
+        let raw = g.queue.back().expect("the newest frame read again");
+        assert!(raw.reread && !raw.envelope, "read raw again from the ring at the STOP");
+    }
+    crate::board::policy::compress::force(None);
 }
 
 // Break it catches (draw-pipeline plan, step 2a): the workers' range leaving out the newest record they admitted, or

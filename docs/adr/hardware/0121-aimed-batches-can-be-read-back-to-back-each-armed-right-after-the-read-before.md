@@ -38,10 +38,10 @@ for):
    the workers aim it at the step its own read makes, the step of the batch before included
    (`Ledger::step_shared`; a target two steps after the last one takes the step between), so that two batches whose
    reads end in one step are shown together and no step is left without one;
-4. batches of the live compression are armed ahead too, right after the read: the periodic raw read of the newest
-   frame (`RAW_PERIOD`) takes its bytes first and decodes them after the feed, while the next ring fills; a STOP that
-   finds such a batch armed ahead reads it as a RUN would and holds on the next pass, so the record it keeps and the
-   views after it are read from the ring as without the switch. Not while a STOP is asked, nor where the deep
+4. batches of the live compression are armed ahead too, in the Auto sweep, right after the read: the periodic raw read
+   of the newest frame (`RAW_PERIOD`) takes its bytes first and decodes them after the feed, while the next ring fills;
+   a STOP that finds such a batch armed ahead reads it as a RUN would and holds on the next pass, so the record it keeps
+   and the views after it are read from the ring as without the switch. Not while a STOP is asked, nor where the deep
    measurements want a window of the record.
 
 Where the workers' grant bounds a batch (their drawing already takes the step), where its plan does (the frame ring,
@@ -67,24 +67,33 @@ item 4.
   given up for the records, where this is on.
 - A picture is shown a quarter of a step later on the mean (the margin of item 3).
 - A STOP with a compressed batch armed ahead takes one batch longer (one read, some 25 ms).
+- A STOP published together with new settings (one pass) finds the batch armed ahead under other settings: the pass
+  goes to the hold, which disarms it, and as for every disarm the ring of the batch before is given up
+  (`Armed::invalidate`): that STOP keeps the record of pairs, without its raw final frame and without views read again
+  from the ring (docs/fork/stop-exact.md). Not in the Normal sweep: there a batch armed ahead whose trigger never comes
+  would be disarmed by every STOP the same way, so no compressed batch is armed ahead in it.
 - The raw read of the newest frame delays the feed of its batch by the read (some 1.2 ms at 4 ch 10 us/div).
 - Late pictures above the default's, a STOP or Single picture that is not whole, a read time-out, or counts of
   `:SYSTem:PIPeline:COUNt?` that do not add up are each a reason not to turn it on by default.
 
 ## Verification
 
-- **Host:** `cadence_tests::batches_read_back_to_back_fill_every_step_and_read_more` (the cadence model of 4 ch
-  10 us/div: 910 records a second against 782 locked, none late or kept), `grant_tests` (`ReadCost::ask` and `frames`
-  with the switch; `Ledger::step_shared`), `liverun::compressed_batches_armed_ahead_keep_the_stop_exact` and
-  `liverun::flow_is_opt_in_and_arms_a_compressed_batch_ahead_only_once_its_ring_is_read`.
+- **Host:** `cadence_tests::batches_read_back_to_back_fill_every_step_and_read_more` (the cadence model of 4 ch 10
+  us/div: 910 records a second against 782 locked, none late or kept); `grant_tests` of the board (`ReadCost::ask` and
+  `frames` with the switch, the slot the board runs not holding its fill:
+  `a_slot_read_back_to_back_does_not_hold_its_fill`) and of the drawing pipeline (`Ledger::step_shared`, and through the
+  admission: `a_batch_read_back_to_back_is_aimed_at_its_own_step_through_the_admission`); `liverun::flow` (the STOP with
+  a compressed batch armed ahead, a STOP published with new settings, the Normal sweep, the switch opt-in);
+  `recovery_tests::with_flow_a_failed_raw_read_arms_nothing_over_its_ring`.
 - **Unit:** see the pull request.
 
 ## References
 
 - [ADR 0010](0010-unverified-hardware-functions-are-opt-in.md),
   [ADR 0115](../code/0115-the-locked-cadence-stays-on-for-a-view-only-where-it-reads-as-many-records-as-the-free-run.md)
-- [docs/protocols/acquisition-start.md](../../protocols/acquisition-start.md), [docs/fork/compress.md](../../fork/compress.md),
-  [docs/fork/stop-exact.md](../../fork/stop-exact.md), [docs/draw-pipeline-plan.md](../../draw-pipeline-plan.md), step 3d
+- [docs/protocols/acquisition-start.md](../../protocols/acquisition-start.md),
+  [docs/fork/compress.md](../../fork/compress.md), [docs/fork/stop-exact.md](../../fork/stop-exact.md),
+  [docs/draw-pipeline-plan.md](../../draw-pipeline-plan.md), step 3d
 - `ui/src/board/dho/hw/plan.rs` (`flow_on`, `ReadCost::frames`, `ReadCost::source_us`, `Slot`, `prearm_compressed`,
   `Armed::compressed_ahead`), `ui/src/board/dho/hw/batch.rs` (`BatchRun::raw_before_prearm`), `ui/src/board/dho/hw.rs`
   (`Loop::pass`), `ui/src/drawpipe/ledger.rs` (`Ledger::step_shared`)

@@ -216,8 +216,8 @@ impl Ledger {
     /// step without one); never an earlier step than the batch before. A target two steps after the last one aimed at
     /// takes the step between: reads shorter than a step leave none out, so that jump is the scatter of the drawing's
     /// lead, and the step left out would keep its picture; the batch's read is planned a step before its picture
-    /// (`HELD_STEPS` of the board), which it still makes. A target further on (after a pause or a STOP) as it is. The lead
-    /// as `step_for` keeps it. One caller: the admission, on the acquisition thread.
+    /// (`HELD_STEPS` of the board), which it still makes. A target further on (after a pause or a STOP) as it is. The
+    /// lead as `step_for` keeps it. One caller: the admission, on the acquisition thread.
     pub fn step_shared(&self, target: u64, draw_ns: u64) -> (u64, u64) {
         let aimed = self.aimed.load(Ordering::Relaxed);
         let step = if aimed > 0 && target == aimed + 2 { aimed + 1 } else { target.max(aimed) };

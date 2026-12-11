@@ -196,7 +196,8 @@ pub(super) fn prearm<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dh
     // Track the granted write range before programming it, including on partial failure.
     armed.fund(reserved);
     let next = armed.track(next, stamp);
-    let compressed = raw_newest(next, p);
+    // only with the switch: the STOP's defer (`compressed_ahead`) never comes on without it
+    let compressed = flow_on() && raw_newest(next, p);
     if let Err(e) = oos_hal::dho::seq::prearm(state, next, p, bar, c2h, clock, |_| {}) {
         disarm(armed, state, bar, c2h, clock);
         super::report(out, format!("prearm: {}", e));
@@ -460,6 +461,14 @@ impl Slot {
         let flow = armed.read.flow;
         let (held, full_us, past, looked_us) = Default::default();
         Slot { due_us, read, step, flow, held, ring_from, full_us, past, looked_us }
+    }
+
+    /// A slot as `new` makes it for a batch due at `due_us`, read by the plan `read`, in steps of `step_us`, its ring
+    /// from `ring_from`, read back to back (`flow`) or not (tests).
+    #[cfg(test)]
+    pub(super) fn of(due_us: u64, read: (u64, u64), step_us: u64, ring_from: u64, flow: bool) -> Slot {
+        let (held, full_us, past, looked_us) = Default::default();
+        Slot { due_us: Some(due_us), read, step: (step_us, 1), flow, held, ring_from, full_us, past, looked_us }
     }
 
     /// The fill of a batch of the record `p`, its first record there at `now_us`.
@@ -1467,23 +1476,27 @@ pub(super) fn prearm_keeps_replay(
 }
 
 /// Whether a batch of the live compression is armed ahead with `acq.flow` (ADR 0121; `prearm_keeps_replay` leaves it
-/// out otherwise): the batch `b` is one of the live compression (`raw_newest`), no raw read of its newest frame is
-/// still due after its feed (`raw_due`, `BatchRun::raw_after`), which needs the ring as the batch left it, and the deep
-/// measurements read no window of it. A STOP while it is armed ahead reads it before the hold
-/// (`Armed::compressed_ahead`), so the record the STOP keeps and its views are read from the ring as without it.
+/// out otherwise): the batch `b` is one of the live compression (`raw_newest`) in the Auto sweep, no raw read of its
+/// newest frame is still due after its feed (`raw_due`, `BatchRun::raw_after`), which needs the ring as the batch left
+/// it, and the deep measurements read no window of it. A STOP while it is armed ahead reads it before the hold
+/// (`Armed::compressed_ahead`), so the record the STOP keeps and its views are read from the ring as without it. Not in
+/// the Normal sweep: a batch armed ahead whose trigger does not come would be disarmed by the STOP, and a disarm gives
+/// up the ring of the batch before (`Armed::invalidate`), the record the STOP reads raw and its views after it.
 pub(super) fn prearm_compressed(
     b: &Settings,
     p: &hz::Params,
     raw_due: bool,
     deep: Option<crate::board::policy::deep::Want>,
 ) -> bool {
-    flow_on() && raw_newest(b, p) && !raw_due && (deep.is_none() || deep_raw_settings(b, p).is_none())
+    let deep_ok = deep.is_none() || deep_raw_settings(b, p).is_none();
+    flow_on() && b.auto && raw_newest(b, p) && !raw_due && deep_ok
 }
 
 /// `acq.flow = on` in system.conf (or `OOS_FLOW=1`), off by default (ADR 0010, ADR 0121): where the lock is on and
-/// the read bounds a batch (`ReadCost::split`), a batch is read as soon as its ring holds what it armed (its fill not held to the slot), the next one armed right
-/// after, batches of the live compression too, and each is aimed at the step its own read makes, two at times at the
-/// same step (`Slot`, `ReadCost::frames`, `Ledger::step_shared`).
+/// the read bounds a batch (`ReadCost::split`), a batch is read as soon as its ring holds what it armed (its fill not
+/// held to the slot), the next one armed right after, batches of the live compression too (`prearm_compressed`), and
+/// each is aimed at the step its own read makes, two at times at the same step (`Slot`, `ReadCost::frames`,
+/// `Ledger::step_shared`).
 pub(super) fn flow_on() -> bool {
     FLOW_ON.get()
 }
@@ -1504,8 +1517,8 @@ pub(super) fn flows(per_step: u32) -> bool {
 #[cfg(any(target_os = "linux", test))]
 const FLOW_ROOM: (u64, u64) = (15, 16);
 
-/// The share of a step an admission with `acq.flow` is told more than its batch's fill and read (`ReadCost::source_us`):
-/// a read that ends later than planned by less than this still makes the step it is aimed at.
+/// The share of a step an admission with `acq.flow` is told more than its batch's fill and read
+/// (`ReadCost::source_us`): a read that ends later than planned by less than this still makes the step it is aimed at.
 #[cfg(any(target_os = "linux", test))]
 const FLOW_MARGIN: (u64, u64) = (1, 4);
 

@@ -1380,6 +1380,24 @@ fn a_batch_read_back_to_back_may_share_the_step_of_the_one_before() {
     assert_eq!(ledger.step_for(20, 9_000, (1, 30_000)).0, 21);
 }
 
+// Break it catches (`acq.flow`, ADR 0121; review of #1142): the admission the board asks with `Ask::shares` aiming its
+// batch with `step_for` (the step after the last one aimed at) instead of `Ledger::step_shared`, or one without it
+// sharing the step of the batch before.
+#[test]
+fn a_batch_read_back_to_back_is_aimed_at_its_own_step_through_the_admission() {
+    for shares in [false, true] {
+        let (pipe, _, _steps) = timed_pipe();
+        let gen = lock(&pipe.view).gen;
+        lock(&pipe.cost).note((gen, None, 0), 1, 1);
+        let source = crate::board::pipe::Source { record_ns: 50_000, read_ns: 600_000 };
+        let ask = crate::board::pipe::Ask { source: Some(source), shares, ..ask(500, 3, false) };
+        let first = Pipe::admit(&pipe, ask).map(|(_, r)| r.steps());
+        let second = Pipe::admit(&pipe, ask).map(|(_, r)| r.steps());
+        let t = first.and_then(|(_, t)| t).expect("a target");
+        assert_eq!(second, Some((10, Some(if shares { t } else { t + 1 }))), "shares {}", shares);
+    }
+}
+
 // Break it catches (#998, K batches a step): a third batch aimed at a step that has its two, or the second of a step
 // not aimed at it; the first of two not half a step earlier than the second (their reads at one slot, so that the
 // second reads late or not in its step), or a later step not as asked.
