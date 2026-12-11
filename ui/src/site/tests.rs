@@ -1226,6 +1226,12 @@ fn the_problem_report_downloads_as_a_tar_and_only_from_allowed_peers() {
     assert!(tar.starts_with(b"oos-report/report.json"));
     let has = |name: &[u8]| tar.chunks(512).any(|b| b.starts_with(name));
     assert!(has(b"oos-report/screen.png") && has(b"oos-report/SHA256SUMS"));
+    // Show address on: the drawn top bar may hold the address, so no screenshot either
+    ui.sys.show_addr = true;
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("screenshot omitted"), "Show address");
+    ui.sys.show_addr = false;
     // a page with the address open: the tar says why it has no screenshot
     crate::cmd::run(&mut ui, "menu System");
     crate::cmd::run(&mut ui, "do Network");
@@ -1237,4 +1243,22 @@ fn the_problem_report_downloads_as_a_tar_and_only_from_allowed_peers() {
     h.acl.peers_as(Some("198.51.100.7".parse().unwrap()));
     let r = request(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
     assert!(r.starts_with("HTTP/1.1 403") && r.ends_with("refused"), "{r}");
+}
+
+/// `/report.tar` gathers at most once a second for one state of the screen: the report made then is taken again within
+/// the second, a new one after it or for another state.
+#[test]
+fn the_report_of_the_web_is_gathered_once_a_second() {
+    let slot = LastReport::new(None);
+    let t0 = Instant::now();
+    let made = |n: &str| {
+        let mut r = crate::report::Report::new(Default::default(), "0.2.3", 0);
+        r.add("log", "Log", [n]);
+        r
+    };
+    let line = |r: &crate::report::Report| r.sections()[0].lines[0].clone();
+    assert_eq!(line(&reuse(&slot, t0, (false, false), || made("first"))), "first");
+    assert_eq!(line(&reuse(&slot, t0 + Duration::from_millis(900), (false, false), || made("second"))), "first");
+    assert_eq!(line(&reuse(&slot, t0 + Duration::from_millis(950), (false, true), || made("third"))), "third");
+    assert_eq!(line(&reuse(&slot, t0 + Duration::from_millis(2000), (false, true), || made("fourth"))), "fourth");
 }

@@ -112,10 +112,21 @@ impl oos_remote::http::Site for Ctx<'_> {
             }
             // the problem report (ADR 0120, docs/report.md): gathered here, its screenshot encoded and the tar packed
             // on a sender thread; while the screen shows what identifies the unit, `gather` gets an empty picture,
-            // leaves it out and says so
+            // leaves it out and says so. The picture here is the frame already drawn, not one drawn for a report
+            // (whose top bar hides the address): with Show address on it may hold the address, so it is left out too
             "/report.tar" => {
-                let shot = (!ui.screen_shows_identity()).then(|| snapshot(self.cv));
-                let mut r = crate::cmd::report::gather(ui, shot.is_none().then(Vec::new), std::path::Path::new("/"));
+                let identity = ui.screen_shows_identity();
+                let addr = !identity && ui.sys.show_addr;
+                let shot = (!identity && !addr).then(|| snapshot(self.cv));
+                // gathered at most once a second: a request repeated, or answered 503 by the server, costs the frame
+                // loop no more
+                let mut r = reuse(&LAST_REPORT, std::time::Instant::now(), (identity, addr), || {
+                    let mut r = crate::cmd::report::gather(ui, identity.then(Vec::new), std::path::Path::new("/"));
+                    if addr {
+                        r.note("screenshot omitted: the top bar may show the address (Show address is on)");
+                    }
+                    r
+                });
                 let make = move || {
                     if let Some(s) = shot {
                         r.png(crate::store::png_of(&s));
@@ -270,6 +281,31 @@ pub fn mcp(body: &str, cx: &mut Ctx) -> Option<Body> {
         _ => return Some(Body::Now(err(id, -32601.0, "method not found").into_bytes())),
     };
     Some(Body::Now(J::obj(&[("jsonrpc", J::s("2.0")), ("id", id), ("result", result)]).to_string().into_bytes()))
+}
+
+/// The report `/report.tar` made last: when, for which state of the screen (a page that shows identity, Show address),
+/// and the report before its screenshot.
+type LastReport = std::sync::Mutex<Option<(std::time::Instant, (bool, bool), crate::report::Report)>>;
+static LAST_REPORT: LastReport = std::sync::Mutex::new(None);
+
+/// The report of `slot` when it was made less than a second before `now` for the same `key`, else a new one of `make`.
+fn reuse(
+    slot: &LastReport,
+    now: std::time::Instant,
+    key: (bool, bool),
+    make: impl FnOnce() -> crate::report::Report,
+) -> crate::report::Report {
+    let mut last = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match &*last {
+        Some((t, k, r)) if *k == key && now.saturating_duration_since(*t) < std::time::Duration::from_secs(1) => {
+            r.clone()
+        }
+        _ => {
+            let r = make();
+            *last = Some((now, key, r.clone()));
+            r
+        }
+    }
 }
 
 #[cfg(test)]

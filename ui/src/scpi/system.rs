@@ -4,10 +4,9 @@
 //! `:SYSTem`: the error queue (`ERRor?`), `STATe?`, `REPort?` (the problem report's JSON), `CARD?` (the boot card's
 //! bus timing), `GRAPhics`, `PIPeline` (kept for scripts: Batch is the only draw path), `PIPeline:STAGes?` (the stage
 //! clocks), `PIPeline:COUNt?` (the frame counters) and `PIPeline:PICTures?` (the pictures of the steps), `AOUTput`,
-//! `LOG`, `SET` and `GET`, and the fork's
-//! `:SYSTem:DEBug:...` nodes with the raw state of the FPGA units and the error budget of the ADC cores. A new command
-//! goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its line in docs/scpi.md and its query in
-//! ui/tests/scpi.txt (AGENTS.md).
+//! `LOG`, `SET` and `GET`, and the fork's `:SYSTem:DEBug:...` nodes with the raw state of the FPGA units and the error
+//! budget of the ADC cores. A new command goes into `system_cmd` here (a debug node into `system_debug_cmd`), with its
+//! line in docs/scpi.md and its query in ui/tests/scpi.txt (AGENTS.md).
 
 use super::{kw, parse_bool, t, Scpi};
 use crate::board::{board, Board};
