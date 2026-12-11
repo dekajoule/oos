@@ -206,6 +206,17 @@ class Steps(unittest.TestCase):
         self.assertIn("extra.bin is not in SHA256SUMS", out)
         self.assertIn("lists gone.tar.xz", out)
 
+    def test_a_file_without_a_digest_is_not_taken_as_checked(self):
+        r = release("v0.3.0")
+        r["assets"][0]["digest"] = ""
+        r["assets"][1]["digest"] = "sha1:" + "0" * 40
+        self.state({"v0.3.0": r})
+        code, out = self.run_("publish", "v0.3.0", "--execute")
+        self.assertEqual(code, 1)
+        self.assertIn("oos-0.3.0.img: GitHub reports no SHA-256 for it (no digest)", out)
+        self.assertIn("oos-0.3.0.oosupd: GitHub reports no SHA-256 for it (sha1:", out)
+        self.assertEqual(self.edits(), [])
+
     def test_status_says_what_it_finds(self):
         self.state({"v0.2.3": release("v0.2.3", draft=False)})
         code, out = self.run_("status", "v0.2.3")

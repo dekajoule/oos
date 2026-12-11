@@ -156,9 +156,11 @@ def sums_problems(text, assets):
         if n not in listed:
             out.append(f"{n} is not in SHA256SUMS")
             continue
-        digest = (a.get("digest") or "").removeprefix("sha256:")
-        if digest and digest != listed[n]:
-            out.append(f"{n}: GitHub reports SHA-256 {digest}, SHA256SUMS says {listed[n]}")
+        digest = a.get("digest") or ""
+        if not re.fullmatch(r"sha256:[0-9a-f]{64}", digest):
+            out.append(f"{n}: GitHub reports no SHA-256 for it ({digest or 'no digest'}), so its line is not checked")
+        elif digest[7:] != listed[n]:
+            out.append(f"{n}: GitHub reports SHA-256 {digest[7:]}, SHA256SUMS says {listed[n]}")
     out += [f"SHA256SUMS lists {n}, which the release does not have" for n in sorted(set(listed) - names)]
     return out
 
