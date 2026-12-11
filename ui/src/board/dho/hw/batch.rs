@@ -50,6 +50,8 @@ pub(super) struct BatchRun {
     /// the bytes of that raw read taken before the prearm (`acq.flow`, `raw_before_prearm`), in `raw_dma`, decoded
     /// after the feed (`raw_after_feed`)
     raw_taken: bool,
+    /// the raw read of the newest frame before the feed (`reads`, no deposit workers) failed: its ring stays unwritten
+    raw_failed: bool,
     /// read-out buffers made so far: this one, and up to `POOL` in all lent to the deposit workers in batch mode
     pool_made: usize,
     /// the SINGLE stamp whose batch brought its frame (`single_wants_more`)
@@ -88,6 +90,7 @@ impl Default for BatchRun {
             comp_last: None,
             raw_after: false,
             raw_taken: false,
+            raw_failed: false,
             pool_made: 1,
             single_done: None,
             single_wait: None,
@@ -404,6 +407,8 @@ impl BatchRun {
             true => self.raw_again((state, bar, c2h), clock, out, (b, &p, count), cores),
             false => None,
         };
+        // a raw read here that failed leaves the ring to be read again: nothing armed ahead over it (`acq.flow`)
+        self.raw_failed = due && !after_feed && raw_frame.is_none();
         // deep record and mean-type measurements wanted: the screen window of the newest frame raw, at most
         // once per policy::deep::PERIOD while running (deepmeas.rs)
         let deep_want = lock(out).deep_raw;
@@ -482,7 +487,7 @@ impl BatchRun {
         let raw_due = match flow_on() && self.raw_after && !lock(out).hold {
             // a failed read leaves the ring to be read again: nothing is armed ahead over it
             true => !self.raw_before_prearm(bus, clock, out, (b, p, count)),
-            false => self.raw_after,
+            false => self.raw_after || self.raw_failed,
         };
         // the hold read again: a STOP that came during the raw read arms nothing after it either
         prearm_compressed(b, p, raw_due, deep_want) && !lock(out).hold

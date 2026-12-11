@@ -1061,6 +1061,12 @@ fn a_batch_read_back_to_back_fits_fifteen_sixteenths_of_a_step_and_is_aimed_by_i
     assert_eq!(c.ask(1, 30_800), (35_760, 30_800 - 2 * plan::FILL_MIN_US, 61, 1));
     assert!(c.flow);
     assert_eq!(c.frames(1, 30_800), 61);
+    // other settings, as a RUN after a STOP is (a new stamp, #1086): no batch shares a step until a held read measured
+    // them, so the first ones are aimed past the last step of the run before (`Ledger::step_for`)
+    let mut after = std::mem::take(&mut c);
+    assert_eq!(after.ask(2, 30_800).0, plan::ReadCost::COLD_US, "cold under the new stamp");
+    assert!(!after.flow, "nothing shared under a new stamp");
+    c = after;
     plan::force_flow(Some(false));
     assert_eq!(c.ask(1, 30_800), (440, 30_800 - 2 * plan::FILL_MIN_US, 65, 1), "off: the whole step, one record");
     assert!(!c.flow);

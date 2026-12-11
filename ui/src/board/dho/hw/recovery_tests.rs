@@ -907,7 +907,9 @@ fn a_compressed_batch_takes_its_newest_and_the_raw_read_stays_the_record() {
 // STOP after it no longer reads that record raw; or a batch not armed ahead where the read did not fail.
 #[test]
 fn with_flow_a_failed_raw_read_arms_nothing_over_its_ring() {
-    for fail in [false, true] {
+    // with the deposit workers the raw read comes before the prearm, without them in the intake before it (`reads`)
+    for (workers, fail) in [(true, false), (true, true), (false, false), (false, true)] {
+        let what = format!("workers {}, fail {}", workers, fail);
         let (mut l, f) = fixture();
         let c = own_counters(&mut l);
         plan::force_prearm(Some(true));
@@ -921,12 +923,13 @@ fn with_flow_a_failed_raw_read_arms_nothing_over_its_ring() {
             asked: Default::default(),
             fed: Default::default(),
         }));
-        let _workers = crate::board::pipe::stand_in(w);
+        let _workers = workers.then(|| crate::board::pipe::stand_in(w));
+        let _out = (!workers).then(crate::drawpipe::keep_out);
         // the batch is the first transfer, the raw read of its newest frame (due at once) the second
         f.borrow_mut().stall = if fail { 2 } else { 0 };
         l.pass();
-        assert_eq!(f.borrow().reads, 2, "fail {}: the batch and the raw read", fail);
-        assert_eq!(l.armed.is_some(), !fail, "fail {}: the next batch armed ahead only after a raw read", fail);
+        assert_eq!(f.borrow().reads, 2, "{}: the batch and the raw read", what);
+        assert_eq!(l.armed.is_some(), !fail, "{}: the next batch armed ahead only after a raw read", what);
         if !fail {
             continue;
         }
@@ -938,9 +941,9 @@ fn with_flow_a_failed_raw_read_arms_nothing_over_its_ring() {
         }
         l.pass();
         let g = lock(&l.out);
-        assert_eq!(g.final_ack, 1, "the STOP answered");
+        assert_eq!(g.final_ack, 1, "{}: the STOP answered", what);
         let raw = g.queue.back().expect("the newest frame read again");
-        assert!(raw.reread && !raw.envelope, "read raw again from the ring at the STOP");
+        assert!(raw.reread && !raw.envelope, "{}: read raw again from the ring at the STOP", what);
     }
     crate::board::policy::compress::force(None);
 }
