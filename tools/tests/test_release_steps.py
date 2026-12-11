@@ -343,17 +343,19 @@ class Tree(unittest.TestCase):
     def test_only_a_whole_item_counts_as_there(self):
         cl = release_py.changelog
         old = ("# Changelog\n\n## 0.3.0\n\nReleased soon.\n\nFixed:\n\n- early fix A\n- a long item\n  on two lines\n"
-               "\n## 0.2.3\n\nFixed:\n\n- old\n")
+               "- an item\n\n  with an empty line\n\n## 0.2.3\n\nFixed:\n\n- old\n")
         for name, part, text in (("1.md", "Fixed:", "- early fix"),            # a part of an item is not the item
                                  ("2.md", "Added:", "- early fix A"),          # the same text in another part
                                  ("3.md", "Fixed:", "- a long item on two\n  lines"),  # the same item, other lines
                                  ("4.md", "Fixed:", "- a long item\n  on two lines and more"),
-                                 ("5.md", "Fixed:", "- early fix A\n- late fix B")):
+                                 ("5.md", "Fixed:", "- early fix A\n- late fix B"),
+                                 ("6.md", "Fixed:", "- an item\n\n  with an empty line")):  # as parse() lets it
             (self.root / "changelog.d" / name).write_text(f"{part}\n\n{text}\n")
         lines = cl.released(old, cl.fragments(self.root), "0.3.0")
         section = lines[lines.index("## 0.3.0"):lines.index("## 0.2.3")]
-        self.assertEqual(section, ["## 0.3.0", "", "Released soon.", "", "Added:", "", "- early fix A", "", "Fixed:", "",
-                                   "- early fix A", "- a long item", "  on two lines", "- early fix",
+        self.assertEqual(section, ["## 0.3.0", "", "Released soon.", "", "Added:", "", "- early fix A", "",
+                                   "Fixed:", "", "- early fix A", "- a long item", "  on two lines", "- an item", "",
+                                   "  with an empty line", "- early fix",
                                    "- a long item", "  on two lines and more", "- late fix B", ""])
 
     def test_a_section_that_is_not_clear_is_refused(self):

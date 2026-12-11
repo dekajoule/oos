@@ -123,17 +123,18 @@ def words(item):
 
 
 def entries(lines):
-    """[(part, words of the item)] of every item in the lines of a section."""
+    """[(part, words of the item)] of every item in the lines of a section. An item goes on over empty lines, as
+    `parse` lets it, up to the next item, part or other line."""
     out, part, item = [], None, None
-    for line in lines + [""]:
-        if item and not line.startswith("  "):
+    for line in lines + ["## end"]:
+        if item and line and not line.startswith("  "):
             out.append((part, words(item)))
             item = None
         if line in PARTS:
             part = line
         elif line.startswith("- "):
             item = [line]
-        elif item and line.startswith("  "):
+        elif item:
             item.append(line)
     return out
 
