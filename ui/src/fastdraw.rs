@@ -843,7 +843,7 @@ pub mod whole {
     /// row (signals change slowly from column to column); both give the same picture.
     pub fn deposit_dots(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wgt: u16) {
         let mut runs = false;
-        dots_walk(w, v.len(), m, |c, a, b| dots_column(map, (w, h), c, &v[a..b], m, wgt, &mut runs));
+        dots_walk(0..w, v.len(), m, |c, a, b| dots_column(map, (w, h), c, &v[a..b], m, wgt, &mut runs));
     }
 
     /// The row of a sample of `deposit_dots` on a map `h` high, None off the map (NaN fails both comparisons).
@@ -863,9 +863,19 @@ pub mod whole {
     /// `oos_dsp::columns::deposit_dots` (ADR 0083). The columns, the runs and the single adds are those of
     /// `deposit_dots`. A map higher than a row of the table holds takes the rows sample by sample.
     pub fn deposit_dots_codes(map: &mut [u16], w: usize, h: usize, v: &Codes, m: &Map, wgt: u16) {
+        deposit_dots_codes_band(map, 0..w, h, v, m, wgt)
+    }
+
+    /// `deposit_dots_codes` of the global columns `cols` only, into `map` that holds that band (`cols.len()` wide,
+    /// `h` high; draw-pipeline plan, step 7 into the bands of step 6): a column takes the samples it takes on the whole
+    /// picture, so bands that partition the width put together are `deposit_dots_codes` over it, pixel for pixel. The
+    /// runs only choose how a column's adds are made (saturating either way), so a band starting with the other
+    /// choice draws the same pixels.
+    pub fn deposit_dots_codes_band(map: &mut [u16], cols: Range<usize>, h: usize, v: &Codes, m: &Map, wgt: u16) {
+        let (lo, w) = (cols.start, cols.len());
         if h >= OFF as usize {
             let row = sample_row(m, h);
-            dots_walk(w, v.n, m, |c, a, b| single_dots(map, w, c, (a..b).map(|i| row(v.at(i))), wgt));
+            dots_walk(cols.clone(), v.n, m, |c, a, b| single_dots(map, w, c - lo, (a..b).map(|i| row(v.at(i))), wgt));
             return;
         }
         ROWS.with(|t| {
@@ -874,21 +884,23 @@ pub mod whole {
             let mut runs = false;
             let lane = |a: usize, b: usize| v.words.map(|x| &x[a * v.stride + v.word..=(b - 1) * v.stride + v.word]);
             match (v.words.is_some(), v.stride) {
-                (true, 1) => {
-                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<1>(map, w, c, lane(a, b), rows, wgt, &mut runs))
-                }
-                (true, 2) => {
-                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<2>(map, w, c, lane(a, b), rows, wgt, &mut runs))
-                }
-                (true, 3) => {
-                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<3>(map, w, c, lane(a, b), rows, wgt, &mut runs))
-                }
-                (true, 4) => {
-                    dots_walk(w, v.n, m, |c, a, b| lane_dots::<4>(map, w, c, lane(a, b), rows, wgt, &mut runs))
-                }
+                (true, 1) => dots_walk(cols.clone(), v.n, m, |c, a, b| {
+                    lane_dots::<1>(map, w, c - lo, lane(a, b), rows, wgt, &mut runs)
+                }),
+                (true, 2) => dots_walk(cols.clone(), v.n, m, |c, a, b| {
+                    lane_dots::<2>(map, w, c - lo, lane(a, b), rows, wgt, &mut runs)
+                }),
+                (true, 3) => dots_walk(cols.clone(), v.n, m, |c, a, b| {
+                    lane_dots::<3>(map, w, c - lo, lane(a, b), rows, wgt, &mut runs)
+                }),
+                (true, 4) => dots_walk(cols.clone(), v.n, m, |c, a, b| {
+                    lane_dots::<4>(map, w, c - lo, lane(a, b), rows, wgt, &mut runs)
+                }),
                 _ => {
                     let row = |k: u16| (rows[k as usize] != OFF).then_some(rows[k as usize] as usize);
-                    dots_walk(w, v.n, m, |c, a, b| single_dots(map, w, c, (a..b).map(|i| row(v.code(i))), wgt))
+                    dots_walk(cols.clone(), v.n, m, |c, a, b| {
+                        single_dots(map, w, c - lo, (a..b).map(|i| row(v.code(i))), wgt)
+                    })
                 }
             }
         });
@@ -1055,15 +1067,16 @@ pub mod whole {
         }
     }
 
-    /// The column walk of `deposit_dots` over `n` samples: `col(c, a, b)` for each column c with samples a..b.
-    fn dots_walk(w: usize, n: usize, m: &Map, mut col: impl FnMut(usize, usize, usize)) {
+    /// The column walk of `deposit_dots` over `n` samples in the global columns `cols`: `col(c, a, b)` for each column
+    /// c there with samples a..b. A column's samples are found from its own edge, so they do not depend on `cols`.
+    fn dots_walk(cols: Range<usize>, n: usize, m: &Map, mut col: impl FnMut(usize, usize, usize)) {
         if n == 0 || m.x_per_sample <= 0.0 {
             return;
         }
         let k_of = |x: f64| m.ti + (x - m.x0) / m.x_per_sample;
         let first = |c: i64| (k_of(c as f64).ceil().max(0.0) as usize).min(n);
-        let c0 = (((-m.ti) * m.x_per_sample + m.x0).floor() as i64).max(0);
-        let c1 = ((((n as f64 - m.ti) * m.x_per_sample + m.x0).ceil()) as i64).min(w as i64);
+        let c0 = (((-m.ti) * m.x_per_sample + m.x0).floor() as i64).max(cols.start as i64);
+        let c1 = ((((n as f64 - m.ti) * m.x_per_sample + m.x0).ceil()) as i64).min(cols.end as i64);
         let mut ka = first(c0);
         for c in c0..c1 {
             let kb = first(c + 1).max(ka);
@@ -1518,7 +1531,8 @@ pub mod whole {
         // reference (`oos_dsp::columns::deposit_dots`) and the decoded channel (`deposit_dots`) draw them: another word
         // of the group, a short last group, a sample of the column before or after, a negative scale, a half-row edge,
         // samples off the map (clipped codes 0 and 65535), saturation over a filled map, the runs of flat parts or the
-        // single adds of noise, a column longer than the converted chunk.
+        // single adds of noise, a column longer than the converted chunk, a band (step 7 into the bands) that takes
+        // other samples at its edges than the whole picture does there or starts with the other runs choice.
         #[test]
         fn dots_from_the_codes_equal_the_portable_reference_and_the_decoded_channel() {
             fn volt(code: u16, (scale, offset): (f32, f32)) -> f32 {
@@ -1593,6 +1607,20 @@ pub mod whole {
                                             let what = format!("stride {stride} groups {groups} short {short} lane {lane} {affine:?} {map:?} {wgt}");
                                             assert!(got == want, "{what}: not the portable reference");
                                             assert!(dec == want, "{what}: the decoded channel");
+                                            // bands of the global columns put together: the same picture
+                                            let mut banded: Vec<u16> = (0..w * h).map(fill).collect();
+                                            for cols in [0..13, 13..14, 14..60, 60..w] {
+                                                let bw = cols.len();
+                                                let mut band: Vec<u16> = (0..h)
+                                                    .flat_map(|r| banded[r * w + cols.start..r * w + cols.end].to_vec())
+                                                    .collect();
+                                                deposit_dots_codes_band(&mut band, cols.clone(), h, &codes, &map, wgt);
+                                                for r in 0..h {
+                                                    banded[r * w + cols.start..r * w + cols.end]
+                                                        .copy_from_slice(&band[r * bw..(r + 1) * bw]);
+                                                }
+                                            }
+                                            assert!(banded == want, "{what}: the bands put together");
                                             cases += 1;
                                         }
                                     }
@@ -1675,7 +1703,10 @@ pub mod whole {
     }
 }
 
-pub use whole::{deposit, deposit_dots, deposit_dots_codes, deposit_lanes, deposit_lanes_band, min_max, Codes, Lane};
+pub use whole::{
+    deposit, deposit_dots, deposit_dots_codes, deposit_dots_codes_band, deposit_lanes, deposit_lanes_band, min_max,
+    Codes, Lane,
+};
 
 #[cfg(test)]
 mod validation;

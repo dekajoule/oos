@@ -1586,8 +1586,8 @@ fn draw_range(
 ) -> usize {
     let (bytes, counters) = (lease.get().bytes(), b.counters);
     // a large frame, and every frame of a Dots view without per-frame measurements, is drawn from its read-out words
-    // where the board has a view of them, and measured from them; into the batch's bands only lines without per-frame
-    // measurements, the rest into a drawer's own set
+    // where the board has a view of them, and measured from them; into the batch's bands, lines and Dots, when there
+    // are no per-frame measurements, the rest into a drawer's own set
     let banding = crate::framestats::folds_for(&v.m).is_empty();
     let (mut banded, mut drawn) = (bands::Counts::default(), 0);
     for i in r {
@@ -1598,13 +1598,16 @@ fn draw_range(
             // the zoom picture from the same words where it is dense (step 9); a sparse zoom decodes the frame
             .filter(|_| v.zoom.as_ref().is_none_or(|(zm, zw, _)| codes_route(zm, f, *zw).is_some()));
         if let Some(l) = &lay {
-            // Dots keep the drawer's own set: they join the bands later (step 7 left it)
-            let set = (banding && !v.m.dots.yt()).then(|| codes_route(&v.m, f, v.w)).flatten().and_then(|_| b.bands(v));
+            let set = banding.then(|| codes_route(&v.m, f, v.w)).flatten().and_then(|_| b.bands(v));
             if let Some(set) = set {
                 let st = Some(Stats { edges: &mut banded.edges, off: &mut banded.off });
-                if let Some(t) = codes_frame((v.w, v.h), &v.m, f, (chunk, l), st, |lanes| set.draw(lanes, start)) {
+                if let Some(t) =
+                    codes_frame((v.w, v.h), &v.m, f, (chunk, l), st, |lanes| set.draw(lanes, start, v.m.dots.yt()))
+                {
                     if let Some((zm, zw, zh)) = &v.zoom {
-                        codes_frame((*zw, *zh), zm, f, (chunk, l), None, |lanes| set.draw_zoom(lanes, start));
+                        codes_frame((*zw, *zh), zm, f, (chunk, l), None, |lanes| {
+                            set.draw_zoom(lanes, start, zm.dots.yt())
+                        });
                     }
                     (banded.frames, banded.triggered, drawn) =
                         (banded.frames + 1, banded.triggered + t as u64, drawn + 1);

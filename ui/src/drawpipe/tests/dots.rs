@@ -2,8 +2,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 //! Dots from the codes (draw-pipeline plan, step 7): the workers draw a Dots view from the read-out words
-//! (`draw_frame_codes`, `fastdraw::deposit_dots_codes`) as they draw lines, without decoding the frame first; the
-//! pictures and trigger statistics stay those of the decoded frame (`draw_frame`).
+//! (`draw_frame_codes`, `fastdraw::deposit_dots_codes`) as they draw lines, without decoding the frame first, into the
+//! batch's bands as lines (`bands::Bands::draw`); the pictures and trigger statistics stay those of the decoded frame
+//! (`draw_frame`).
 
 use super::*;
 use std::sync::atomic::AtomicUsize;

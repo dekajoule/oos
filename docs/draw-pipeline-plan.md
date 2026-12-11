@@ -181,10 +181,10 @@ proof that the full exit evidence is complete. Step 3d was added to the series a
 | 3 | open | #912, #921, #924–#927, #932, #952, #959, #961, #1022 and #1088 landed grant, hold and cadence slices, #1088 the lock per view by its rate; whole-path exit evidence remains open. |
 | 4 | open | #963 and #965 landed the near rule and multichannel code walk; shared refinement and remaining consumers are open. |
 | 5 | open | #1027 and #1045 landed dirty-row folding; screen clear and difference planes remain open. |
-| 6 | open | #970 and #973 landed band geometry and batch drawing; remaining routes and bounds are open. |
-| 7 | open | #971 landed Dots on the codes route; bands and worst-case bounds remain open. |
+| 6 | open | #970 and #973 landed band geometry and batch drawing, #1129 the Dots in them; remaining routes and bounds are open. |
+| 7 | open | #971 landed Dots on the codes route, #1129 put them into the batch bands; worst-case bounds remain open. |
 | 8 | open | #981 landed per-frame measurements on the codes route; shared-pass statistics remain open. |
-| 9 | open | #980 landed dense zoom on the codes route; sparse zoom and remaining gates are open. |
+| 9 | open | #980 landed dense zoom on the codes route, #1129 its Dots in the zoom bands; sparse zoom and remaining gates are open. |
 | 10 | open | #962 landed software Average from read-out words; remaining semantics and removal of replaced decode need proof. |
 
 Each item below is a PR topic; split further when required to keep review bounded. If the gate is adopted, each
@@ -1201,7 +1201,7 @@ count; a map is zero outside its rows). Proof: host tests `ui/src/drawpipe/tests
 (`the_drawing_reports_the_rows_it_adds_to`: the lines from the codes and decoded report exactly the rows with counts,
 the Dots from the codes those of their extremes, the other ways every row, 1, 2 and 4 channels, two picture sizes,
 small, noisy and clipped signals; `a_reused_set_carries_no_counts_of_the_batches_before`: batches whose traces move
-between rows, the helper alone and 2 and 4 workers, lines in bands and Dots in own sets, with and without the zoom,
+between rows, the helper alone and 2 and 4 workers, lines and Dots in bands, with and without the zoom,
 minimum and infinite persistence, a count of the frame loop's own in the screen's picture: every picture that of
 `draw_frame` on its frames; `a_view_change_a_stop_and_the_average_leave_no_counts_behind`), the existing picture tests
 and `tools/compare-base.sh` equal. Host timing (`perf_guard_dirty_fold`, a set added into another and cleared, four
@@ -1263,16 +1263,15 @@ codes route is one picture whatever the number of drawers. Behaviour: unchanged 
 trigger offset sums in another order, as with several workers before). Proof: host tests
 `drawpipe::tests::bands::a_batch_in_bands_is_one_picture_whoever_draws_it` (the helper alone and 1, 2 and 4 workers,
 one, two and four channels: pictures and statistics equal `draw_frame` on every frame, one picture a batch and no
-drawer's own set, every charge back; Dots take no bands), `the_bands_cover_the_picture`, the existing codes-route
-and barrier tests, `tools/compare-base.sh` equal. Not verified on hardware: the gain on the little cores, the
-lock contention between drawers and the tails of a band pass are for the unit run. Open: how a record covering only
-part of the screen balances across bands (the bands it does not reach cost a lock and a check each); the Dots join
-the bands in step 7, the measurements and the zoom in steps 8 and 9, and the difference planes of step 5 would make a
-band's writes two entries a column.
+drawer's own set, every charge back; Dots took no bands until step 7 PR 2), `the_bands_cover_the_picture`, the existing
+codes-route and barrier tests, `tools/compare-base.sh` equal. Not verified on hardware: the gain on the little cores,
+the lock contention between drawers and the tails of a band pass are for the unit run. Open: how a record covering only
+part of the screen balances across bands (the bands it does not reach cost a lock and a check each); the Dots join the
+bands in step 7, the measurements and the zoom in steps 8 and 9, and the difference planes of step 5 would make a band's
+writes two entries a column.
 
 With step 7 PR 1 and step 8 PR 1, Dots and the frames of a view with per-frame measurements take the codes route too,
-but into the drawer's own set (Dots join the bands later, the measurements fold there); the bands keep the lines
-without measurements.
+first into the drawer's own set. Step 7 PR 2 moves the Dots into the bands; the measurements fold there later.
 
 ### Step 7: Dots from the codes
 
@@ -1305,10 +1304,25 @@ Dots view decoded, the batch picture equal to each frame drawn); `tools/compare-
 points 0.89, 12,512 points 0.71, 100,000 points 0.67; four channels 3,128 points 0.76, 30,000 points 0.61); flat,
 square and clipped signals, whose rows repeat, 0.57 to 1.12. Not verified on hardware.
 
-Left for step 7: Dots in the zoom picture (step 9 lifts the zoom gate) and with per-frame measurements (step 8), the
-bands of step 6 (a Dots plane per band), the worst-case bound of a noisy band (ADR 0088 rules 10 and 11), and removing
-the decoded Dots maps (`deposit_dots`, `dots_column`, the frame loop's `deposit_dots_t`) once the unit run has shown
-the bound.
+**7 PR 2: Dots in the batch bands.** Dots on the codes route drew into the drawer's own set, a whole picture per
+drawer. Now they go into the batch's bands as the lines do (`bands::Bands::draw` with `dots`), main and zoom alike: a
+band takes the samples of its global columns (`fastdraw::deposit_dots_codes_band`), each column's samples found from
+its own edge (`dots_walk` over a column range), so bands that partition the width put together are
+`deposit_dots_codes` over it, pixel for pixel. The rows a frame's Dots can take are worked out once a frame
+(`fold::dots_rows`), not once a band, so every band keeps the rows of the whole frame, also a band its samples do not
+reach (lines keep a band's own rows): the barrier then reads those rows of that band, which hold no counts. The memory
+a batch of Dots is drawn into is one picture whatever the number of drawers, charged once. Cost a frame: the samples
+of each band once, as before over the whole width, plus a lock per band. Behaviour: unchanged (pictures and trigger statistics). Proof: host tests
+`drawpipe::tests::bands::a_batch_in_bands_is_one_picture_whoever_draws_it` (lines and Dots, 1, 2 and 4 channels, the
+helper alone and 1, 2 and 4 workers: pictures and statistics equal `draw_frame`, one band set a batch, no drawer's own
+set, every charge back), `drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands` (Dots
+in the zoom bands), `fastdraw::whole::tests::dots_from_the_codes_equal_the_portable_reference_and_the_decoded_channel`
+(now also uneven bands), `tools/compare-base.sh` equal. Not verified on hardware: the lock contention and the band pass
+cost of Dots on the unit.
+
+Left for step 7: Dots with per-frame measurements (step 8), the worst-case bound of a noisy band (ADR 0088 rules 10 and
+11), and removing the decoded Dots maps (`deposit_dots`, `dots_column`, the frame loop's `deposit_dots_t`) once the unit
+run has shown the bound.
 
 ### Step 8: per-frame measurements from the codes
 
@@ -1342,25 +1356,23 @@ on the codes route draws its zoom picture from the same read-out words (`codes_f
 trigger refinement at the zoom's column width, as `draw_frame` does on the decoded frame) where the zoom is dense
 (`codes_route` of the zoom model: at most half a column a sample). Lines go into a second set of bands of the batch's
 one picture (`bands::Bands` holds the main and the zoom picture, `columns(zoom width)`, boundaries in the zoom's global
-columns, one charge for both, put together at the barrier into the set's zoom maps); Dots go into the drawer's own
-set (`draw_frame_codes` into `phz`), as the main Dots of step 7. A sparse zoom (the bench's `4ch-1us-zoom`, about 1.5
-columns a sample) still decodes the frame for both pictures, as do frames off the codes route. The mailbox keeps
-spare bands only of the current sizes (the zoom on, off or resized changes them), and a worker thread keeps eight row
-tables (two pictures of four channels with Dots). Behaviour: unchanged (both pictures equal to decoding first). Proof:
-host tests
-`drawpipe::tests::zoom::the_zoom_from_the_codes_equals_the_zoom_of_the_decoded_frame` (1, 2 and 4 channels, lines and
-Dots, integer and fractional zoom factors, the window at both ends of the record and at a delay of no whole sample,
-noisy and clipped signals; a dense zoom must take the codes path, a sparse one must not),
-`drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands` (the helper alone and 1, 2 and
-4 workers: no frame decoded for a dense zoom, both pictures equal to `draw_frame` on every frame, one band set a
-batch for main and zoom, no drawer's own set for lines, every charge back; a sparse zoom decodes and draws the same
-pictures), `drawpipe::tests::zoom::the_zoom_at_its_own_width_equals_the_decoded_zoom` (zoom pictures 640, 1001 and
-243 columns wide beside a main picture of 970, the window at both ends of the record and at a fractional delay, the
-helper alone and 1, 3 and 4 workers), `drawpipe::tests::zoom::bands_follow_the_zoom_on_and_off` (spares only of the
-current sizes), the existing
-`the_workers_draw_the_zoom_picture_of_every_frame`, `tools/compare-base.sh` equal. ichnograph's zoom geometry and
-picture tests on native codes (`dsp/tests/zoom_columns.rs`, and #947 and #956 while open) pin the portable side; this
-step leaves `dsp/` untouched. Not verified on hardware.
+columns, one charge for both, put together at the barrier into the set's zoom maps); Dots went into the drawer's own
+set (`draw_frame_codes` into `phz`) until step 7 PR 2 put them into the zoom bands. A sparse zoom (the bench's
+`4ch-1us-zoom`, about 1.5 columns a sample) still decodes the frame for both pictures, as do frames off the codes route.
+The mailbox keeps spare bands only of the current sizes (the zoom on, off or resized changes them), and a worker thread
+keeps eight row tables (two pictures of four channels with Dots). Behaviour: unchanged (both pictures equal to decoding
+first). Proof: host tests `drawpipe::tests::zoom::the_zoom_from_the_codes_equals_the_zoom_of_the_decoded_frame` (1, 2
+and 4 channels, lines and Dots, integer and fractional zoom factors, the window at both ends of the record and at a
+delay of no whole sample, noisy and clipped signals; a dense zoom must take the codes path, a sparse one must not),
+`drawpipe::tests::zoom::the_workers_draw_the_zoom_from_the_codes_in_the_batch_bands` (the helper alone and 1, 2 and 4
+workers: no frame decoded for a dense zoom, both pictures equal to `draw_frame` on every frame, one band set a batch for
+main and zoom, no drawer's own set for lines, every charge back; a sparse zoom decodes and draws the same pictures),
+`drawpipe::tests::zoom::the_zoom_at_its_own_width_equals_the_decoded_zoom` (zoom pictures 640, 1001 and 243 columns wide
+beside a main picture of 970, the window at both ends of the record and at a fractional delay, the helper alone and 1, 3
+and 4 workers), `drawpipe::tests::zoom::bands_follow_the_zoom_on_and_off` (spares only of the current sizes), the
+existing `the_workers_draw_the_zoom_picture_of_every_frame`, `tools/compare-base.sh` equal. ichnograph's zoom geometry
+and picture tests on native codes (`dsp/tests/zoom_columns.rs`, and #947 and #956 while open) pin the portable side;
+this step leaves `dsp/` untouched. Not verified on hardware.
 
 Left for step 9: the sparse zoom from the codes (9 PR 2, the sparse kernel over codes through the sparse adapter,
 after 2b), then removing the decoded zoom draw (`draw_frame(phz)` in `draw_range`) and the frame loop's zoom draw of

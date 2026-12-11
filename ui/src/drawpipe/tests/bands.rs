@@ -6,13 +6,15 @@
 
 use super::*;
 
-/// A batch on the codes route: `frames` frames of channels `mask`, `n` points each, a sine with a per-frame shift.
+/// A batch on the codes route: `frames` frames of channels `mask`, `n` points each, a sine with a per-frame shift; each
+/// channel swings further than the one before, so its rows are its own (a band keeping another channel's rows shows).
 fn codes_batch(mask: u32, n: u32, frames: usize) -> (Vec<u8>, usize, Settings, hz::Params, CodesInto) {
     let sig = |k: usize, c: usize, i: usize| {
-        0.9 * (((i as f64 + (k % 7) as f64 * 0.13 - n as f64 / 2.0) / 400.0)
-            * (1.0 + c as f64 * 0.5)
-            * std::f64::consts::TAU)
-            .sin()
+        (0.3 + 0.2 * c as f64)
+            * (((i as f64 + (k % 7) as f64 * 0.13 - n as f64 / 2.0) / 400.0)
+                * (1.0 + c as f64 * 0.5)
+                * std::f64::consts::TAU)
+                .sin()
             + if k.is_multiple_of(5) { 0.05 } else { 0.0 }
     };
     let (bytes, fb, s, p) = frames_of(mask, n, frames, &sig);
@@ -24,12 +26,13 @@ fn codes_batch(mask: u32, n: u32, frames: usize) -> (Vec<u8>, usize, Settings, h
 
 // Break it catches: a band of the picture missing frames of a drawer or holding them twice, bands composed at the
 // wrong columns, statistics counted per band instead of per frame, the drawers' own full pictures still taken on the
-// codes route (memory growing with the drawers), or the bands taken where the codes route does not apply (Dots).
+// codes route (memory growing with the drawers), Dots left out of the bands or drawn into them at band-local columns
+// (step 7), a band keeping the rows of another channel, for one, two and four channels and none to four workers.
 #[test]
 fn a_batch_in_bands_is_one_picture_whoever_draws_it() {
     let (w, h) = (970, 448);
     for (mask, n) in [(1u32, 100_000u32), (3, 70_312), (15, 30_000)] {
-        for (workers, dots) in [(0, false), (1, false), (2, false), (4, false), (2, true)] {
+        for (workers, dots) in [0, 1, 2, 4].into_iter().flat_map(|k| [(k, false), (k, true)]) {
             let mut m = model(1e-5, false, dots);
             for c in 0..NCH {
                 m.ch[c].on = mask & (1 << c) != 0;
@@ -62,13 +65,9 @@ fn a_batch_in_bands_is_one_picture_whoever_draws_it() {
                 assert!(got.map[c] == scaled, "{}: CH{} differs", at, c + 1);
             }
             let mb = pipe.mail.lock().unwrap();
-            if dots {
-                assert_eq!(mb.band_sets, 0, "{}: Dots take no bands until step 7", at);
-            } else {
-                // one picture a batch, none a drawer
-                assert_eq!((mb.band_sets, mb.sets), (k, 0), "{}", at);
-                assert!(mb.bands.len() <= Mail::BAND_SPARES, "{}", at);
-            }
+            // one picture a batch, none a drawer, lines and Dots alike
+            assert_eq!((mb.band_sets, mb.sets), (k, 0), "{}", at);
+            assert!(mb.bands.len() <= Mail::BAND_SPARES, "{}", at);
             assert_eq!(pipe.pool.ledger().charged(Owner::Contribution), 0, "{}: every charge back", at);
         }
     }
