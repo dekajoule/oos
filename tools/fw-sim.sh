@@ -9,12 +9,13 @@
 # this network as at a start without one),
 # the lease's time zone, that a DHCP lease leaves the IPv6 addresses and name servers alone, the IPv6 secret and the
 # MAC address kept once in /oos and never written while /oos is read only; in a second container, `oos-net6` and
-# `oos-net6 off` on the kernel's interfaces (net.ipv6 on and off). Needs Docker, one finished image build (its busybox)
+# `oos-net6 off` on the kernel's interfaces (net.ipv6 on and off). Needs Docker on an arm64 host, one finished image build (its busybox)
 # and rootfs/out/nft (rootfs/build-nft.sh; OOS_OUT names another rootfs/out).
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 . "$root/tools/lib/sim.sh"
+native_arm64_test fw-sim.sh || exit 0
 out="${OOS_OUT:-$root/rootfs/out}"
 w="${TMPDIR:-/tmp}/oos-fw-sim"
 rm -rf "$w"; mkdir -p "$w"

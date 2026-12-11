@@ -10,8 +10,9 @@
 A release candidate (`X.Y.Z-rc.N`, ADR 0119) leaves changelog.d/ as it is: its notes are what the first form prints,
 and `--release` refuses it, so the final release gets every change in its section. When the newest section is
 `## X.Y.Z` already (the release's pull request came before a candidate), `--release X.Y.Z` adds the changes to it, as
-it adds them to `## Unreleased`, and leaves out an item that is there already; with `## Unreleased` as well, or with
-`## X.Y.Z` further down, it refuses, as that is not clear.
+it adds them to `## Unreleased`, and leaves out an item that is there already: the same part and the same whole text,
+all its lines, white space aside. With `## Unreleased` as well, or with `## X.Y.Z` further down, it refuses, as that
+is not clear.
 
 A change is a file `changelog.d/<short-name>.md`: a first line that names its part, one of `Added:`, `Interface:`,
 `Removed:`, `Changed:`, `Fixed:`, an empty line, then one or more items (`- ` and their text, lines of at most 120
@@ -106,6 +107,38 @@ def split(text):
     return lines[:start], section, lines[end:]
 
 
+def grouped(items):
+    """The lines of `items` as one list per item: its `- ` line and the lines after it up to the next item."""
+    out = []
+    for line in items:
+        if line.startswith("- ") or not out:
+            out.append([])
+        out[-1].append(line)
+    return out
+
+
+def words(item):
+    """An item's text without the `- `, its lines joined, white space as single spaces: what two items compare by."""
+    return " ".join(" ".join(item)[2:].split())
+
+
+def entries(lines):
+    """[(part, words of the item)] of every item in the lines of a section. An item goes on over empty lines, as
+    `parse` lets it, up to the next item, part or other line."""
+    out, part, item = [], None, None
+    for line in lines + ["## end"]:
+        if item and line and not line.startswith("  "):
+            out.append((part, words(item)))
+            item = None
+        if line in PARTS:
+            part = line
+        elif line.startswith("- "):
+            item = [line]
+        elif item:
+            item.append(line)
+    return out
+
+
 def released(text, changes, version):
     """The lines of CHANGELOG.md with `changes` in the section `## version`: a new section above the newest release,
     or the newest section when it is that version already. ValueError when that is not clear."""
@@ -126,8 +159,12 @@ def released(text, changes, version):
         section.pop(0)
     while section and section[-1] == "":
         section.pop()
-    there = "\n".join(section)
-    fresh = [c for c in changes if "\n".join(c[2]) not in there]
+    there = set(entries(section))
+    fresh = []
+    for name, part, items in changes:
+        keep = [line for item in grouped(items) if (part, words(item)) not in there for line in item]
+        if keep:
+            fresh.append((name, part, keep))
     return lines[:start] + [head, ""] + merged(section, fresh) + ([""] + lines[end:] if end < len(lines) else [])
 
 
