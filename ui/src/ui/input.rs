@@ -29,6 +29,14 @@ pub struct Asks {
     pub panel: Vec<crate::board::PanelCmd>,
 }
 
+impl Asks {
+    /// A screenshot or a report stores the frame of this step (`chores` in main.rs): the GPU hands its picture back
+    /// into the canvas at once, not one step later.
+    pub fn picture_now(&self) -> bool {
+        self.shot.is_some() || self.report.is_some()
+    }
+}
+
 /// What the input keeps between two events (ADR 0062).
 pub(super) struct State {
     /// a key held on the front panel that has a long press (a channel key, Measure): the key, since when, and whether
@@ -1523,6 +1531,19 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::ui::testkit::demo_ui;
+
+    // Break it catches: a report packing the picture of the step before (the menu still open, the address still in the
+    // top bar), because the GPU kept the frame of its step and handed it back one step later
+    #[test]
+    fn a_screenshot_and_a_report_take_the_picture_of_their_step() {
+        let mut a = Asks::default();
+        assert!(!a.picture_now());
+        a.report = Some("r.tar".into());
+        assert!(a.picture_now(), "report");
+        a.report = None;
+        a.shot = Some(String::new());
+        assert!(a.picture_now(), "screenshot");
+    }
 
     #[test]
     fn stored_and_sim_panel_arms_request_memory_recovery() {
