@@ -54,7 +54,7 @@ pub(super) struct Armed {
     /// the read of the batches of the current settings, as measured (`ReadCost`)
     pub(super) read: ReadCost,
     /// the stops of an armed range or of a failed one (`disarm`): a batch after one is read as after a change
-    /// (`acq.frame0 = steady`, `BatchRun::stands`)
+    /// (the checks of ADR 0118, `BatchRun::stands`)
     pub(super) stops: u64,
 }
 
@@ -212,8 +212,9 @@ pub fn batch_plan(s: &Settings, p: &hz::Params) -> Settings {
     b.frames = by_size.min(p.max_frames).min(1000 / p.ratio.max(1)).max(1);
     // the frames a long batch leaves out unseen (issue #5) are not played and read (`seq::unread_lead`,
     // `acq.read_lead`, off until a unit run verified it); not with the mask or zone unit, whose frames the FPGA judges
-    // as it plays them, nor with `acq.frame0 = steady`, which checks those frames instead (`judged_as`)
-    b.lead_unread = read_lead_on() && frame0_drop() && !frame0_steady() && s.hwmask.is_none() && s.hwzone.is_none();
+    // as it plays them, and only with `acq.frame0 = drop`: the frames a batch records are known only after its fill, so
+    // a batch planned over the bound of ADR 0118 can still be one whose frames 0 and 1 are checked
+    b.lead_unread = read_lead_on() && frame0_drop() && steady_most() == 0 && s.hwmask.is_none() && s.hwzone.is_none();
     // SINGLE shows the first frame after the press: one frame per batch. A full batch recorded up to 248 more triggers
     // at 1 us/div (`acquired`, unit 2026-11-13) and waited up to 25 ms longer for the ring before the read
     if s.single {
@@ -478,6 +479,19 @@ impl Slot {
             let (prep_us, arm_us) =
                 (read.since_read(stamp, first, step_us), read.since_read(stamp, self.ring_from, step_us));
             let ring_us = self.full_us.get().unwrap_or(end).saturating_sub(self.ring_from);
+            super::cadence_log::note(now_us, || super::cadence_log::Held {
+                stamp,
+                records: count,
+                fill_us,
+                read_us: now_us.saturating_sub(end),
+                // the slot's own plan, the one its fill was planned with (`ReadCost::plan` may have moved on since)
+                planned_us: ReadCost::read_us(self.read, count),
+                left_us: self.due_us.map_or(0, |due| due.saturating_sub(now_us)),
+                late_us,
+                prep_us,
+                arm_us,
+                off: read.off,
+            });
             read.took(stamp, now_us.saturating_sub(end), count, fill_us);
             read.prep(prep_us, late_us);
             read.ring(arm_us.filter(|_| ring_us <= step_us), ring_us * 1000 / count.max(1) as u64);
@@ -572,7 +586,11 @@ impl ReadCost {
 
     /// The read planned for `frames` records under the settings `stamp` (us).
     pub(super) fn planned_us(&self, stamp: u64, frames: u32) -> u64 {
-        let (fixed_us, frame_ns) = self.plan(stamp);
+        Self::read_us(self.plan(stamp), frames)
+    }
+
+    /// The read of `frames` records by the plan `(fixed us, ns a record)` of `plan` (us).
+    pub(super) fn read_us((fixed_us, frame_ns): (u64, u64), frames: u32) -> u64 {
         fixed_us + (frames as u64 * frame_ns).div_ceil(1000)
     }
 
@@ -1029,8 +1047,8 @@ pub(super) fn force_read_lead(on: Option<bool>) {
 pub(super) const FIRST_LEFT_MAX_S: f64 = 0.05;
 
 /// Whether frame 0 of a batch of several frames is left out (issue #5): on unless `acq.frame0 = keep` in
-/// system.conf. In a small batch it is kept when its edge is at the trigger point (`frame0_left_out`), and with
-/// `acq.frame0 = steady` in a long one whose settings stand (`judged_as`).
+/// system.conf. In a small batch it is kept when its edge is at the trigger point (`frame0_left_out`), and in a long
+/// one whose settings stand up to `steady_most` frames (`judged_as`).
 pub(super) fn frame0_drop() -> bool {
     static K: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *K.get_or_init(|| !FRAME0_KEEP.get())
@@ -1038,28 +1056,55 @@ pub(super) fn frame0_drop() -> bool {
 
 pub(super) const FRAME0_KEEP: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.frame0", env: None, on: "keep" };
 
-/// Whether frames 0 and 1 of a long batch get the edge checks of a short one once its settings stand (`judged_as`)
-/// instead of being left out unseen: off unless `acq.frame0 = steady` in system.conf. The fork yottabytesolutions/oos
-/// (release v0.2.2) does so by default; here it is opt-in (ADR 0010) until a unit run shows the rate and no stray
-/// traces (docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch").
-pub(super) fn frame0_steady() -> bool {
-    FRAME0_STEADY_ON.get()
+/// The most frames of a batch whose frames 0 and 1 get the edge checks of a short batch once its settings stand
+/// (`judged_as`, `steady_size`) instead of being left out unseen (ADR 0118): `STEADY_MOST` by default, every batch with
+/// `acq.frame0 = steady` (the opt-in of #1120), none with `acq.frame0 = drop`. The fork yottabytesolutions/oos
+/// (release v0.2.2) checks them in every batch. Verified on the unit (DHO924S, 2026-12-10):
+/// docs/protocols/acquisition-start.md, "Frames 0 and 1 of a batch".
+pub(super) fn steady_most() -> usize {
+    if FRAME0_DROP_ON.get() {
+        0
+    } else if FRAME0_ALL_ON.get() {
+        usize::MAX
+    } else {
+        STEADY_MOST
+    }
 }
 
-static FRAME0_STEADY_ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| FRAME0_STEADY.get());
+/// Whether a batch of `avail` frames is short enough for the checks once its settings stand (`steady_most`).
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn steady_size(avail: usize) -> bool {
+    avail <= steady_most()
+}
 
+/// The most frames of a batch the checks of ADR 0118 keep frames 0 and 1 of by default. Up to this size the two are at
+/// least 1.6 % of a batch, and the views that gained on the DHO924S (2026-12-10) read batches of some 13 (1 ch
+/// 100 us/div, +14 %), 24 (4 ch 10 us/div, +8 %), 69 (1 ch 10 us/div, +3 %) and 110 (4 ch 1 us/div, +1 to 3 %); above
+/// it (1 ch 5 and 50 ns/div, 2 ch 1 us/div: some 265) they are under 1 % of a batch, and the sessions there scattered
+/// +-10 % with no gain to be had, so those batches keep the rule of issue #5, read as before.
+pub(super) const STEADY_MOST: usize = 128;
+
+static FRAME0_DROP_ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| FRAME0_DROP.get());
+static FRAME0_ALL_ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| FRAME0_STEADY.get());
+
+/// The way back to the rule of issue #5 for every long batch whatever its settings (`steady_most` 0).
+pub(super) const FRAME0_DROP: crate::sysconf::Flag = crate::sysconf::Flag { key: "acq.frame0", env: None, on: "drop" };
+
+/// The checks for every batch size (`steady_most` without a bound), the opt-in of #1120.
 pub(super) const FRAME0_STEADY: crate::sysconf::Flag =
     crate::sysconf::Flag { key: "acq.frame0", env: None, on: "steady" };
 
-/// Sets `frame0_steady` for the calling thread (tests).
+/// Sets `steady_most` for the calling thread (tests): Some(true) as `acq.frame0 = steady`, Some(false) as
+/// `acq.frame0 = drop`, None the files' (by default `STEADY_MOST`).
 #[cfg(test)]
 pub(super) fn force_frame0_steady(on: Option<bool>) {
-    FRAME0_STEADY_ON.force(on);
+    FRAME0_DROP_ON.force(on.map(|on| !on));
+    FRAME0_ALL_ON.force(on);
 }
 
 /// The size by which the rules of issue #5 and #220 judge a batch of `avail` frames (`frame0_check_wanted`,
 /// `frame0_left_out`, `frame1_left_out_unseen`): its own, or at most `FRAME0_CHECK_MAX_FRAMES` where its settings
-/// stand under `acq.frame0 = steady` (`steady`: the batch before was read whole with the same settings and stamp, and
+/// stand (`steady`, `steady_size`: the batch before was read whole with the same settings and stamp, and
 /// its trigger is one the edge check judges), so that frames 0 and 1 are kept when their edges are at the trigger
 /// point and left out when not, as in a short batch.
 #[cfg(any(target_os = "linux", test))]

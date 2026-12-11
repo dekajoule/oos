@@ -98,7 +98,14 @@ impl Ui {
             Item::CalZero => on_off(self.cal.zero),
             Item::CalAdc => on_off(self.cal.adc),
             Item::CalStart | Item::CalCancel => String::new(),
-            Item::CalStatus => self.cal_status(),
+            Item::CalStatus => {
+                let text = self.cal_status();
+                // The single-column text row has the dialog column minus its label and 4 px gap.
+                // Keep the full result for SCPI and the acquisition log; only shorten the menu value.
+                let l = self.lay();
+                let room = l.dlg_col - l.dlg_label - 4;
+                startup::fit_text(self.text_row_font(room, &text), &text, room)
+            }
             _ => return None,
         })
     }
@@ -257,5 +264,33 @@ impl Ui {
         let bar = Rect::new(r.x, r.y + r.h - 4, (r.w as f64 * d as f64 / t.max(1) as f64) as i32, 4);
         cv.fill(bar, ACCENT);
         cv.text_in(&f.sb, r, 1, &txt, TEXT);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selfcal_status_failure_fits_its_row() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        let failure = "ADC offsets of mode 2 did not converge: [-128, -128, -128, -128, 127, 127, 127, 127]";
+        crate::wave::hw(&shared).cal_result = Some(Err(failure.into()));
+        u.cal_poll();
+        let full = format!("failed: {failure}");
+        for scr in lint::SCREENS {
+            for ts in TEXT_SIZES {
+                u.scr = scr;
+                u.m.text_size = ts;
+                u.relayout();
+                u.open_menu(MenuId::SelfCal);
+                let row = u.dlg_layout().unwrap().rows.into_iter().find(|r| r.it == Item::CalStatus).unwrap();
+                let text = u.value(Item::CalStatus);
+                assert!(u.text_row_font(row.ctrl.w, &text).width(&text) <= row.ctrl.w, "{text}");
+                assert!(text.starts_with("failed: ADC offsets"));
+                assert_eq!(u.cal_status_text(), full);
+            }
+        }
     }
 }

@@ -30,7 +30,7 @@ mod dots;
 mod fold;
 
 pub use dots::deposit_dots;
-pub use fold::{diff_span, fold_packed_bands, InvalidFoldGeometry};
+pub use fold::{diff_span, fold_packed_bands, InvalidFoldGeometry, RecordBand, MAX_DIFFERENCE_RECORDS};
 
 /// One lane of an interleaved record in native unsigned words.
 #[derive(Clone, Copy, Debug)]
@@ -55,8 +55,10 @@ impl Projection {
     /// The first sample of global column `column` of a record of `count` samples: the ceiling of the inverse
     /// horizontal projection, clamped to `0..=count`. Column `c` holds the samples from `column_edge(c)` up to
     /// `column_edge(c + 1)`.
-    /// Every band and every kernel takes its boundaries from here, in global columns, so a band's samples are the
-    /// whole picture's.
+    /// The column spans of native codes take their boundaries from here, in global columns, so a band's samples are
+    /// the whole picture's: `band_spans` (and `column_spans` through it) and the `spans` and `lane_spans` of the
+    /// renderer's `fastdraw::whole`. The Dots walks (`deposit_dots` here; `deposit_dots_t`, `deposit_dots_band` and
+    /// `whole::dots_walk` in `fastdraw`) still compute their own ceiling, as does `fastdraw::spans` on decoded volts.
     #[inline]
     pub fn column_edge(&self, column: usize, count: usize) -> usize {
         ((self.ti + (column as f64 - self.x0) / self.x_per_sample).ceil() as usize).min(count)

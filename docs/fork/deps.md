@@ -68,6 +68,10 @@ Both are pinned, so a build takes the same compiler and the same base images unt
   platforms, so the same name serves an arm64 and an x86-64 host. It pins the base image, not what a build installs
   on top: `apt-get install` and `apk add` take the packages of that release as they are on the day of the build.
 
+  The build image helper requires Docker Buildx and checks the OS and architecture of explicitly targeted images
+  before using them, including cached images. If a cache entry has the wrong architecture, remove the named tag
+  and build again. On x86-64, use the arm64 emulation setup in [Building](../../wiki/Building.md).
+
   To bump: `docker buildx imagetools inspect alpine:3.22` (and `ubuntu:26.04`) prints the `Digest:` the tag points
   to now. Write it behind the tag, then build the image and run the sims (`boot/build-dev-image.sh`,
   `tools/check.sh sim`); the build images are made again by themselves, their tag is a hash of their Dockerfile. A

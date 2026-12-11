@@ -8,9 +8,9 @@
 
 use super::decode::{codes_into, decode, decode_into, decode_with, la_record, POOL};
 use super::plan::{
-    deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame0_steady, frame1_left_out,
-    frame1_left_out_unseen, frame1_off_trigger, judged_as, prearm_keeps_replay, prearm_on, read_points, Edge,
-    FIRST_LEFT_MAX_S, FRAME1_CHECK_MAX,
+    deep_raw_settings, edge_check, frame0_check_wanted, frame0_drop, frame0_left_out, frame1_left_out,
+    frame1_left_out_unseen, frame1_off_trigger, judged_as, prearm_keeps_replay, prearm_on, read_points, steady_most,
+    steady_size, Edge, FIRST_LEFT_MAX_S, FRAME1_CHECK_MAX,
 };
 use super::settings::raw_newest;
 use super::slow::Io;
@@ -40,8 +40,8 @@ pub(super) struct BatchRun {
     /// the settings of the last batch read, the frame count aside (`first_of_settings`, `stands`)
     pub(super) read_with: Option<Settings>,
     first_left: bool,
-    /// the stamp of the last batch read whole and the stops of armed ranges (`Armed::stops`) before it (`acq.frame0 =
-    /// steady`, `stands`); None after a failed read or a configuration
+    /// the stamp of the last batch read whole and the stops of armed ranges (`Armed::stops`) before it (the checks of
+    /// ADR 0118, `stands`); None after a failed read or a configuration
     pub(super) stood: Option<(u64, u64)>,
     /// the last raw read of the newest frame of a live-compressed batch (compress.rs, at most one per RAW_PERIOD), and
     /// one due after the batch went to the deposit workers (`reads`)
@@ -229,7 +229,7 @@ impl BatchRun {
         };
         self.raw_after_feed((state, bar, c2h), clock, out, (b, &p, count), cores, frames.last_mut());
         left.filtered += self.first_of_settings(&mut frames, (b, &p), avail, after.is_some());
-        self.stood = (count > 0 && avail as u32 == count && after.is_none()).then_some((stamp, stops));
+        self.stood = read_whole(count, avail, after.is_some()).then_some((stamp, stops));
         if after.is_some_and(|a| a.clear) {
             if let Err(e) = execute::<P>(&state.avg_clear_steps(), bar, None, c2h, lines, clock) {
                 report(out, format!("average clear: {}", e));
@@ -527,28 +527,30 @@ impl BatchRun {
     /// Frame 0 of the batch just read (`avail` frames of `fb` bytes, the first `lead` left unread), with the rule of #5
     /// on (`drop`): the size the rules judge the batch by (`plan::judged_as`), and whether frame 0 is left out. Frame 0
     /// of a small batch is kept when its edge is at the trigger point (issue #220), so a batch of two at 1 ms/div does
-    /// not lose every other record. With `acq.frame0 = steady` a long batch whose settings stand is judged as a short
-    /// one: frames 0 and 1 get the edge checks instead of being left out unseen; a trigger the check cannot judge keeps
-    /// the rule of #5 for the whole batch. Its frame 0 is out of the buffer already where the read left it unread.
+    /// not lose every other record. A long batch of up to `plan::steady_most` frames whose settings stand is judged as
+    /// a short one (ADR 0118): frames 0 and 1 get the edge checks instead of being left out unseen; a trigger the check
+    /// cannot judge keeps the rule of #5 for the whole batch. Its frame 0 is out of the buffer already where the read
+    /// left it unread.
     fn frame0(
         &self,
         (b, p, at): (&Settings, &hz::Params, (u64, u64)),
         (avail, fb, lead): (usize, usize, usize),
         drop: bool,
     ) -> (usize, bool) {
-        let stood = drop && lead == 0 && self.stands(b, at);
+        let stood = drop && lead == 0 && steady_size(avail) && self.stands(b, at);
         let edge = frame0_check_wanted(judged_as(avail, stood), drop, read_points(b, p))
             .then(|| edge_check(&decode(&self.dma.data()[..fb], b, p, 0), b));
         let judged = judged_as(avail, stood && edge.is_some_and(|e| e != Edge::Unchecked));
         (judged, lead == 0 && frame0_left_out(judged, drop, edge))
     }
 
-    /// Whether the settings `b` of the batch just read under the stamp and stops `at` (`stood`) stand for
-    /// `acq.frame0 = steady` (`plan::judged_as`): the switch is on, the batch before was read whole under the same
-    /// stamp and settings (the frame count aside, `first_of_settings`) with no stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit, whose frames the
-    /// FPGA judges as it plays them.
-    fn stands(&self, b: &Settings, at: (u64, u64)) -> bool {
-        frame0_steady()
+    /// Whether the settings `b` of the batch just read under the stamp and stops `at` (`stood`) stand for the checks of
+    /// ADR 0118 (`plan::judged_as`): they are not off (`acq.frame0 = drop`), the batch before was read whole
+    /// (`read_whole`) under the same stamp and settings (the frame count aside, `first_of_settings`) with no
+    /// configuration and no stop of an armed range since, and the batch is no SINGLE and has no mask or zone unit,
+    /// whose frames the FPGA judges as it plays them.
+    pub(super) fn stands(&self, b: &Settings, at: (u64, u64)) -> bool {
+        steady_most() > 0
             && !b.single
             && b.hwmask.is_none()
             && b.hwzone.is_none()
@@ -596,6 +598,13 @@ impl BatchRun {
             0
         }
     }
+}
+
+/// Whether a batch of `count` frames recorded, of which `avail` were read, was read whole for the checks of ADR 0118
+/// (`BatchRun::stands`): every frame it recorded, at least one, not in hardware average (`averaged`), where one frame
+/// is shown of many.
+pub(super) fn read_whole(count: u32, avail: usize, averaged: bool) -> bool {
+    count > 0 && avail as u32 == count && !averaged
 }
 
 /// Optional reads retain the analog batch; count timeouts without entering capture recovery.

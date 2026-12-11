@@ -1,16 +1,18 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Bands of one picture (draw-pipeline plan, step 6): on the codes route (`draw_frame_codes`) a batch is drawn into
-//! one picture split into bands of columns (`Bands`), whoever draws its frames, instead of a full picture per drawer.
-//! A drawer refines a frame once (the trigger, the statistics), then draws its lanes into every band in turn, each
-//! band under its own lock, starting at a band of its own so the drawers rarely meet (`Bands::draw`). A band's columns
-//! are the whole picture's (`fastdraw::deposit_lanes_band`: boundaries in global columns), so the bands put together
-//! are the picture `draw_frame` draws, pixel for pixel. At the barrier the bands go into one set for the screen
-//! (`Bands::gather`) and to the mailbox's spares for the next batch. The memory a batch draws into is one picture
-//! however many drawers draw it. With the zoom on, the zoom picture is a second set of bands of the same batch
-//! (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom maps. Each band
-//! keeps the rows its maps were drawn into (the dirty fold, step 5: `fold::Rows`), and only those are put together.
+//! Bands of one picture (draw-pipeline plan, step 6): on the codes route (`draw_frame_codes`) a batch is drawn into one
+//! picture split into bands of columns (`Bands`), whoever draws its frames, instead of a full picture per drawer. A
+//! drawer refines a frame once (the trigger, the statistics), then draws its lanes into each band they reach in turn
+//! (`Picture::band_indices`), each band under its own lock, starting at a band of its own so the drawers rarely meet
+//! (`Bands::draw`). A band's columns are the whole picture's (`fastdraw::deposit_lanes_band`: boundaries in global
+//! columns), so the bands put together are the picture `draw_frame` draws, pixel for pixel. At the barrier the bands go
+//! into one set for the screen (`Bands::gather`) and to the mailbox's spares for the next batch. The memory a batch
+//! draws into is one picture however many drawers draw it. With the zoom on, the zoom picture is a second set of bands
+//! of the same batch (step 9), drawn from the same codes under the zoom's mapping and put together into the set's zoom
+//! maps. Each band keeps the rows its maps were drawn into (the dirty fold, step 5: `fold::Rows`), and only those are
+//! put together. Dots go into the bands the same way (step 7), each band taking the samples of its global columns
+//! (`fastdraw::deposit_dots_codes_band`).
 
 use super::fold::Rows;
 use super::maps::move_map;
@@ -36,21 +38,21 @@ type Band = (Range<usize>, Mutex<([Vec<u16>; NCH], [Rows; NCH])>);
 
 /// A `w` x `h` picture in bands: per band its columns and the maps of the channels on, `columns.len()` x `h` each,
 /// row-major.
-struct Picture {
+pub(super) struct Picture {
     w: usize,
     h: usize,
     bands: Vec<Band>,
 }
 
 impl Picture {
-    fn new((w, h): (usize, usize)) -> Picture {
+    pub(super) fn new((w, h): (usize, usize)) -> Picture {
         let bands =
             columns(w).map(|c| (c, Mutex::new((std::array::from_fn(|_| Vec::new()), Default::default())))).collect();
         Picture { w, h, bands }
     }
 
     /// The maps of the channels `used` there (cleared: a gather leaves them so).
-    fn fill(&mut self, used: &[bool; NCH]) {
+    pub(super) fn fill(&mut self, used: &[bool; NCH]) {
         for (cols, maps) in &mut self.bands {
             let maps = &mut maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner).0;
             for (map, &on) in maps.iter_mut().zip(used) {
@@ -61,19 +63,57 @@ impl Picture {
         }
     }
 
-    /// One frame's `lanes` into every band, from band `start` on: a band another drawer holds is taken after the
-    /// others.
-    fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize) {
-        let n = self.bands.len();
+    /// Project each lane once, then merge its band range with the other lanes. Walk only the union, in the
+    /// drawer's rotated order. The ranges are stack data, not a scan of the picture's bands.
+    pub(super) fn band_indices(&self, lanes: &[Option<Lane>; NCH], start: usize) -> impl Iterator<Item = usize> {
+        let mut ranges: [Range<usize>; NCH] = std::array::from_fn(|c| {
+            let Some(l) = &lanes[c] else { return 0..0 };
+            if l.codes.n == 0 || l.map.x_per_sample <= 0.0 {
+                return 0..0;
+            }
+            match l.map.reached(l.codes.n, 0..self.w) {
+                Some(r) if !r.is_empty() => r.start / BAND_COLS..r.end.div_ceil(BAND_COLS),
+                _ => 0..0,
+            }
+        });
+        ranges.sort_unstable_by_key(|r| r.start);
+        let mut end = 0;
+        for r in &mut ranges {
+            r.start = r.start.max(end).min(r.end);
+            end = end.max(r.end);
+        }
+        let start = start % self.bands.len().max(1);
+        ranges
+            .clone()
+            .into_iter()
+            .flat_map(move |r| r.start.max(start)..r.end)
+            .chain(ranges.into_iter().flat_map(move |r| r.start..r.end.min(start)))
+    }
+
+    /// One frame's `lanes` into reached bands, as lines or as `dots`, from band `start` on: a band another drawer
+    /// holds is taken after the others. The rows Dots can take are worked out once for the frame (`fold::dots_rows`).
+    pub(super) fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
+        let dot_rows = dots.then(|| super::fold::dots_rows(lanes, self.h));
         let draw = |i: usize, (maps, rows): &mut ([Vec<u16>; NCH], [Rows; NCH])| {
-            let added = crate::fastdraw::deposit_lanes_band(maps, self.bands[i].0.clone(), self.h, lanes, 24);
+            let cols = self.bands[i].0.clone();
+            let added = match &dot_rows {
+                Some(added) => {
+                    for (map, lane) in maps.iter_mut().zip(lanes) {
+                        if let Some(l) = lane {
+                            crate::fastdraw::deposit_dots_codes_band(map, cols.clone(), self.h, &l.codes, &l.map, 24);
+                        }
+                    }
+                    added.clone()
+                }
+                None => crate::fastdraw::deposit_lanes_band(maps, cols, self.h, lanes, 24),
+            };
             for (rows, r) in rows.iter_mut().zip(added) {
                 rows.add(r);
             }
         };
         // the bands held by another drawer, by index (a picture is at most 64 bands wide; any further band waits)
         let mut later = 0u64;
-        for i in (0..n).map(|k| (start + k) % n) {
+        for i in self.band_indices(lanes, start) {
             match self.bands[i].1.try_lock() {
                 Ok(mut m) => draw(i, &mut m),
                 Err(TryLockError::WouldBlock) if i < 64 => later |= 1 << i,
@@ -90,7 +130,7 @@ impl Picture {
 
     /// The bands added into the maps `into` of the whole picture (the channels `used`), and cleared, over the rows
     /// they were drawn into, which widen `rows`.
-    fn gather(&mut self, into: &mut [Vec<u16>; NCH], rows: &mut [Rows; NCH], used: &[bool; NCH]) {
+    pub(super) fn gather(&mut self, into: &mut [Vec<u16>; NCH], rows: &mut [Rows; NCH], used: &[bool; NCH]) {
         for (cols, maps) in &mut self.bands {
             let (maps, drawn) = maps.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
             for c in (0..NCH).filter(|&c| used[c]) {
@@ -159,17 +199,17 @@ impl Bands {
         ((self.main.w, self.main.h), self.zoom.as_ref().map_or((1, 1), |z| (z.w, z.h)))
     }
 
-    /// One frame's `lanes` (the channels on, mapped on the whole main picture) into every band, from band `start` on:
-    /// a band another drawer holds is taken after the others. Cost: the column pass of the frame, split over the
-    /// bands, and a lock per band.
-    pub fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize) {
-        self.main.draw(lanes, start);
+    /// One frame's `lanes` (the channels on, mapped on the whole main picture) into each band they reach, as lines or
+    /// as `dots` (step 7), from band `start` on: a band another drawer holds is taken after the others. Cost: the
+    /// column pass of the frame (Dots: its samples), split over the bands it reaches, and a lock per band reached.
+    pub fn draw(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
+        self.main.draw(lanes, start, dots);
     }
 
     /// `draw` into the zoom picture's bands, the `lanes` mapped on the whole zoom picture; nothing without them.
-    pub fn draw_zoom(&self, lanes: &[Option<Lane>; NCH], start: usize) {
+    pub fn draw_zoom(&self, lanes: &[Option<Lane>; NCH], start: usize, dots: bool) {
         if let Some(z) = &self.zoom {
-            z.draw(lanes, start);
+            z.draw(lanes, start, dots);
         }
     }
 

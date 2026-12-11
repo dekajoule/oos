@@ -678,6 +678,22 @@ impl Ui {
         cache.as_ref().is_some_and(|c| c.key.same_settings(pending))
     }
 
+    /// Reading `kind` of the analysis whose settings `computing_like_last` checked: the channel's last finished one.
+    /// Not `measured.ch`, which the frame loop's background measurement (`meas_set`) replaces with its own of each
+    /// record, over its own window and at 10 and 90 %: a query at other reference levels or over another gate read
+    /// that one's value while the settings were checked on this one.
+    pub(in crate::ui) fn last_finished_reading(&self, channel: usize, kind: Meas) -> f64 {
+        let cache = self.azr.ch_measure[channel].borrow();
+        let Some(cache) = cache.as_ref() else { return f64::NAN };
+        if (cache.key.basic && !Self::channel_basic_kind(kind))
+            || (cache.key.pairs && crate::framestats::needs_samples(kind))
+        {
+            return f64::NAN;
+        }
+        let index = ALL_MEAS.iter().position(|&entry| entry == kind);
+        index.and_then(|i| cache.readings.get(i).copied()).unwrap_or_else(|| self.meas_of(&cache.analysis, kind))
+    }
+
     /// The record the channels are measured on is a capture of the settings asked of the hardware now (ADR 0109): not
     /// while the hardware runs and that record is of settings left since (the stamp of its frame's samples is not
     /// `hw_stamp`, `Frame::capture_stamp`: a view read again in STOP has the stamp of the view, #1038), or of

@@ -176,7 +176,7 @@ impl<P: port::Port> Loop<P> {
                     self.config.current = Some((want.clone(), p));
                     self.config.configs += 1;
                     self.batch.la_fails = 0;
-                    // a configured ring: its next batch is read as after a change (`acq.frame0 = steady`)
+                    // a configured ring: its next batch is read as after a change (the checks of ADR 0118)
                     self.batch.stood = None;
                     // core offsets of the ADC mode (opt-in): once this configuration has stood for TRIM_HOLD; a new
                     // configuration replaces the wait

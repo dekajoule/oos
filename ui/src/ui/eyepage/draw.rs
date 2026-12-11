@@ -226,11 +226,7 @@ impl Ui {
                 }
             }
         }
-        if let Some(missing) = self
-            .eye_current_missing()
-            .filter(|_| !p.readings.is_empty() || p.missing.is_some())
-            .map(|missing| self.eye_missing_notice(missing))
-        {
+        if let Some(missing) = self.eye_current_missing().map(|missing| self.eye_missing_notice(missing)) {
             let caption = if p.readings.is_empty() { missing[0].clone() } else { format!("Held: {}", missing[0]) };
             let width = (f.sb.width(&caption).max(f.s.width(&missing[1])) + 8).min(r.w);
             let row = f.sb.size.max(f.s.size) + 4;

@@ -557,21 +557,42 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     batch of 23.6 a step. The frames are still acquired and counted left out (`Filtered`), and numbered as before. Not
     with the hardware average (its average sits on the play side), play-last, a frame header, the LA, or the mask and
     zone unit; batches of up to four frames are read whole for their edge checks.
-  - **Opt-in, `acq.frame0 = steady` in system.conf, off by default (ADR 0010).** Once the settings stand (the batch
-    before was read whole under the same stamp and settings, the frame count aside), a long batch is judged as a
-    short one (`hw::plan::judged_as`): frames 0 and 1 get the edge checks below and are kept where the edge is at the
-    trigger point, instead of being left out unseen. The first batch after a change of settings, a new stamp (a RUN
-    after a STOP) or a failed read keeps the rule above, and so does every batch whose trigger the check cannot judge
-    (another trigger type, AC or LF reject coupling), whose record is longer than the check decodes (100 k points
-    read), SINGLE, the hardware average and the mask or zone unit. `acq.read_lead` reads the whole batch while it is on.
-    The fork yottabytesolutions/oos (release v0.2.2) keeps frames 0 and 1 this way by default once its settings stand.
-    Reason: the two frames are most of what this tree leaves out a second, while the fork leaves out none (DHO924S,
-    2026-12-10, records left out a second / used a second, Display Auto): 65 / 707 at 4 ch 10 us/div, 56 / 388 at
-    1 ch 100 us/div, 85 / 4,530 at 4 ch 1 us/div with Peak, 110 / 14,400 at 1 ch 5 ns/div. Kept, they would be
-    some +9 %, +14 %, +2 % and +1 % used records (assumed from those counts, **not yet measured** with this code).
-    The risk is the one frame 1 has (below): a pre-trigger part of older memory behind an edge at the trigger point
-    passes the edge check, which is why a long batch leaves frame 1 out unseen without the switch (unit 2026-11-19).
-    How often that happens in a long batch whose settings stand is **not yet verified on hardware**.
+  - **Once the settings stand, frames 0 and 1 of a batch of up to 128 frames are checked, not left out unseen** (on by
+    default since 2026-12-10, ADR 0118, `hw::plan::STEADY_MOST`; `acq.frame0 = steady`, the opt-in of #1120, checks them
+    in a batch of any size, `acq.frame0 = drop` in none, the way back). Above 128 frames the two are under 1.6 % of a
+    batch and a longer batch reads as with `drop` (1 ch 5 and 50 ns/div, 2 ch 1 us/div: some 265 frames a batch on the
+    DHO924S, where repeated sessions scattered +-10 % with nothing to gain). Once the batch before was read whole under
+    the same stamp and settings (the frame count aside), with no configuration and no stop of an armed range since, a
+    long batch is judged as a short one (`hw::plan::judged_as`): frames 0 and 1 get the edge checks below and are kept
+    where the edge is at the trigger point. The first batch after a change of settings, a new stamp (a RUN after a
+    STOP), a configuration (also of the same settings: the self-calibration, a recovery), a stop of an armed range (a
+    job of the generator or of a measurement between two batches, a failed prearm) or a failed read keeps the rule
+    above, and so does every batch whose trigger the check cannot judge (another trigger type, AC or LF reject
+    coupling), whose record is longer than the check decodes (100 k points read), SINGLE, the hardware average and the
+    mask or zone unit. `acq.read_lead` acts only with `acq.frame0 = drop`, as the frames a batch records are known only
+    after its fill. The fork yottabytesolutions/oos (release v0.2.2) keeps frames 0 and 1 this way by default once its
+    settings stand.
+    **Verified on the unit** (DHO924S, 2026-12-10, RAM builds, perf configuration, Display Auto, the generator's 100 kHz
+    square on CH1; records used a second, three windows of 11 s each). The default (a build of 632a7ede0; the heads
+    after it change documentation, tests and comments only) against `acq.frame0 = drop` on the same build: 1 ch 100
+    us/div 442-445 against 388-389 (the fork's release 451), 4 ch 10 us/div 756-759 against 701-708 (887), 1 ch 10
+    us/div 1,561-1,571 against 1,524-1,530 (1,582), 4 ch 1 us/div 4,519-4,531 against 4,453-4,550; records left out a
+    second 0 against 45 to 84 in these views, late pictures 0 to 0.5 % either way. Views whose batches are longer than
+    128 frames leave out frames 0 and 1 of every batch as before (some 110 a second at 1 ch 5 ns/div). Stray frames: 60
+    s of infinite persistence each at 4 ch 10 us/div and 1 ch 100 us/div with the checks (builds of #1120, e533350d9 and
+    ba27d483a, `acq.frame0 = steady`): no frame left out by the checks, no trace off the edges of the signal's grid; a
+    100 kHz square cannot show the step of 2026-11-19, though. That set-up (1 kpts, 10 us/div, Normal, infinite
+    persistence): (a) the 1 kHz square of 0 to 3.3 V with the edge at 1.65 V, the checks on every batch (ba27d483a,
+    armed ahead, as a record of 1 kpts is not compressed), 6 minutes, 351,047 records; (b) the 1 kHz square of 2 Vpp
+    around 0 V with the edge rising at 0 V as on 2026-11-16 and 11-19, the default with `acq.prearm = off`, so armed
+    after the read as the compressed views are (the build of 632a7ede0), 6 minutes, 350,109 records; (c) the control of
+    (b) with `acq.frame0 = keep` (frame 0 unchecked), 3 minutes, 176,646 records. In all three no frame was left out by
+    the checks and the screen at the start, the middle and the end showed one clean step at the trigger point, nothing
+    at -38 us or elsewhere. The step of 2026-11-19 did not reproduce on this build, not even with `keep`: so these runs
+    show no stray trace with the checks, but not that the checks would catch one. The risk stays the one frames 0 and 1
+    have (above and below): frame 0 joined with older memory, and a pre-trigger part of older memory in frame 1 behind
+    an edge at the trigger point, pass the edge check. With other signals, depths and models that is **not yet verified
+    on hardware**.
 - **Frame 1**, the first trigger after the arm, now and then holds a piece of older memory.
   - Without frame 0, every frame found off the trigger was frame 1: 27 of 330,000 frames (about 12,700 batches). With
     the trigger point 60 us to the right (pre 125 instead of 500), it was 61 of 350,000.
