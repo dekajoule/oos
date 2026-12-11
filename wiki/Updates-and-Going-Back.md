@@ -83,6 +83,15 @@ dekajoule/oos (`provenance: release v...`) or not; a package that claims to be a
 `update.releases_only = on` in `/oos/system.conf` takes only releases
 ([release statement](https://github.com/dekajoule/oos/blob/main/docs/update.md#release-statement)).
 
+**Release candidates:** before a release, a release candidate (`v0.3.0-rc.1`) can come out on the
+[releases page](https://github.com/dekajoule/oos/releases), marked "Pre-release", for those who want to try the release
+before it is one. The [latest release](https://github.com/dekajoule/oos/releases/latest) is never a candidate unless the
+maintainer makes one latest on purpose. A candidate installs like a release and says `provenance: release v0.3.0-rc.1
+of dekajoule/oos`. The final release goes over it like any newer build. Going back from the final release to a
+candidate is going back to an older build: `oos-update install FILE --downgrade --execute` in a shell, or
+`oos-reinstall.txt` with the USB stick (below)
+([release candidates](https://github.com/dekajoule/oos/blob/main/docs/update.md#release-candidates)).
+
 ## Going back to stock
 
 Use the whole SD card in a reader; see

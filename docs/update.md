@@ -355,6 +355,54 @@ How the release job makes it (`draft-release` of `.github/workflows/image.yml`, 
 
 Not yet run: the first tag after this is the first release with a statement.
 
+## Release candidates
+
+A release is the tag `vX.Y.Z`; a release candidate of it is `vX.Y.Z-rc.N`, N from 1 (a SemVer pre-release,
+[ADR 0119](adr/system/0119-a-release-candidate-is-a-prerelease-and-a-release-becomes-latest-only-on-purpose.md)).
+`tools/release.py kind TAG` names the two. The first step of the release job, `tools/release.py tree TAG`, refuses
+any other tag, and a tree that cannot be that release, before anything is signed. A candidate is built, signed with the
+release statement (`release v0.3.0-rc.1`) and attested as a release, and drafted as a GitHub prerelease that is never
+latest.
+
+- The crates (`hal`, `dsp`, `ui`, `fpgad`) are at `X.Y.Z` for a final release. For a candidate they are at
+  `X.Y.Z-rc.N` or at `X.Y.Z`, so the version pull request may come before the first candidate, and the final release
+  may be tagged on the tree of its last one. The tag and the statement's `release` line say which candidate a package
+  is; the scope shows the crates' version as it is (`OOS 0.3.0` or `OOS 0.3.0-rc.1`).
+- `CHANGELOG.md` has no sections of candidates: `tools/changelog.py --release` takes only `X.Y.Z`. A candidate's notes
+  (`tools/release.py notes TAG`) are the section `## X.Y.Z` when the version pull request has written it, with the
+  changes still in `changelog.d/` added; without that section, the changes in `changelog.d/`. A candidate with no
+  change in either is refused (a tag on the wrong commit).
+
+GitHub's latest release, which `/releases/latest`, the wiki and the image build in CI (the kernel base, also in the
+weekly run) read, is never a draft or a prerelease: a candidate changes none of them. On the scope the update compares
+builds, not tags (`build ... is older than the installed ...`): the final release, built after its candidates, goes
+over them without a question, and a candidate after its final release is a downgrade (`--downgrade`, or the stick's
+`oos-reinstall.txt`). The release a scope runs is shown, not compared.
+
+After the job has drafted a release, the maintainer publishes it with `tools/release.py`, which only prints the
+`gh release edit` it would run until `--execute` is given, and changes nothing while a check fails:
+
+```sh
+tools/release.py status v0.3.0-rc.1               # draft, prerelease, latest; SHA256SUMS, the sources, the notes
+tools/release.py publish v0.3.0-rc.1 --execute    # a candidate: published as a prerelease, --latest=false
+tools/release.py publish v0.3.0 --latest --execute   # a final release, latest; without --latest it is not
+tools/release.py latest v0.2.3 --execute          # back to an older final release as latest
+tools/release.py latest v0.3.0-rc.2 --execute     # a candidate as latest, on purpose: it stops being a prerelease
+tools/release.py public v0.3.0                    # the .GEL downloaded without a login against SHA256SUMS
+```
+
+Every edit sets latest explicitly (`--latest` or `--latest=false`), so GitHub's own choice by date and version never
+decides. `latest` on a candidate warns first that `/releases/latest`, the wiki's install pages and the kernel source of
+CI then point to it. Before `publish`, the source files the release carries are added as before
+(`tools/release-sources.sh check`), and the draft's line "Still to add before this draft is published" goes from
+the notes. `publish` and `latest` check both again, and that `SHA256SUMS` lists every file with the SHA-256 GitHub
+reports. A candidate made latest stays a normal release, also after the final one. Announce a release only after
+`public` passed. `gh` acts with the maintainer's login, or as the App:
+`tools/as-agent.sh tools/release.py publish ... --execute`.
+
+Host-tested (`tools/tests/test_release_steps.py`, the order of builds in `hal/src/update/tests.rs`); no candidate has
+been tagged yet.
+
 ## Use
 
 Build (host): `boot/build-dev-image.sh` writes `boot/out/oos-dev.img` and, when the key exists,
