@@ -39,7 +39,7 @@ The keys on 2026-11-15, as read by the code (`crate::sysconf::flag` and `setting
 | `xdma.msi = on` | DMA completion by MSI instead of polling in a cold start of `oos-fpgad` (`docs/protocols/fpga-boot.md`) | off by default; verified on a DHO804 only, the DHO924S cold-start check is pending (added 2026-12-08) |
 | `pacing.clock = timer` | the frame loop on its 30 Hz timer instead of every third vblank of the panel (`ui/src/pacing.rs`) | flip on by default since it was verified on the unit 2026-11-25 (panel 97.4 Hz, 32.5 pictures/s, no fallback); `timer` is the way back |
 | `trig.hw_status = off` | trigger status read from the FPGA | on by default since it was verified on the unit 2026-11-13 |
-| `meas.deep_raw = off` | mean-type measurements from raw deep reads | on by default since it was verified on the unit 2026-11-15 |
+| `meas.deep_raw = off` | measurements the min/max pairs do not keep (mean-type and timing ones; `framestats::pairs_keep`) from raw deep reads | on by default since it was verified on the unit 2026-11-15 |
 
 A verified key keeps its `off` for a while as the way back; it is removed with the old path.
 

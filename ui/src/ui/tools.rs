@@ -244,9 +244,14 @@ impl Ui {
                 let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
                 if crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown) {
                     // before the first raw record Max, Min and Pk-pk still come from the pairs; what the pairs do not
-                    // keep (`framestats::pairs_keep`) never does
+                    // keep (`framestats::pairs_keep`) never does: neither from the pairs shown nor as a held value the
+                    // pairs gave (`meas_bg.env`: measured on pairs before the hold began, a Frequency row added to a
+                    // Pk-pk row of a deep record)
                     let held = self.ana_get(channel, k);
-                    if held.is_finite() || !crate::framestats::pairs_keep(k) {
+                    if !crate::framestats::pairs_keep(k) {
+                        return if self.meas_bg.env[channel] { f64::NAN } else { held };
+                    }
+                    if held.is_finite() {
                         return held;
                     }
                 }

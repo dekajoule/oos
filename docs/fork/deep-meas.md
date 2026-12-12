@@ -14,7 +14,11 @@ a record leave out what pairs cannot give: Mean, RMS, AC RMS, Std dev, Area and 
 
 - The UI publishes `Shared::deep_raw` (`deepmeas::want`): on, Normal acquisition, and a shown measurement, the
   software DVM, the Spectrum or a Math FFT that reads a channel (also through earlier math channels,
-  `Model::math_reads_channel`) needs samples. `every` in Single. Between the raw records a
+  `Model::math_reads_channel`) needs samples. A shown measurement needs them when the pairs do not keep it
+  (`framestats::pairs_keep`: everything but Max, Min, Pk-pk and the times of the maximum and minimum, `TVmax` and
+  `TVmin`), so the timing ones (Frequency, Period, duty, widths, edges) ask for the raw window as the mean-type ones
+  do: a Frequency row alone on a 10 M record had no value (a DHO924S, 2026-12-09). Without the raw window those read
+  no value on a deep record's pairs, and a held value the pairs gave (`meas_bg.env`) is no value either. `every` in Single. Between the raw records a
   Math FFT that reads a channel keeps its last spectrum (`Ui::math_record`, `fft_held`), as the measurements keep
   their last values; an FFT of a reference does not wait for them.
 - After a compressed deep batch (`deep_raw_settings`: compression on, no window, record above 1 M, Normal, no LA) the

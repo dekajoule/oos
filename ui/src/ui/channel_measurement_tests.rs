@@ -604,3 +604,27 @@ fn a_frequency_row_asks_for_raw_deep_reads_and_deep_pairs_give_no_frequency() {
     assert!((ui.meas(0, Meas::Vpp) - 1.0).abs() < 1e-3, "Pk-pk of the pairs: {}", ui.meas(0, Meas::Vpp));
     crate::deepmeas::force(None);
 }
+
+/// Break it catches (review of #1089): a deep record measured on its pairs (a Pk-pk row alone asks for no raw window),
+/// then a Frequency row added: the raw reads start and the pair record is held, and the frequency the pairs gave
+/// (`meas_bg.env`) was shown as the held value until the first raw window. What the pairs do not keep is no value until
+/// a raw record is measured.
+#[test]
+fn a_held_value_the_pairs_gave_is_no_value_for_what_pairs_do_not_keep() {
+    crate::deepmeas::force(Some(true));
+    let (mut ui, _shared, frame) = compressed_session(vec![(Meas::Vpp, WaveId::Ch(0))]);
+    ui.meas_bg.worker = None;
+    let f = Arc::new(frame(1, true, 10_000_000));
+    let span = f.ch[0].len() as f64 * f.dt;
+    ui.last[0] = Some(crate::wave::to_record(&f, &ui.m, 3600, span, -span / 2.0));
+    let rec = ui.last[0].clone().unwrap();
+    ui.measure_rec(&rec);
+    assert!(ui.meas_bg.env[0], "measured on the pairs");
+    assert!(ui.measured.ch[0].get(Meas::Freq).is_finite(), "the pairs gave a frequency");
+    // a Frequency row: raw reads are asked for, the pair record is held
+    ui.m.meas.push((Meas::Freq, WaveId::Ch(0)));
+    assert!(crate::deepmeas::hold(&ui.m, ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame)));
+    assert!(ui.meas(0, Meas::Freq).is_nan(), "the pairs' frequency shown: {}", ui.meas(0, Meas::Freq));
+    assert!((ui.meas(0, Meas::Vpp) - 1.0).abs() < 1e-3, "Pk-pk of the pairs stays: {}", ui.meas(0, Meas::Vpp));
+    crate::deepmeas::force(None);
+}
