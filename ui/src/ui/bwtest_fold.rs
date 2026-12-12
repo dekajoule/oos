@@ -342,7 +342,11 @@ impl Ui {
         let shown = self.last[0].as_ref()?;
         let frame = shown.raw.as_ref().map(|r| &*r.frame);
         if crate::deepmeas::hold(&self.m, frame) || crate::compress::hold(&self.m, frame) {
-            return self.azr.bw_raw.as_ref().filter(|r| r.raw.as_ref().is_some_and(|r| r.frame.stamp == self.m.hw_stamp));
+            return self
+                .azr
+                .bw_raw
+                .as_ref()
+                .filter(|r| r.raw.as_ref().is_some_and(|r| r.frame.stamp == self.m.hw_stamp));
         }
         Some(shown)
     }

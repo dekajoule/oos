@@ -1207,7 +1207,9 @@ impl Ui {
                         && n > CHECKED_POINTS_MAX as usize
                         && n <= MAX_DEPTH as usize
                 };
-                let raw = |r: &&Record| r.raw.as_ref().is_some_and(|r| !r.frame.envelope && (was_held || live(r.frame.acq.1)));
+                let raw = |r: &&Record| {
+                    r.raw.as_ref().is_some_and(|r| !r.frame.envelope && (was_held || live(r.frame.acq.1)))
+                };
                 if let Some(r) = self.last[0].as_ref().filter(raw) {
                     self.azr.bw_raw = Some(r.clone());
                 }
