@@ -184,7 +184,11 @@ The bandwidth test measures the whole record of its source in the background, at
 does not slow the screen down. While the result of a newer record is computed or waits, the page shows the last one
 with `updating` beside its title; after STOP or a Single the last record is measured too. In STOP, changing the time
 base or delay keeps measuring the same retained raw capture with its original timing as long as replay remains
-eligible. Changing the test's bins or hint requests a new measurement. Retention ends on RUN, clearing the capture,
+eligible. Changing the test's bins or hint requests a new measurement. **Bins / period** sets how finely one period
+is pictured: the picture step is the period divided by the bins, and it must be under a third of the edge's rise
+time. 250 to 5000 bins suit a fast repetition; a slow one needs the larger choices, 10000, 20000 or 50000 (a 71 kHz
+pulse with a 1 ns edge: 5000 bins give 2.8 ns steps, too coarse, 50000 give 0.28 ns). The record needs more points
+than bins, 1 M or more for 50000. Retention ends on RUN, clearing the capture,
 a roll or scan time base, switching on the logic analyser, segmented recording, or showing a history record.
 Bandwidth then measures the record shown. Over SCPI, `:BANDwidth:ITEM?` measures a record of more than 65536 points
 in the same background, page open or not, and answers within 3 s (set your client's timeout above that).

@@ -32,7 +32,8 @@ pub struct Measurement {
 /// Measure a periodic step with 4 to `MAX_BINS` bins. A positive hint selects the nearest unaliased frequency.
 /// Returns `Ok(None)` when there is no valid response, or `Err(Cancelled)` when `is_cancelled` returns true.
 /// The callback runs before input, between stages and at least once per 4096 acquisition sample visits.
-/// Each FFT is indivisible, with at most 524288 complex entries for the seed and 32768 for the step.
+/// Each FFT is indivisible, with at most 524288 complex entries for the seed and 262144 for the step (`MAX_BINS`:
+/// 50000 bins give a half picture of 24999 differences, padded eightfold to the next power of two).
 pub fn measure(
     v: &[f32],
     dt: f64,
