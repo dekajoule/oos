@@ -524,7 +524,9 @@ fn a_value_kept_while_computing_keeps_the_stamp_of_its_capture() {
 /// A running hardware session, CH1 alone at 10 us/div with `meas` shown and the background measurement worker on,
 /// and a frame of CH1 for it: raw (a square of 40 samples a period) or the min/max pairs of the live compression (a
 /// square of 400 points a period, a frequency the signal does not have), `acq` points deep.
-fn compressed_session(meas: Vec<(Meas, WaveId)>) -> (Ui, crate::board::HwShared, impl Fn(u64, bool, usize) -> crate::board::Frame) {
+fn compressed_session(
+    meas: Vec<(Meas, WaveId)>,
+) -> (Ui, crate::board::HwShared, impl Fn(u64, bool, usize) -> crate::board::Frame) {
     let shared: crate::board::HwShared = Default::default();
     let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
     ui.m.run = RunState::Run;
