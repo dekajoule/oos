@@ -61,7 +61,12 @@ impl Projection {
     /// `whole::dots_walk` in `fastdraw`) still compute their own ceiling, as does `fastdraw::spans` on decoded volts.
     #[inline]
     pub fn column_edge(&self, column: usize, count: usize) -> usize {
-        ((self.ti + (column as f64 - self.x0) / self.x_per_sample).ceil() as usize).min(count)
+        (self.sample_edge(column).ceil() as usize).min(count)
+    }
+
+    #[inline]
+    fn sample_edge(&self, column: usize) -> f64 {
+        self.ti + (column as f64 - self.x0) / self.x_per_sample
     }
 
     /// The columns of `band` (global) a record of `count` samples reaches: from the floor of its first sample's
@@ -154,18 +159,10 @@ pub fn band_spans(
     out: &mut Spans,
 ) -> bool {
     out.clear();
-    let Codes { words, stride, lane } = codes;
-    if lane >= stride
-        || !(1..=i16::MAX as usize + 1).contains(&height)
-        || !m.ti.is_finite()
-        || !m.x0.is_finite()
-        || !m.x_per_sample.is_finite()
-        || m.x_per_sample <= 0.0
-        || !m.y_per_volt.is_finite()
-        || !m.y0.is_finite()
-    {
+    if !valid_spans(codes, m, height) {
         return false;
     }
+    let Codes { words, stride, lane } = codes;
 
     let count = words.len().saturating_sub(lane).div_ceil(stride);
     if count == 0 || band.is_empty() {
@@ -217,14 +214,144 @@ pub fn band_spans(
         previous = Some(last);
         a = b;
 
-        // Keep the voltage and row projections separate so each rounds as it does in the renderer.
-        let (ya, yb) = (mn * m.y_per_volt + m.y0, mx * m.y_per_volt + m.y0);
-        let r0 = (ya.min(yb).round() as i32).max(0);
-        let r1 = (ya.max(yb).round() as i32).min(height as i32 - 1);
-        out.rows.push(if r0 <= r1 { (r0 as i16, r1 as i16) } else { EMPTY });
+        out.rows.push(project_rows(m, height, mn, mx));
     }
     out.first_column = c0;
     true
+}
+
+fn valid_spans(codes: Codes<'_>, m: Projection, height: usize) -> bool {
+    codes.lane < codes.stride
+        && (1..=i16::MAX as usize + 1).contains(&height)
+        && m.ti.is_finite()
+        && m.x0.is_finite()
+        && m.x_per_sample.is_finite()
+        && m.x_per_sample > 0.0
+        && m.y_per_volt.is_finite()
+        && m.y0.is_finite()
+}
+
+fn project_rows(m: Projection, height: usize, mn: f32, mx: f32) -> (i16, i16) {
+    // Keep voltage conversion and row projection separate to match renderer rounding.
+    let (ya, yb) = (mn * m.y_per_volt + m.y0, mx * m.y_per_volt + m.y0);
+    let r0 = (ya.min(yb).round() as i32).max(0);
+    let r1 = (ya.max(yb).round() as i32).min(height as i32 - 1);
+    if r0 <= r1 {
+        (r0 as i16, r1 as i16)
+    } else {
+        EMPTY
+    }
+}
+
+/// Horizontal grouping of a native peak record.
+#[derive(Clone, Copy, Debug)]
+pub enum PeakGeometry {
+    /// Two extrema from one block, in either order. The second point is the nominal centre.
+    Pairs,
+    /// Alternating extrema from successive blocks, each at its own sample position.
+    Alternating,
+}
+
+/// Target geometry and draw mode for a peak deposit.
+#[derive(Clone, Debug)]
+pub struct PeakBand {
+    pub columns: Range<usize>,
+    pub height: usize,
+    pub dots: bool,
+}
+
+/// Compute peak deposit rows over a global column band. Returns the global column of the first row span.
+/// The projection is in lane points, with the origin relative to the input window. A final unpaired
+/// point still belongs to its nominal pair centre. Empty columns use the same sentinel as [Spans].
+/// With lines, extend disjoint spans to the nearest end of the preceding group's range.
+/// The voltage mapping must be finite and monotone, in either direction. On invalid input or allocation
+/// failure, return `None` with empty rows. Empty or fully clipped records return `Some(0)`.
+///
+/// Reads two bytes per visible lane point and at most four more per occupied column for the line join.
+/// Interleaving spaces lane points by `2 * stride` bytes. Each reached column uses four reusable row bytes.
+/// No decoded voltage buffer is needed.
+pub fn peak_band_spans(
+    codes: Codes<'_>,
+    m: Projection,
+    target: PeakBand,
+    geometry: PeakGeometry,
+    volts: impl Fn(u16) -> f32,
+    rows: &mut Vec<(i16, i16)>,
+) -> Option<usize> {
+    rows.clear();
+    let PeakBand { columns: band, height, dots } = target;
+    if !valid_spans(codes, m, height) {
+        return None;
+    }
+    let Codes { words, stride, lane } = codes;
+    let count = words.len().saturating_sub(lane).div_ceil(stride);
+    let step = match geometry {
+        PeakGeometry::Pairs => 2,
+        PeakGeometry::Alternating => 1,
+    };
+    let centre = step / 2;
+    let groups = count.div_ceil(step);
+    let column = |i| (((i * step + centre) as f64 - m.ti) * m.x_per_sample + m.x0).floor();
+    let boundary = |c: usize| {
+        // Forward projection owns points. An inverse edge can round across a point at an exact boundary.
+        let (mut lo, mut hi) = (0, groups);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if column(mid) < c as f64 {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    };
+    if band.is_empty() || groups == 0 {
+        return Some(0);
+    }
+    if !column(0).is_finite() || !column(groups - 1).is_finite() {
+        return None;
+    }
+    let (mut first, past) = (boundary(band.start), boundary(band.end));
+    if first == past {
+        return Some(0);
+    }
+    let first_column = column(first) as usize;
+    let reached = column(past - 1) as usize - first_column + 1;
+    rows.try_reserve_exact(reached).ok()?;
+    rows.resize(reached, EMPTY);
+    let range = |a: usize, b: usize| {
+        let (lo, hi) = word_extremes(words, stride, lane, a * step, (b * step).min(count));
+        let (x, y) = (volts(lo), volts(hi));
+        (x.is_finite() && y.is_finite()).then(|| (x.min(y), x.max(y)))
+    };
+    let result = (|| {
+        while first < past {
+            let c = column(first) as usize;
+            let mut end = first + 1;
+            while end < past && column(end) as usize == c {
+                end += 1;
+            }
+            let (mut mn, mut mx) = range(first, end)?;
+            if !dots {
+                // Keep the decoded renderer's inverse join even where it differs from ownership.
+                let previous = (((m.sample_edge(c) - centre as f64) / step as f64).ceil() as usize)
+                    .checked_sub(1)
+                    .filter(|&i| i < groups);
+                if let Some(i) = previous {
+                    let (lo, hi) = range(i, i + 1)?;
+                    mn = mn.min(hi);
+                    mx = mx.max(lo);
+                }
+            }
+            rows[c - first_column] = project_rows(m, height, mn, mx);
+            first = end;
+        }
+        Some(first_column)
+    })();
+    if result.is_none() {
+        rows.clear();
+    }
+    result
 }
 
 #[cfg(test)]
