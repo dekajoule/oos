@@ -5,6 +5,7 @@
 //! type is I2C: a clock and a data line. Each line is a channel or a reference slot, with its own threshold.
 //! Decoded words are drawn in hex. The read/write bit can be part of the address byte or left out of it.
 
+use super::reference_decode::{channel_alternates, native_of};
 use super::worker::Worker;
 use super::{Canvas, Item, Kind, MenuId, Rect, Ui, BG, DARK_TEXT, GREEN, HDIV, LINE, NCH, NREF, RED, TEXT};
 use crate::gfx::{mix, rgb, scale, Rgb};
@@ -16,6 +17,8 @@ use oos_dsp::decode::{i2c_at, Kind as DecKind, Packet};
 const BUS: Rgb = rgb(0xc4, 0x8a, 0x2a);
 /// The fill of a packet with an error: a dark red, so the white text on it stays readable.
 const BUS_ERR_FILL: Rgb = rgb(0x70, 0x18, 0x18);
+const BACKGROUND_POINTS: usize = 262_144;
+const MAX_ALIGNED_POINTS: usize = 2_000_000;
 
 /// One cached display window and at most one in-flight decode. Exact full-record
 /// decode/trigger results use reference_decode, independently of this plot limit.
@@ -268,12 +271,10 @@ impl Ui {
                     return None;
                 }
                 let rec = self.last[0].as_ref()?;
-                let (v, dt, t0, pairs) = if let Some(raw) =
-                    rec.raw.as_ref().filter(|raw| !raw.frame.envelope && raw.frame.ch[c].len() >= 2)
-                {
-                    (&raw.frame.ch[c][..], raw.frame.dt, raw.t0 - raw.i0 as f64 * raw.frame.dt, false)
+                let (v, dt, t0) = if let Some(raw) = native_of(rec, c) {
+                    (&raw.frame.ch[c][..], raw.frame.dt, raw.t0 - raw.i0 as f64 * raw.frame.dt)
                 } else {
-                    (&rec.ch[c][..], rec.dt, rec.t0, rec.alternates())
+                    (&rec.ch[c][..], rec.dt, rec.t0)
                 };
                 if v.len() < 2 || !dt.is_finite() || dt <= 0.0 {
                     return None;
@@ -282,7 +283,7 @@ impl Ui {
                     t0: self.source_time_origin(id, t0),
                     dt,
                     v,
-                    pairs,
+                    pairs: channel_alternates(rec, c),
                     thr,
                     hyst: (0.1 * self.m.ch[c].volts_per_div()).max(1e-6),
                 })
@@ -356,14 +357,9 @@ impl Ui {
         let (Some(sd), Some(sc)) = (cut(data.t0, data.dt, data.v, lo, hi), cut(clk.t0, clk.dt, clk.v, lo, hi)) else {
             return Vec::new();
         };
-        let background = sd.2.len().max(sc.2.len()) > 262_144;
-        // the means are taken of the window only, on the line's own grid, before the lines are aligned
-        let (md, mc) = (data.pairs.then(|| pair_means(sd.2)), clk.pairs.then(|| pair_means(sc.2)));
-        let sd = (sd.0, sd.1, md.as_deref().unwrap_or(sd.2));
-        let sc = (sc.0, sc.1, mc.as_deref().unwrap_or(sc.2));
-        // Alignment is display-bounded to2M points. It does not replace the exact
-        // native interval used by the decoder table, Search or software trigger.
-        let Some((sda, scl, t0, dt)) = align(sd, sc) else {
+        let background = sd.2.len().max(sc.2.len()) > BACKGROUND_POINTS;
+        // Bound the display grid before converting pairs on either source grid.
+        let Some((sda, scl, t0, dt)) = align(sd, sc, data.pairs, clk.pairs) else {
             return Vec::new();
         };
         let job =
@@ -422,17 +418,24 @@ fn cut(t0: f64, dt: f64, v: &[f32], lo: f64, hi: f64) -> Option<(f64, f64, &[f32
     Some((t0 + i0 as f64 * dt, dt, &v[i0..i1]))
 }
 
-fn align(a: (f64, f64, &[f32]), b: (f64, f64, &[f32])) -> Option<(Vec<f32>, Vec<f32>, f64, f64)> {
+fn align(
+    a: (f64, f64, &[f32]),
+    b: (f64, f64, &[f32]),
+    a_pairs: bool,
+    b_pairs: bool,
+) -> Option<(Vec<f32>, Vec<f32>, f64, f64)> {
     let (at0, adt, av) = a;
     let (bt0, bdt, bv) = b;
     if av.len() < 2 || bv.len() < 2 || !(adt > 0.0) || !(bdt > 0.0) {
         return None;
     }
-    const MAX_N: usize = 2_000_000;
-    let same =
-        av.len() <= MAX_N && (at0 - bt0).abs() <= adt * 1e-6 && (adt - bdt).abs() <= adt * 1e-6 && av.len() == bv.len();
+    let same = av.len() <= MAX_ALIGNED_POINTS
+        && (at0 - bt0).abs() <= adt * 1e-6
+        && (adt - bdt).abs() <= adt * 1e-6
+        && av.len() == bv.len();
     if same {
-        return Some((av.to_vec(), bv.to_vec(), at0, adt));
+        let read = |v: &[f32], pairs| if pairs { pair_means(v) } else { v.to_vec() };
+        return Some((read(av, a_pairs), read(bv, b_pairs), at0, adt));
     }
     let t0 = at0.max(bt0);
     let t1 = (at0 + (av.len() - 1) as f64 * adt).min(bt0 + (bv.len() - 1) as f64 * bdt);
@@ -441,29 +444,37 @@ fn align(a: (f64, f64, &[f32]), b: (f64, f64, &[f32])) -> Option<(Vec<f32>, Vec<
     }
     let mut dt = adt.min(bdt);
     let mut n = ((t1 - t0) / dt).floor() as usize + 1;
-    if n > MAX_N {
-        n = MAX_N;
+    if n > MAX_ALIGNED_POINTS {
+        n = MAX_ALIGNED_POINTS;
         dt = (t1 - t0) / (n.saturating_sub(1).max(1) as f64);
     }
     if n < 8 {
         return None;
     }
-    let mut sa = Vec::with_capacity(n);
-    let mut sb = Vec::with_capacity(n);
-    for i in 0..n {
-        let t = t0 + i as f64 * dt;
-        sa.push(nearest(at0, adt, av, t));
-        sb.push(nearest(bt0, bdt, bv, t));
-    }
-    Some((sa, sb, t0, dt))
+    let read = |src, pairs| {
+        if pairs {
+            resample::<true>(src, t0, dt, n)
+        } else {
+            resample::<false>(src, t0, dt, n)
+        }
+    };
+    Some((read(a, a_pairs), read(b, b_pairs), t0, dt))
 }
 
-fn nearest(t0: f64, dt: f64, v: &[f32], t: f64) -> f32 {
-    if v.is_empty() || !(dt > 0.0) {
-        return 0.0;
-    }
-    let i = ((t - t0) / dt).round().clamp(0.0, (v.len() - 1) as f64) as usize;
-    v[i]
+fn resample<const PAIRS: bool>((t0, dt, v): (f64, f64, &[f32]), start: f64, step: f64, n: usize) -> Vec<f32> {
+    let last = v.len() - 1;
+    (0..n)
+        .map(|k| {
+            let t = start + k as f64 * step;
+            let i = ((t - t0) / dt).round().clamp(0.0, last as f64) as usize;
+            // Mean on the source grid, as in pair_means. Aligning the two neighbours separately would change it.
+            if PAIRS {
+                (v[i] + v[(i + 1).min(last)]) / 2.0
+            } else {
+                v[i]
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -676,19 +687,20 @@ mod tests {
         assert_eq!(bus_label("0123456789EXTRA"), "0123456789");
     }
 
+    fn minmax(v: &[f32]) -> Vec<f32> {
+        (0..v.len())
+            .flat_map(|i| {
+                let (a, b) = (v[i], v[(i + 1).min(v.len() - 1)]);
+                [a.min(b), a.max(b)]
+            })
+            .collect()
+    }
+
     /// The points of a record that alternates are minimum and maximum in turn: the trace reads their means, as the
     /// decoder table does, and a record without pairs is read as it is.
     #[test]
     fn a_record_that_alternates_is_read_by_the_means_of_neighbours() {
         let (scl, sda, dt) = xfer();
-        let minmax = |v: &[f32]| -> Vec<f32> {
-            (0..v.len())
-                .flat_map(|i| {
-                    let (a, b) = (v[i], v[(i + 1).min(v.len() - 1)]);
-                    [a.min(b), a.max(b)]
-                })
-                .collect()
-        };
         let mut u = ui();
         put_channels(&mut u, scl.clone(), sda.clone(), dt);
         let plain = u.bus_words();
@@ -701,6 +713,40 @@ mod tests {
             (rec.peak, rec.pairs) = (peak, pairs);
             assert_eq!(u.bus_words(), plain, "peak {peak} pairs {pairs}");
         }
+    }
+
+    #[test]
+    fn native_peak_trace_reads_the_means_of_neighbours() {
+        let (scl, sda, dt) = xfer();
+        let mut u = ui();
+        put_channels(&mut u, vec![3.3; 3], vec![3.3; 3], 200e-6);
+        let frame = std::sync::Arc::new(crate::board::Frame {
+            dt: dt / 2.0,
+            ch: [minmax(&scl), minmax(&sda), Vec::new(), Vec::new()],
+            ..Default::default()
+        });
+        let rec = u.last[0].as_mut().unwrap();
+        rec.peak = true;
+        rec.raw = Some(crate::wave::Raw { i0: 0, i1: frame.ch[0].len(), t0: 0.0, frame, conditioned: true });
+        u.m.bus.clk_thr = 1.0;
+        u.m.bus.data_thr = 1.0;
+        assert_eq!(u.bus_words(), ["50", "00", "12", "50", "AB", "CD"]);
+    }
+
+    #[test]
+    fn large_paired_windows_align_only_the_display_points() {
+        use super::{align, pair_means, MAX_ALIGNED_POINTS};
+
+        let paired: Vec<f32> = (0..MAX_ALIGNED_POINTS + 11).map(|i| (i % 7) as f32).collect();
+        let plain = vec![3.3; paired.len() + 1];
+        let (data, clock, t0, dt) = align((0.0, 1.0, &paired), (0.0, 1.0, &plain), true, false).unwrap();
+        assert_eq!(data.len(), MAX_ALIGNED_POINTS);
+        assert_eq!(clock.len(), MAX_ALIGNED_POINTS);
+        assert_eq!(t0, 0.0);
+        assert_eq!((t0 + (data.len() - 1) as f64 * dt).round(), (paired.len() - 1) as f64);
+        let means = pair_means(&paired);
+        assert!(data.iter().enumerate().all(|(i, v)| *v == means[(i as f64 * dt).round() as usize]));
+        assert!(clock.iter().all(|&v| v == 3.3));
     }
 
     fn count(cv: &Canvas, c: Rgb) -> usize {
