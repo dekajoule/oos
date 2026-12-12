@@ -453,6 +453,40 @@ fn an_incomplete_write_is_rolled_back_and_a_failed_settlement_keeps_the_mark() {
     assert_eq!(&f.magic(), b"KRNL");
 }
 
+/// A successor that stages a new handoff while the receiver settles a failed install waits for the update lock until
+/// the settlement and its refusal are both done, so the refusal never clears the successor's handoff. The successor
+/// starts at the injected boundary `open`, inside the settlement, and blocks on the lock there.
+#[test]
+fn a_handoff_staged_during_the_settlement_survives_it() {
+    let f = ready("slot-settle-successor");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut card = f.card();
+    card.cut = Some(Region::Recovery);
+    let e = slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
+    let path = f.state();
+    let mut successor = None;
+    let m = slot::settle_failed_install(&path, "build", &e, || {
+        assert!(try_lock(&path).unwrap().is_none(), "the settlement holds the update lock");
+        let p = path.clone();
+        successor = Some(std::thread::spawn(move || {
+            let _held = lock(&p).unwrap();
+            let mut st = State::load(&p).unwrap();
+            st.kexec = Some("successor".into());
+            st.staged = Some(Entry { build: "successor".into(), sha256: [2; 32], len: 1000, release: None });
+            st.save(&p).unwrap();
+        }));
+        Ok(f.card())
+    });
+    successor.expect("the card was opened").join().unwrap();
+    assert!(m.contains("power cut") && !m.contains("FAILED"), "{m}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
+    let st = f.st();
+    assert_eq!(st.kexec.as_deref(), Some("successor"), "the successor's handoff survives");
+    assert_eq!(st.staged.map(|s| s.build).as_deref(), Some("successor"));
+    assert!(st.trial.is_none());
+}
+
 // Break it catches: a state that cannot be read taken for an unrestored recovery. `oos-update boot` then returned
 // before counting the start, and a build on trial was never counted or rolled back.
 #[test]

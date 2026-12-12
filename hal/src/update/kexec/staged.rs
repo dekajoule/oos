@@ -3,8 +3,8 @@
 
 //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
 
-use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg, rollback_locked};
-use crate::update::{Card, Entry, InstallOpt, Report, State};
+use crate::update::{card::Region, check_image, hash, install_locked, io, kexec_refused, lock, pkg, rollback_locked};
+use crate::update::{Card, Entry, InstallOpt, Lock, Report, State};
 use std::path::Path;
 
 pub const LINE: (&str, &str) = ("handoff", "slot-v1");
@@ -156,8 +156,13 @@ pub struct Failed {
 /// image through `arm_checked`. If rollback rewrites recovery, it selects stock before the write and can arm the
 /// previous image after verified read-back.
 pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
+    let held = lock(path).map_err(|why| Failed { pending: false, why })?;
+    reconcile_locked(&held, path, open)
+}
+
+/// `reconcile` under a lock the caller holds, so a refusal can follow before any other updater runs.
+fn reconcile_locked(_held: &Lock, path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
     let before = |why: String| Failed { pending: false, why };
-    let _lock = lock(path).map_err(before)?;
     let st = State::load(path).map_err(io("reading the update state")).map_err(before)?;
     let pending = st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build));
     let Some(cur) = pending else { return Ok(Report::default()) };
@@ -165,28 +170,32 @@ pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Re
 }
 
 /// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about an install that returned an error:
-/// `reconcile` decides from the card, not from the error text. A complete recovery
-/// stays, an incomplete write goes back to the previous build, nothing pending leaves the card alone. The pending mark
-/// is cleared (`kexec_clear`) only when that settled; when `reconcile` failed the mark stays, so the next OOS start
-/// tries again. `open` gives the card, opened only when an install is pending.
+/// `reconcile` decides from the card, not from the error text. A complete recovery stays, an incomplete write goes back
+/// to the previous build, nothing pending leaves the card alone. The handoff is refused (`kexec_refused`) only when that
+/// settled; when `reconcile` failed the mark stays, so the next OOS start tries again. Settlement and refusal run under
+/// one update lock: an updater that stages a new handoff waits until both are done, and its handoff is never cleared
+/// here. `open` gives the card, opened only when an install is pending.
 pub fn settle_failed_install(
     path: &Path,
     short: &str,
     error: &str,
     open: impl FnOnce() -> Result<Card, String>,
 ) -> String {
-    let (back, settled) = match reconcile(path, open) {
-        Ok(r) if r.lines.is_empty() => {
-            ("the next power-on starts the previous build (or stock in one-shot mode)".to_string(), true)
-        }
-        Ok(r) => (r.lines.join("; "), true),
-        Err(f) => (format!("settling it FAILED ({}): the next OOS start tries again", f.why), false),
+    let head = format!("Update {} ran when started by kexec, but its install failed: {}", short, error);
+    let held = match lock(path) {
+        Ok(l) => l,
+        Err(why) => return format!("{}; settling it FAILED ({}): the next OOS start tries again", head, why),
     };
-    let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, error, back);
-    if settled {
-        let _ = crate::update::kexec_clear(path, &m);
+    let back = match reconcile_locked(&held, path, open) {
+        Ok(r) if r.lines.is_empty() => "the next power-on starts the previous build (or stock in one-shot mode)".into(),
+        Ok(r) => r.lines.join("; "),
+        Err(f) => return format!("{}; settling it FAILED ({}): the next OOS start tries again", head, f.why),
+    };
+    let m = format!("{}; {}", head, back);
+    match kexec_refused(&held, path, &m) {
+        Ok(()) => m,
+        Err(why) => format!("{}; clearing the handoff FAILED ({})", m, why),
     }
-    m
 }
 
 /// `reconcile` with the install `cur` pending: the card checked, recovery kept or rolled back, the mark cleared.
