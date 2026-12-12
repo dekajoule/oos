@@ -1195,9 +1195,20 @@ impl Ui {
             let p0 = std::time::Instant::now();
             // the last raw record while pair records are held, which the bandwidth query folds instead of the pairs
             // shown (`bw_channel_record`): a deep record's raw window taken by this step, or a raw record of the live
-            // compression shown after a pair record (copied only then: not every record of a view without pairs)
-            if std::mem::replace(&mut self.azr.bw_pairs_held, hold) && !hold {
-                if let Some(r) = self.last[0].as_ref().filter(|r| r.raw.as_ref().is_some_and(|r| !r.frame.envelope)) {
+            // compression shown, after a pair record or of a view it compresses (more than `CHECKED_POINTS_MAX`, at
+            // most `MAX_DEPTH` points): also the first raw record of a RUN, before any pair record. Not every record of
+            // a view without pairs is copied
+            let was_held = std::mem::replace(&mut self.azr.bw_pairs_held, hold);
+            if !hold {
+                use crate::board::policy::compress::{CHECKED_POINTS_MAX, MAX_DEPTH};
+                let live = |n: usize| {
+                    crate::board::policy::compress::enabled()
+                        && self.m.run == RunState::Run
+                        && n > CHECKED_POINTS_MAX as usize
+                        && n <= MAX_DEPTH as usize
+                };
+                let raw = |r: &&Record| r.raw.as_ref().is_some_and(|r| !r.frame.envelope && (was_held || live(r.frame.acq.1)));
+                if let Some(r) = self.last[0].as_ref().filter(raw) {
                     self.azr.bw_raw = Some(r.clone());
                 }
             }

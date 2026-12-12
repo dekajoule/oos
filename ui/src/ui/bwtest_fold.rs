@@ -931,6 +931,39 @@ mod tests {
         }
     }
 
+    /// Break it catches (review of #1090): a RUN whose first record is raw and the next a pair record. The raw record
+    /// was kept only after a pair record, so the query on the pair record had nothing to fold. A raw record of a view
+    /// the live compression compresses is kept as it comes.
+    #[test]
+    fn the_first_raw_record_of_a_run_is_kept_before_any_pair_record() {
+        crate::board::policy::compress::force(Some(true));
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.run = RunState::Run;
+        ui.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+        (ui.m.bw_src, ui.m.bw_hint, ui.m.bw_bins) = (0, 0.0, 500);
+        ui.m.tscale = crate::model::tscales().iter().position(|&t| (t as f64 - 1e-6).abs() < 1e-12).unwrap();
+        let frame = |seq: u64, envelope: bool, stamp: u64| crate::board::Frame {
+            seq,
+            dt: 1.2e-9,
+            pre: 4096,
+            ch: [square(8192, if envelope { 7.0 } else { 37.3 }), Vec::new(), Vec::new(), Vec::new()],
+            envelope,
+            acq: (1.0 / 1.2e-9, 500_000),
+            stamp,
+            ..Default::default()
+        };
+        let rise = bandwidth::measure(&square(8192, 37.3), 1.2e-9, 0.0, 500, || false).unwrap().unwrap().response.rise;
+        for (seq, envelope) in [(1, false), (2, true), (3, true)] {
+            shared.lock().unwrap().queue.push_back(frame(seq, envelope, ui.m.hw_stamp));
+            (0..2).for_each(|_| ui.step(0.02));
+            assert_eq!(ui.meas_shown_frame(), Some((seq, envelope)), "record {seq} is shown");
+            let rise_now = ui.fact_bandwidth("RISE", &[WaveId::Ch(0)]).unwrap();
+            assert!((rise_now - rise).abs() < 1e-15, "record {seq}: {rise_now} against the raw record's {rise}");
+        }
+        crate::board::policy::compress::force(None);
+    }
+
     /// From the moment of RUN the stopped capture is neither folded nor kept current, before a step has dropped it.
     #[test]
     fn running_bandwidth_does_not_retain_the_stopped_capture() {
