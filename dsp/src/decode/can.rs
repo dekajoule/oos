@@ -373,3 +373,21 @@ fn can_fd_frame(clk: &mut BitClock, tn: f64, td: f64) -> Option<(Vec<Packet>, f6
     out.push(Packet::new(Kind::Ack, ack.1, ack.2, 0, !ack.0));
     Some((out, del.2))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn constant_records_have_no_frames() {
+        for len in [0, 1, 2, 32, 1024] {
+            for value in [-1.0, 0.0, 1.0] {
+                let record = vec![value; len];
+                for invert in [false, true] {
+                    assert!(can(&record, 0.1, 1.0, 0.0, 0.2, invert).is_empty());
+                    assert!(can_fd(&record, 0.1, 1.0, 1.0, 0.0, 0.2, invert).is_empty());
+                }
+            }
+        }
+    }
+}
