@@ -22,7 +22,8 @@ pub(in crate::ui) use fold::{Background, Key};
 const HINTS: [f64; 16] =
     [0.0, 1e6, 2e6, 5e6, 10e6, 20e6, 50e6, 100e6, 150e6, 200e6, 250e6, 300e6, 400e6, 500e6, 750e6, 1e9];
 /// Bins per period of the folded picture.
-const BINS: [usize; 5] = [250, 500, 1000, 2000, 5000];
+/// Up to 50000: a slow pulse rate with a fast edge needs them (71 kHz: 5000 bins are 2.8 ns, coarser than a 1 ns edge).
+const BINS: [usize; 8] = [250, 500, 1000, 2000, 5000, 10_000, 20_000, 50_000];
 
 impl Ui {
     pub(super) fn bw_items(&self) -> Vec<Item> {
@@ -291,7 +292,7 @@ mod tests {
         ui.adjust(Item::BwHint, 3);
         assert_eq!(ui.m.bw_hint, 5e6);
         ui.adjust(Item::BwBins, 10);
-        assert_eq!(ui.m.bw_bins, 5000);
+        assert_eq!(ui.m.bw_bins, 50_000);
         assert_eq!(ui.options(Item::BwSrc).len(), n_ch());
     }
 
