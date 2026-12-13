@@ -39,6 +39,31 @@ fn hostile_update_packages() {
     });
 }
 
+#[test]
+fn hostile_update_rejects_overflowing_payload_end() {
+    let image = bootimg(1);
+    let valid = package(1, "20261105-165012");
+    let keys = [pk()];
+    let (header, data) = pkg::verify(&valid, &keys).unwrap();
+    assert_eq!(data, image);
+
+    // Keep the signature valid so verification reaches the signed length.
+    let mut manifest = header.manifest;
+    manifest.size = u64::MAX - 1;
+    let overflow = pkg::sign_manifest(&SEED, &manifest, &image).unwrap();
+    assert_eq!(pkg::verify(&overflow, &keys).unwrap_err(), "image end offset overflows");
+}
+
+#[test]
+fn hostile_update_rejects_trailing_bytes_before_hashing() {
+    let mut trailing = package(1, "20261105-165012");
+    let keys = [pk()];
+    let (header, _) = pkg::verify(&trailing, &keys).unwrap();
+    trailing[header.data_offset] ^= 1;
+    trailing.push(0);
+    assert_eq!(pkg::verify(&trailing, &keys).unwrap_err(), "package has 1 trailing bytes after the image");
+}
+
 /// `pkg::parse_keys` (`/etc/oos/trusted-keys`, a file of the image): returns for any text; every key it gives is the
 /// first word of a line outside its comment, 64 hex digits, and there are not more keys than such words.
 #[test]

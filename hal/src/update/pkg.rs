@@ -17,8 +17,9 @@
 //! ```
 //!
 //! Readable with `head -9`. The signature covers the header up to and including the newline before `sig`, and the
-//! header names the image's SHA-256, so it covers the image too. The line order is fixed (the parsed header must
-//! print back to exactly the signed bytes); later versions can add `name value` lines between `sha256` and `key`.
+//! header names the image's SHA-256, so it covers the image too. The signed size must end exactly at EOF.
+//! The line order is fixed (the parsed header must print back to exactly the signed bytes). Later versions can
+//! add `name value` lines between `sha256` and `key`.
 
 use super::ed25519;
 use super::hash::{hex, sha256, unhex, Sha256};
@@ -261,10 +262,19 @@ pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]]) -> Result<(Header, &'a [u8])
     if m.target != TARGET {
         return Err(format!("package is for '{}', this unit takes '{}'", m.target, TARGET));
     }
-    let img = &pkg[h.data_offset..];
-    if img.len() as u64 != m.size {
-        return Err(format!("image is {} bytes, the header says {} (truncated download?)", img.len(), m.size));
+    let len = usize::try_from(m.size).map_err(|_| "image end offset overflows")?;
+    let end = h.data_offset.checked_add(len).ok_or("image end offset overflows")?;
+    if end > pkg.len() {
+        return Err(format!(
+            "image is {} bytes, the header says {} (truncated download?)",
+            pkg.len() - h.data_offset,
+            m.size
+        ));
     }
+    if end < pkg.len() {
+        return Err(format!("package has {} trailing bytes after the image", pkg.len() - end));
+    }
+    let img = &pkg[h.data_offset..end];
     let mut s = Sha256::new();
     for c in img.chunks(1 << 20) {
         s.update(c);
