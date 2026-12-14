@@ -2153,6 +2153,13 @@ off left generator 1 unchanged (1.036 Vpp).
     31:16) at 1 Vpp: 0 V 0x047a, +0.3 V 0x04f5 (123 codes, as on the MHO98), -10 V 0x0319, -5 V 0x03c2, -1 V 0x02df,
     +1 V 0x0615, +5 V 0x0537, +10 V 0x05df: not monotonic, so the offset also changes gear (the first recording's 11
     codes for 0.3 V were taken with the amplitude gear the unit happened to have).
+- Phase. **Seen on an MHO934 under the stock system** (`tools/mho-modulation.py --phase`, issue #1160): each
+  generator's phase is 0x130038 (generator 2: 0x230038), bits 13:0, round(degrees / 360 x 0x4000): 45 degrees 0x800,
+  90 degrees 0x1000, 180 degrees 0x2000, 270 degrees 0x3000, 0 degrees 0; the unit's 21 and 28 degrees read 0x3bb and
+  0x4fa. The stock system's Align Phase (`:SOURce1:PHASe:SYNChronize`, taken without an error;
+  `:SOURce1:PHASe:INITiate` refused with -100) left no word of either generator's block, nor their output, amplitude
+  and offset words, at another value than before: what starts the two generators in step is a write that does not
+  stay readable there, not known yet. OOS has no phase setting yet.
 - At a restart of the stock program the board's microcontroller is asked for its identity (it answers as AFG,
   version 00.01.06) and for the DAC's registers 0x64, 0x6c and 0x6d (1, 0xc007, 0x90); no DAC set-up is sent, only one
   DAC value (0x02, 0x2082). So with the board powered the DAC keeps its set-up; its state right after a cold power-on
