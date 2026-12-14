@@ -50,14 +50,22 @@ fn compressed_batches_armed_ahead_keep_the_stop_exact() {
     }
 }
 
-// Break it catches (ADR 0121, ADR 0122): `acq.flow` off by default or read from another key; a batch of the live
-// compression armed ahead with the raw read of its newest frame still due (the ring it reads again written over) or
-// with the deep measurements' window of it wanted; or a raw batch counted as one of the live compression.
+// Break it catches (ADR 0121, ADR 0122; review of #1159): `acq.flow` off by default, on with `acq.flow = off` or
+// `OOS_FLOW=0`, or read from another key; a batch of the live compression armed ahead with the raw read of its newest
+// frame still due (the ring it reads again written over) or with the deep measurements' window of it wanted; or a raw
+// batch counted as one of the live compression.
 #[test]
 fn flow_is_on_by_default_and_arms_a_compressed_batch_ahead_only_once_its_ring_is_read() {
-    use super::super::plan::{force_flow, prearm_compressed, FLOW_OFF};
+    use super::super::plan::{force_flow, prearm_compressed, FLOW_OFF, FLOW_ON};
+    use crate::sysconf::fork_text_of as both;
     FLOW_OFF.check_both_files();
-    assert!(!FLOW_OFF.of(None, ""), "on by default: the way back not set");
+    // the rule of the switch the loop reads (`FLOW_ON`), not a copy of it
+    let on = |env, conf| FLOW_ON.of(env, &both(conf, ""));
+    assert_eq!(on(None, ""), Some(true), "on by default");
+    assert_eq!(on(None, "acq.flow = off\n"), Some(false), "off in system.conf");
+    assert_eq!(on(Some("0"), ""), Some(false), "off with OOS_FLOW=0");
+    assert_eq!(on(Some("1"), "acq.flow = off\n"), Some(true), "the variable wins");
+    assert_eq!(on(None, "acq.flow = on\n"), Some(true), "an old line that turned it on keeps it on");
     let mut m = Model::default();
     ch(&mut m, &[0]);
     tdiv(&mut m, 5e-5);

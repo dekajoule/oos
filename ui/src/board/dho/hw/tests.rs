@@ -8,8 +8,8 @@ use super::decode::decode;
 use super::plan::{
     batch_plan, deep_raw_settings, edge_check, final_replay, frame0_check_wanted, frame0_left_out,
     frame1_left_out_unseen, frame1_off_trigger, hold_cuts, hold_grace_looks, partly_read, prearm_keeps_replay,
-    prearm_unless, stop_plan, zone_batch, zone_batch_from, Edge, FRAME0_CHECK_MAX_FRAMES, FRAME0_KEEP,
-    FRAME1_CHECK_MAX, PREARM_OFF, READ_LEAD,
+    stop_plan, zone_batch, zone_batch_from, Edge, FRAME0_CHECK_MAX_FRAMES, FRAME0_KEEP, FRAME1_CHECK_MAX, PREARM_OFF,
+    READ_LEAD,
 };
 use super::serial::{i2c_of, serial_debug, serial_lines_acquired, spi_of, uart_debug, uart_of, SERIAL_HW};
 use super::settings::{
@@ -1946,10 +1946,12 @@ fn only_the_looks_at_the_frame_count_use_up_the_grace_of_a_stop() {
 #[test]
 fn arming_ahead_is_on_unless_it_is_switched_off() {
     use crate::sysconf::fork_text_of as both;
-    assert!(prearm_unless(PREARM_OFF.of(None, &both("", ""))), "on by default");
-    assert!(!prearm_unless(PREARM_OFF.of(None, &both("acq.prearm = off\n", ""))), "off in system.conf");
-    assert!(!prearm_unless(PREARM_OFF.of(Some("0"), &both("", ""))), "off with OOS_PREARM=0");
-    assert!(prearm_unless(PREARM_OFF.of(Some("1"), &both("acq.prearm = off\n", ""))), "the variable wins");
+    // the rule of the switch the loop reads (`PREARM_ON`), not a copy of it
+    let on = |env, conf| super::plan::PREARM_ON.of(env, &both(conf, ""));
+    assert_eq!(on(None, ""), Some(true), "on by default");
+    assert_eq!(on(None, "acq.prearm = off\n"), Some(false), "off in system.conf");
+    assert_eq!(on(Some("0"), ""), Some(false), "off with OOS_PREARM=0");
+    assert_eq!(on(Some("1"), "acq.prearm = off\n"), Some(true), "the variable wins");
 }
 
 /// The loop's tables come with the selection they were read from (`load_cal`): results measured on tables of an

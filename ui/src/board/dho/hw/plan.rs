@@ -27,12 +27,7 @@ pub(super) fn prearm_on() -> bool {
     PREARM_ON.get()
 }
 
-static PREARM_ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| prearm_unless(PREARM_OFF.get()));
-
-/// Arming ahead is on unless `PREARM_OFF` is set: the default of `prearm_on`.
-pub(super) fn prearm_unless(off: bool) -> bool {
-    !off
-}
+pub(super) static PREARM_ON: crate::board::policy::Switch = crate::board::policy::Switch::unless(&PREARM_OFF);
 
 pub(super) const PREARM_OFF: crate::sysconf::Flag =
     crate::sysconf::Flag { key: "acq.prearm", env: Some("OOS_PREARM"), on: "off" };
@@ -1501,7 +1496,7 @@ pub(super) fn flow_on() -> bool {
     FLOW_ON.get()
 }
 
-static FLOW_ON: crate::board::policy::Switch = crate::board::policy::Switch::new(|| !FLOW_OFF.get());
+pub(super) static FLOW_ON: crate::board::policy::Switch = crate::board::policy::Switch::unless(&FLOW_OFF);
 
 pub(super) const FLOW_OFF: crate::sysconf::Flag =
     crate::sysconf::Flag { key: "acq.flow", env: Some("OOS_FLOW"), on: "off" };
