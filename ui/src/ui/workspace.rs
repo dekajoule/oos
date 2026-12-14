@@ -623,7 +623,14 @@ mod tests {
             ("DHO914S", true, true),
             ("DHO924", true, false),
             ("DHO924S", true, true),
+            ("DHO924-EDU", true, false),
+            // the series forced by hand when the model is unreadable
+            ("DHO900", true, false),
         ];
+        // every entry of the model table, so that a new model needs its line here
+        let table: Vec<&str> = oos_hal::dho::target::MODEL_TABLE.iter().map(|e| e.0).collect();
+        let listed: Vec<&str> = want.iter().map(|e| e.0).collect();
+        assert!(table.iter().all(|m| listed.contains(m)), "the model table {table:?} has a model not in {listed:?}");
         for (model, la, generator) in want {
             let caps = oos_hal::model::lookup(model).unwrap();
             let rows: Vec<String> = Ui::aux_source_rows(&caps).into_iter().map(|(label, _)| label).collect();
