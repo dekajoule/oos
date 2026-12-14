@@ -134,6 +134,31 @@ fn dense_dots_among_records_collect_pixels() {
     assert_eq!(map.iter().max(), Some(&u16::MAX));
 }
 
+/// A picture one column wide: a screen record has no bound there (`diff_groups`), so a call with dense frames of
+/// lines and an envelope frame collects pixels, the lines' spans too, and equals the direct adds.
+#[test]
+fn one_column_call_with_lines_and_a_record_collects_pixels() {
+    let mut ui = screen(1e-6, false, AcqMode::Normal);
+    let h = ui.ph.h;
+    ui.ph = crate::wave::Phosphor::new(1, h);
+    let mut frames = step_frames(4, 12_500, 0.8e-9);
+    frames.push(crate::board::Frame { envelope: true, ..step_frames(1, 12_500, 0.8e-9).remove(0) });
+    let placed = placed(&ui, &frames);
+    assert!(matches!(placed[0].plan, FastPlan::Raw { drawn: true, .. }) && matches!(placed[4].plan, FastPlan::Rec(_)));
+    assert_eq!(diff_groups(&placed), None);
+    let mut want = vec![0u16; h];
+    for (f, p) in frames.iter().zip(&placed) {
+        fast_deposit(&ui.m, 1, h, 0, &mut want, f, &p.plan);
+    }
+    assert!(want.iter().any(|&x| x > 2 * FAST_WEIGHT));
+    for helpers in [crate::fastdraw::helpers(), 0] {
+        ui.ph.clear();
+        ui.fast_draw_all(frames.clone(), helpers);
+        assert_eq!(ui.ph.map[0], want, "helpers {helpers}");
+        assert!(ui.fast.acc.iter().flatten().all(|&x| x == 0));
+    }
+}
+
 /// The bound a screen record states (`FastFrame::per_column`) holds for what `wave::trace_columns` puts on a column,
 /// lines and dots, points and min/max pairs, records with gaps, pictures of many widths; the most a column took is
 /// the bound but its slack, and a record of a picture one column wide is collected as pixels (`diff_groups`).

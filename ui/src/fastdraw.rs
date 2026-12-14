@@ -204,16 +204,24 @@ pub fn diff_span(band: &mut [u16], bw: usize, x: usize, r0: usize, r1: usize, wg
     oos_dsp::columns::diff_span(band, bw, x, r0, r1, wgt);
 }
 
-/// `add_spans` into a band of the collecting differences (`diff_span`): `band` holds the columns `c_lo ..`, `h + 1`
-/// rows of them.
-pub fn add_spans_t(band: &mut [u16], h: usize, c_lo: usize, s: &Spans, wgt: u16) {
-    let bw = band.len() / (h + 1);
-    let c_hi = c_lo + bw;
-    for c in s.c0.max(c_lo)..(s.c0 + s.rows.len()).min(c_hi) {
-        let (r0, r1) = s.rows[c - s.c0];
-        if r0 <= r1 {
-            diff_span(band, bw, c - c_lo, r0 as usize, r1 as usize, wgt);
+/// `add_spans` into a band of the collecting differences (`diff_span`), or with `pixels` of saturating pixels
+/// (`oos_dsp::columns::dot_span`, a call that collects pixels): `band` holds the columns `c_lo ..`, `h + 1` rows of
+/// them.
+pub fn add_spans_t(band: &mut [u16], h: usize, c_lo: usize, s: &Spans, wgt: u16, pixels: bool) {
+    // one loop for each kind, each with its put inlined
+    fn each(band: &mut [u16], h: usize, c_lo: usize, s: &Spans, put: impl Fn(&mut [u16], usize, usize, usize, usize)) {
+        let bw = band.len() / (h + 1);
+        for c in s.c0.max(c_lo)..(s.c0 + s.rows.len()).min(c_lo + bw) {
+            let (r0, r1) = s.rows[c - s.c0];
+            if r0 <= r1 {
+                put(band, bw, c - c_lo, r0 as usize, r1 as usize);
+            }
         }
+    }
+    if pixels {
+        each(band, h, c_lo, s, |b, bw, x, r0, r1| oos_dsp::columns::dot_span(b, bw, x, r0, r1, wgt));
+    } else {
+        each(band, h, c_lo, s, |b, bw, x, r0, r1| diff_span(b, bw, x, r0, r1, wgt));
     }
 }
 
@@ -222,8 +230,10 @@ pub const FAST_WEIGHT: u16 = 24;
 
 /// `deposit_dots` into a band of collected dots (`fold_dots_t`): only the samples of its columns. Pixels with
 /// saturating adds, not differences: a column of a dense frame holds thousands of samples on one row, and their
-/// weights summed as differences wrapped past 65,535. A run of samples on one row of a column is counted and added
-/// once (the same sum, saturated).
+/// weights summed as differences wrapped past 65,535. Where the samples of a column stay on a row (a flat stretch),
+/// a run of them is counted and added once; where the row changes often (a fast sine), each is added on its own,
+/// without the test for the run. Which of the two a column takes follows the column before it; both give the same
+/// sum, saturated.
 pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Map, wgt: u16) {
     if v.is_empty() || m.x_per_sample <= 0.0 {
         return;
@@ -237,31 +247,50 @@ pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Ma
     if c1 <= c0 {
         return;
     }
-    let add = |band: &mut [u16], row: usize, xc: usize, n: u32| {
-        if n > 0 {
-            let cell = &mut band[row * bw + xc];
-            *cell = cell.saturating_add(n.saturating_mul(wgt as u32).min(u16::MAX as u32) as u16);
-        }
-    };
-    let mut ka = first(c0);
+    let (mut ka, mut runs) = (first(c0), true);
     for c in c0..c1 {
-        let kb = first(c + 1);
+        let kb = first(c + 1).max(ka);
         let xc = c as usize - c_lo;
-        // the run of dots on one row: row, count
-        let (mut row, mut n) = (0usize, 0u32);
-        for &x in &v[ka..kb.max(ka)] {
-            let r = (x * m.y_per_volt + m.y0).round();
-            // NaN fails both comparisons
-            if r >= 0.0 && r < h as f32 {
-                if r as usize != row {
-                    add(band, row, xc, n);
-                    (row, n) = (r as usize, 0);
+        // the changes of row from one sample of the column to the next
+        let mut changes = 0usize;
+        if runs {
+            // the run of dots on one row: row, count
+            let (mut at, mut n) = (0usize, 0u32);
+            for &x in &v[ka..kb] {
+                let r = (x * m.y_per_volt + m.y0).round();
+                // NaN fails both comparisons
+                if r >= 0.0 && r < h as f32 {
+                    if r as usize != at {
+                        if n > 0 {
+                            let cell = &mut band[at * bw + xc];
+                            *cell = cell.saturating_add(n.saturating_mul(wgt as u32).min(u16::MAX as u32) as u16);
+                            changes += 1;
+                        }
+                        (at, n) = (r as usize, 0);
+                    }
+                    n += 1;
                 }
-                n += 1;
+            }
+            if n > 0 {
+                let cell = &mut band[at * bw + xc];
+                *cell = cell.saturating_add(n.saturating_mul(wgt as u32).min(u16::MAX as u32) as u16);
+            }
+        } else {
+            let mut at = f32::NAN;
+            for &x in &v[ka..kb] {
+                let r = (x * m.y_per_volt + m.y0).round();
+                changes += usize::from(r != at);
+                at = r;
+                if r >= 0.0 && r < h as f32 {
+                    let cell = &mut band[r as usize * bw + xc];
+                    *cell = cell.saturating_add(wgt);
+                }
             }
         }
-        add(band, row, xc, n);
-        ka = kb.max(ka);
+        // runs where at most a quarter of the samples change the row: below that the test for the run costs more
+        // than it saves (host: a sine of 3 MHz at 1 us/div, about six samples a column)
+        runs = 4 * changes <= kb - ka;
+        ka = kb;
     }
 }
 

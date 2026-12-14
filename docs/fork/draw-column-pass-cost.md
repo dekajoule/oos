@@ -89,15 +89,16 @@ restated here.
 The fold is exact only while the running sum of one pixel stays below 65,536. The difference entries and the running
 row are `u16` (`diff_span`, `fold_t`): they wrap, and only the add to the map saturates. With weight 24 the sum holds up
 to 2,730 spans over one pixel in a step, and `fold_packed_bands` leaves that to its caller. The frame loop's fast path
-(`Ui::fast_draw_all`) bounds it. `fast_plan` states for each frame how many spans of weight 24 it puts on a column of
-a channel (`FastFrame::per_column`): a dense frame of lines one, a screen record of lines one for each run of finite
-points, and a screen record of dots or min/max pairs at most `3,600 / w + 3`, 6 at a width of 970. The frames of a
-call are folded in groups whose counts sum to at most 65,535 (`diff_groups` in `ui/src/ui/acquire.rs`); a full queue
-of hardware frames (`QUEUE_MAX`, 256) is one group. The dots of a dense frame have no such bound, since one column can
-hold thousands of samples on one row: a call with such a frame collects saturating pixels in the same packed layout
-(`dot_span`, `fold_dot_bands`), which cannot wrap, and adds a run of samples on one row once. The grant of `RecordBand`
-(32,767 records) bounds unit counts, not weighted sums: its plane holds counts of at most one per record and pixel, and
-the weight is applied with a saturating multiply in the fold.
+(`Ui::fast_draw_all`) bounds it. `fast_plan` states for each frame how many spans of weight 24 it puts on a column of a
+channel (`FastFrame::per_column`): a dense frame of lines one, and every screen record (lines, dots or min/max pairs) at
+most `3,600 / w + 3`, 6 at a width of 970; the most found is `3,600 / w + 1`, the rest is reserve. The frames of a call
+are folded in groups whose counts sum to at most 65,535 (`diff_groups` in `ui/src/ui/acquire.rs`); a full queue of
+hardware frames (`QUEUE_MAX`, 256) is one group. The dots of a dense frame have no such bound, since one column can hold
+thousands of samples on one row: a call with such a frame collects saturating pixels in the same packed layout
+(`dot_span`, `fold_dot_bands`), which cannot wrap, the spans of its other frames included. Where the samples of a column
+stay on a row, a run of them is added once. The grant of `RecordBand` (32,767 records) bounds unit counts, not weighted
+sums: its plane holds counts of at most one per record and pixel, and the weight is applied with a saturating multiply
+in the fold.
 
 ## Step 6: bands
 

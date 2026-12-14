@@ -1771,11 +1771,12 @@ pub fn fast_plan(
 
 /// At most how many spans or dots a screen record of `FAST_POINTS` points puts on one column of a channel in a `w`
 /// columns wide picture (`wave::trace_columns`), without looking at its points. The points are `w / FAST_POINTS`
-/// columns apart (the record spans the screen), so a column holds at most `FAST_POINTS / w + 1` of them, one more for
-/// rounding. Dots: one for each of those points, or for each min/max pair with a point there, and one pair that crosses
-/// into the column from the left. Lines: one span for each run of finite points that reaches the column
-/// (`oos_dsp::lines`, `wave::trace_points`: a point that is not finite ends the line, and the columns of the points
-/// rise), each but the one that crosses it from the left with a point there. 6 at a width of 970.
+/// columns apart (the record spans the screen), so a column holds at most `FAST_POINTS / w + 1` of them. Dots: one
+/// for each of those points, or for each min/max pair with a point there. Lines: one span for each run of finite points
+/// that reaches the column (`oos_dsp::lines`, `wave::trace_points`: a point that is not finite ends the line, and the
+/// columns of the points rise), each with a point there. That is the most found; the other two are reserve, for the
+/// rounding of the columns and for a pair or run that crosses a column without a point in it (only in a picture wider
+/// than `FAST_POINTS`). 6 at a width of 970.
 fn record_per_column(w: usize) -> usize {
     FAST_POINTS / w.max(1) + 3
 }
@@ -1851,7 +1852,7 @@ pub fn fast_deposit_t(
         }
         FastPlan::Raw { drawn: false, .. } => {}
         FastPlan::Raw { ti, spans, .. } => match &spans[c] {
-            Some(s) => crate::fastdraw::add_spans_t(band, h, c_lo, s, FAST_WEIGHT),
+            Some(s) => crate::fastdraw::add_spans_t(band, h, c_lo, s, FAST_WEIGHT, pixels),
             None if !f.ch[c].is_empty() => {
                 crate::fastdraw::deposit_dots_t(band, h, c_lo, &f.ch[c], &raw_map(m, w, h, c, f, *ti), FAST_WEIGHT)
             }
