@@ -180,6 +180,47 @@ All rows are verified on the unit, after a hand-over from the stock OS.
 | live, compression 4 (2.5 M points at 200 us/div) | stall, 0x4034 = 0x1187, read timeout |
 | live, compression 4, pass-through writes before the play | every own acquisition delivers its data |
 
+### 3.4 Cropped compressed play
+
+A live read through the compression (0x1170 = 0xc0000000 | k) may play a part of the record instead of the whole one:
+a crop. The writes are those of the compressed play of the whole record with the window of the crop:
+
+| register | whole record | crop of `n` points from record point `lo` |
+|---|---|---|
+| 0x1100 | memsel + (0x48 \| ratio << 9) | n + (0x48 \| ratio << 9) |
+| 0x1108 | 0 | lo |
+| 0x11f0 | floor(memsel / k / 8) x 8 | floor(n / k / 8) x 8 |
+| 0x1170 | 0xc0000000 \| k | unchanged: the k of the whole record |
+
+Rules OOS keeps (`seq::crop_ok`; a crop that breaks one is not written, the whole record is played instead):
+
+- `lo` is a multiple of 8 x k. A min/max pair holds the extremes of 2k samples counted from the first sample of the
+  read window (`hal/src/dho/pairs.rs`, verified on the unit for the whole record), so a start on that grid gives the
+  same pairs as the whole record from point lo / k on, in whole groups of 8 points; any other start gives other pairs.
+- The crop lies inside the record (lo >= 0, lo + n <= memsel) and holds at least 8 compressed points (n / k >= 8).
+- The TX length counts the crop's points, never the whole record's: the FPGA sends exactly 0x11f0 points and waits for
+  samples until it has them (3.2), so the whole record's length under a crop's window stalls the read.
+- Only the plain live read crops: Normal acquisition, type-4 play, no LA, no hardware segments, no hardware average.
+- The raw read again of the newest frame after a cropped batch (`seq::read_raw_again`) reads the whole record.
+
+How it is known: the register words and the rules are derived from the compressed play of the whole record, which is
+verified on the unit, and from the window of the raw play (`scu::readout_window`); the host model of the FPGA
+(`hal/tests/compress_crop.rs`) gives the same pairs for a crop and for the whole record. A cropped compressed play
+itself is **verified on the unit** for 1 channel at 10 us/div (k 15, 100 k points; a DHO924S, 2026-12-09, a RAM build
+of main at the head of #1022, the switch off against on, three runs of 12 s: a crop of 78,142 of 100,000 points from
+point 10,920, `refused 0`, 973 -> 1,236 records used a second; no time-out; STOP and Single pictures the same as with
+the switch off, 949 of 949 columns) and for 4 channels at 10 us/div (585 -> 584, no crop). A second scope, a DHO804,
+measured by the co-maintainer, shows +20 % at 1 channel and 10 us/div and no view slower. **Not measured:** 1 channel at
+100 us/div and 1 ms/div with the switch, and long runs. Other factors, depths, delays and models are **not yet
+verified on hardware**. The live caller plays a crop by default
+(`acq.play_window`, [compress.md](../fork/compress.md)).
+
+Since its margins are the trigger's near window (2026-12-10, compress.md "Played window") the live caller also crops
+where the margins of 4096 samples filled the record: 3 and 4 channels at 10 us/div at k 7 (33,376 of 35,160 points, read
+at the full rate of 312.5 MSa/s) and at 20 us/div, 1 and 2 channels at 1 to 10 us/div (k 3 to 15), and Auto depth
+Screen. These crops, first the k 7 one of 4 channels, are **not yet verified on hardware**; 3 and 4 channel crops at 50
+to 200 us/div (k 15 and 19) were played before, but not measured on their own.
+
 ## 4. 0x4034 bits
 
 Meanings are assumed, inferred from observed values. Bits 6/7 and bit 13 are confirmed by the bisect in 6.3.
@@ -276,8 +317,16 @@ full plan with the pass-through writes delivers frames (verified on the unit).
 
 ## 7. Small differences in `hal` worth knowing
 
-1. `readout_window`: for roundup4(n)/ratio == 8 it writes 0x11f0 = 128. The exact form is 128/ratio with a read of 256
-   bytes. This only matters for tiny windows.
+1. The smallest raw play: for roundup4(n)/ratio == 8, `readout_window` writes 0x11f0 = 128/ratio (table 1.6). The
+   FPGA then sends 128 words of all channels per frame, 256 bytes after the 16-byte header when the header is on. The
+   read takes that whole stride (`Step::ReadPadded`) and keeps the frame's own bytes at its front, as it drops the
+   8-byte stream padding. In the live set-ups this is CH1 + CH2 (mask 0x3) and CH1 + CH3 (mask 0x5) at 1 ns/div: 8
+   points a channel, 32 bytes a frame. OOS used to write 128 at any ratio and read only the 32 bytes, after the FPGA
+   had been told to send 512, so the read stalled or shifted the next frames. **Verified on the unit** (DHO924S,
+   2026-11-25, in the fork release v0.2.2): every channel combination at 1 ns/div ran at 32.5 pictures/s without a
+   stall, and the CH1 + CH2 and CH1 + CH3 pictures were stable through the trigger point. What the words behind the
+   frame hold is not known; OOS drops them. Play-last and the header mode use the same rule: **assumed**, not yet
+   verified on hardware. A compressed read sets its own TX length and keeps the plain read.
 2. `stop_sequence` writes 0x4080 from `sh.s4080`, which `plan` fixes before execution. The exact form uses the value last
    *read* from 0x4080. For done = 0x40000010 both agree, but after a play 0x4080 reads 0.
 3. A live frame runs the stop sequence twice, with 1 us sleeps inside. `readout_play4` runs it once, back to back. This

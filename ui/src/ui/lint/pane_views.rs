@@ -176,6 +176,105 @@ fn the_pane_follows_a_square_wave_and_finds_its_harmonics() {
     assert!((u.strongest_line().unwrap().f - 200e3).abs() < 1e3);
 }
 
+/// The peak list keeps its rows and its facts in place while lines come and go: a row once listed stays free when its
+/// line goes, a line still being seen takes none, and a value not known yet keeps its row as a dash.
+#[test]
+fn the_peak_list_keeps_its_rows_and_facts_in_place() {
+    let mut u = crate::ui::testkit::demo_ui();
+    u.m.view = AView::Spectrum;
+    u.m.spec_dist = true;
+    u.step(0.04);
+    square_on_ch1(&mut u);
+    u.relayout();
+    u.analyzer_update();
+    let sp = u.azr.spec.clone().expect("a spectrum");
+    assert!(u.azr.dist.is_some());
+    let labels = |u: &Ui, pane: bool| u.spec_facts(&sp, pane).into_iter().map(|(l, _)| l).collect::<Vec<_>>();
+    let known = labels(&u, false);
+    u.azr.dist = None;
+    assert_eq!(labels(&u, false), known, "distortion not measured yet: the same rows, with dashes");
+    assert!(labels(&u, true).len() < known.len(), "the pane shows no distortion");
+    let lines = |k: usize| -> Vec<_> {
+        (1..=k).map(|k| oos_dsp::spectrum::Marker { f: 200e3 * (2 * k - 1) as f64, dbv: -10.0 * k as f64 }).collect()
+    };
+    for pane in [false, true] {
+        if pane {
+            (u.m.view, u.m.pane) = (AView::Scope, tables::PANE_SPECTRUM);
+            u.relayout();
+        }
+        let b = if pane { u.spec_box(u.pane_rect(), true) } else { u.spec_box(u.plot.area, false) };
+        let facts = u.spec_facts(&sp, pane).len();
+        let rows = &mut u.azr.peak_rows;
+        rows.clear();
+        rows.update(WaveId::Ch(0), pane, &sp, &lines(3), 0.0);
+        let three = u.peak_list(&b, facts, pane);
+        assert_eq!(three.rows, 3, "pane {}", pane);
+        // one line goes for good, and a fourth one flickers without being listed: the list stays as it is
+        for k in 1..40 {
+            let found = if k % 2 == 0 { lines(2) } else { [lines(2), vec![lines(4)[3]]].concat() };
+            u.azr.peak_rows.update(WaveId::Ch(0), pane, &sp, &found, k as f64 * 0.1);
+            assert_eq!(u.peak_list(&b, facts, pane), three, "pane {} at {:.1} s", pane, k as f64 * 0.1);
+        }
+        assert_eq!(u.azr.peak_rows.rows().count(), 2, "released");
+        // a new start lists afresh
+        u.azr.peak_rows.clear();
+        u.azr.peak_rows.update(WaveId::Ch(0), pane, &sp, &lines(1), 5.0);
+        assert_eq!(u.peak_list(&b, facts, pane).rows, 1);
+        assert!(pane || three.facts > 0, "{:?}", three);
+    }
+}
+
+/// The square's spectrum in the full view, computed at once.
+fn square_spectrum() -> Ui {
+    let mut u = crate::ui::testkit::demo_ui();
+    u.m.view = AView::Spectrum;
+    u.step(0.04);
+    square_on_ch1(&mut u);
+    u.relayout();
+    u.analyzer_update();
+    u
+}
+
+/// A change of a setting of the Spectrum menu (`ana_restart`) keeps no empty rows from before: the rows kept free shrink
+/// to the lines listed now, which keep their numbers. One of another analyser's menu does not touch them.
+#[test]
+fn a_settings_restart_keeps_no_empty_peak_rows() {
+    let mut u = square_spectrum();
+    let sp = u.azr.spec.clone().expect("a spectrum");
+    let all: Vec<_> = u.azr.peak_rows.rows().map(|r| r.m).collect();
+    assert!(all.len() >= 3, "{:?}", all);
+    // the fundamental alone for longer than a line is held: the rows of the others stay free
+    let t0 = u.now;
+    for k in 1..=20 {
+        u.azr.peak_rows.update(WaveId::Ch(0), false, &sp, &all[..1], t0 + 0.1 * k as f64);
+    }
+    assert_eq!(u.azr.peak_rows.rows().count(), 1);
+    assert_eq!(u.azr.peak_rows.kept(), all.len());
+    // a setting of another analyser leaves the rows as they are
+    u.now = t0 + 2.5;
+    u.ana_restart(Item::EyeBer);
+    assert_eq!(u.azr.peak_rows.kept(), all.len());
+    u.now = t0 + 2.6;
+    u.ana_restart(Item::SpecWin);
+    let rows: Vec<_> = u.azr.peak_rows.rows().map(|r| (r.m.f, r.n)).collect();
+    assert_eq!(rows, [(all[0].f, 1)], "the same spectrum: the fundamental keeps its row, the others qualify again");
+    assert_eq!(u.azr.peak_rows.kept(), 1);
+}
+
+/// With a limit line the list has a Worst row from the start: a dash until a trace went over.
+#[test]
+fn the_worst_of_a_limit_line_is_a_dash_until_a_trace_went_over() {
+    let mut u = square_spectrum();
+    let sp = u.azr.spec.clone().expect("a spectrum");
+    let worst = |u: &Ui| u.spec_facts(&sp, false).into_iter().find(|(l, _)| l == "Worst").map(|(_, v)| v);
+    assert_eq!(worst(&u), None, "no limit line");
+    u.azr.limit = Some(oos_dsp::spectrum::limit_from(&sp, 10.0, 8));
+    (u.azr.limit_n, u.azr.limit_over, u.azr.limit_worst) = (0, 0, None);
+    assert_eq!(worst(&u).as_deref(), Some("-"));
+    u.azr.limit_worst = Some((600e3, 2.5));
+    assert!(worst(&u).is_some_and(|v| v.starts_with("+2.5 dB 600")), "{:?}", worst(&u));
+}
+
 #[test]
 fn the_sort_button_works_by_touch_in_pane_and_view() {
     let mut u = crate::ui::testkit::demo_ui();

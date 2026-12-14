@@ -5,6 +5,37 @@
 //! brightness per picture, hardware trigger status, hardware segments, the fast path for queued frames and hardware
 //! averaging. STOP and SINGLE are in `stop_tests.rs`, other tests of the screen in `tests.rs`.
 
+/// The variable `demo_step_disables_hardware_draw_workers` sets for its child; without it the child does nothing.
+const DEMO_GATE_CHILD: &str = "OOS_DEMO_GATE_CHILD";
+
+// Other screens change the process-wide worker gate. Run just the Demo step in a fresh test process.
+#[test]
+fn demo_step_disables_hardware_draw_workers() {
+    let child = "ui::acquisition_tests::demo_worker_gate_child";
+    let out = std::process::Command::new(std::env::current_exe().expect("the test program"))
+        .args(["--ignored", "--exact", child])
+        .env(DEMO_GATE_CHILD, "1")
+        .output()
+        .expect("start the isolated Demo test");
+    let log = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(out.status.success(), "{child} failed ({}):\n{log}", out.status);
+    assert!(log.contains("1 passed"), "{child} did not run:\n{log}");
+}
+
+#[test]
+#[ignore = "run in its own process by demo_step_disables_hardware_draw_workers"]
+fn demo_worker_gate_child() {
+    // A run of all ignored tests must not toggle the process-wide worker gate while other tests run.
+    if std::env::var_os(DEMO_GATE_CHILD).is_none() {
+        eprintln!("{DEMO_GATE_CHILD} is not set, nothing to do (see demo_step_disables_hardware_draw_workers)");
+        return;
+    }
+    let mut ui = super::testkit::demo_ui();
+    crate::drawpipe::set_enabled(true);
+    ui.step(0.02);
+    assert!(crate::drawpipe::pipe().is_none(), "Demo left the hardware draw workers enabled");
+}
+
 // Hardware frames already carry channel coupling and bandwidth conditioning. A setting on any one channel must
 // not send all channels back through the record loop or disable the deposit workers.
 #[test]
@@ -138,12 +169,13 @@ fn clear_drops_the_record_waiting_for_the_worker() {
     ui.step(0.02);
     assert!(ui.meas_bg.pending.is_some());
     ui.clear_display();
+    let stamp = ui.m.hw_stamp;
     // the worker is free and a shallow record comes: it is the one measured
     ui.meas_bg.worker.as_mut().unwrap().busy = false;
-    shared.lock().unwrap().queue.push_back(frame(2, false, 100_000, 4.0));
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..frame(2, false, 100_000, 4.0) });
     wait(&mut ui);
     // a deep pair record: its measurement stays that of the last record measured
-    shared.lock().unwrap().queue.push_back(frame(3, true, 10_000_000, 1.0));
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..frame(3, true, 10_000_000, 1.0) });
     wait(&mut ui);
     let avg = ui.meas(0, Meas::Vavg);
     assert!((avg - 1.0).abs() < 0.03, "Mean held after the Clear: {}", avg);
@@ -703,6 +735,7 @@ fn fast_path_draws_every_queued_frame() {
             fixed_ti: None,
             hw_avg: false,
             basic: Default::default(),
+            ..Default::default()
         }
     };
     shared.lock().unwrap().queue.extend((1..=10).map(frame));
@@ -764,6 +797,7 @@ fn fast_path_on_several_cores_draws_as_one_by_one() {
                 fixed_ti: None,
                 hw_avg: false,
                 basic: Default::default(),
+                ..Default::default()
             }
         };
         let shared: crate::board::HwShared = Default::default();
@@ -796,9 +830,8 @@ fn fast_path_on_several_cores_draws_as_one_by_one() {
         }
         // through `step`: 41 queued frames, 40 by the fast path, the newest as the record; nothing left
         shared.lock().unwrap().queue.extend((1..=41).map(frame));
-        // the take handed to the thread is the one before the step: the step then adapts it to the time it
-        // measured, which under load (tests in parallel) is less
-        let take = ui.fast_max() + 1;
+        // the take handed to the thread is the queue's bound and the record, whatever the step's time
+        let take = crate::board::QUEUE_MAX + 1;
         ui.step(0.05);
         assert_eq!(ui.counts.wfm_total, 41);
         assert_eq!(ui.counts.records, 1);
@@ -846,6 +879,7 @@ fn peak_and_high_res_draw_their_records_on_the_fast_path() {
                 fixed_ti: None,
                 hw_avg: false,
                 basic: Default::default(),
+                ..Default::default()
             }
         };
         let shared: crate::board::HwShared = Default::default();
@@ -915,6 +949,7 @@ fn the_zoom_picture_is_drawn_on_the_fast_path() {
             fixed_ti: None,
             hw_avg: false,
             basic: Default::default(),
+            ..Default::default()
         }
     };
     let shared: crate::board::HwShared = Default::default();
@@ -973,6 +1008,7 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
             fixed_ti: None,
             hw_avg: false,
             basic: Default::default(),
+            ..Default::default()
         }
     };
     let shared: crate::board::HwShared = Default::default();
@@ -1004,6 +1040,8 @@ fn average_folds_the_queued_frames_and_draws_one_trace() {
     assert!(ui.ph.map[0] == one.map[0], "the picture holds more than the averaged trace");
     // and it is graded as one trace: the folded frames count as acquired, not in the grading (`picture_ref`)
     assert_eq!(ui.grade.frames, 1);
+    // and the picture adds that one record, not the folded frames (`:SYSTem:PIPeline:PICTures?`)
+    assert_eq!(ui.counts.picture_records, Some(1));
 }
 
 /// The software Average starts over at a new view (time base, delay, vertical scale, offset), as a plain mean of its
@@ -1055,7 +1093,10 @@ fn average_starts_over_at_a_new_view_as_a_plain_mean() {
         got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-5 || !w.is_finite())
     };
     let step = |ui: &mut Ui, seqs: std::ops::RangeInclusive<u64>| {
-        shared.lock().unwrap().queue.extend(seqs.map(frame));
+        // Hardware can publish the new settings' frames only after that request was accepted.
+        ui.step(0.0);
+        let stamp = ui.m.hw_stamp;
+        shared.lock().unwrap().queue.extend(seqs.map(|seq| crate::board::Frame { stamp, ..frame(seq) }));
         ui.step(0.05);
     };
     step(&mut ui, 1..=1);
@@ -1119,7 +1160,10 @@ fn average_keeps_the_workers_out_until_its_count() {
     ui.m.tscale = tdiv(2e-6);
     ui.average_runs(&pipe);
     assert!(!pipe.accepting(), "workers at the start of a new view");
-    shared.lock().unwrap().queue.extend((5..=8).map(|k| flat_frame(k, 0.0)));
+    // A changed view is published before its hardware frames can arrive.
+    ui.step(0.0);
+    let stamp = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.extend((5..=8).map(|k| crate::board::Frame { stamp, ..flat_frame(k, 0.0) }));
     ui.step(0.05);
     ui.average_runs(&pipe);
     assert!(pipe.accepting(), "workers out after four records of the new view");
@@ -1153,10 +1197,12 @@ fn average_starts_over_after_another_mode_chosen_while_stopped() {
         ui.m.acq = acq;
         ui.step(0.05);
     }
-    // RUN drops what was queued before it: the first frame after it
+    // RUN drops what was queued before it: the first frame after it, of the settings now in force (Normal with
+    // live compression and Average are different hardware settings, so the stamp moved)
     ui.m.run = RunState::Run;
     ui.step(0.05);
-    shared.lock().unwrap().queue.push_back(flat_frame(3, 0.0));
+    let stamp = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..flat_frame(3, 0.0) });
     ui.step(0.05);
     assert_eq!(mid(&ui), 0.0, "the first record after the mode change blended into the old average");
 }
@@ -1198,6 +1244,7 @@ fn fast_path_bands_draw_as_the_whole_map() {
                         fixed_ti: None,
                         hw_avg: false,
                         basic: Default::default(),
+                        ..Default::default()
                     }
                 })
                 .collect();
@@ -1254,6 +1301,7 @@ fn statistics_take_every_frame_of_the_fast_path() {
             fixed_ti: None,
             hw_avg: false,
             basic: Default::default(),
+            ..Default::default()
         }
     };
     let shared: crate::board::HwShared = Default::default();
@@ -1332,17 +1380,19 @@ fn statistics_of_the_fast_path_leave_out_what_pairs_cannot_give() {
     assert_eq!(counts(&ui), [0, 11, 0], "Max of every frame, no Mean or Std dev of pairs");
     // live-compression pairs: a raw record, then pair frames; only the raw one counts
     ui.clear_display();
+    let stamp = ui.m.hw_stamp;
     ui.m.run = RunState::Run;
-    shared.lock().unwrap().queue.push_back(frame(11, false, n));
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp, ..frame(11, false, n) });
     ui.step(0.05);
     assert_eq!(counts(&ui), [1, 1, 1]);
-    shared.lock().unwrap().queue.extend((12..=21).map(|s| frame(s, true, n)));
+    shared.lock().unwrap().queue.extend((12..=21).map(|s| crate::board::Frame { stamp, ..frame(s, true, n) }));
     ui.step(0.05);
     assert_eq!(counts(&ui), [1, 1, 1], "values of live-compression pairs counted");
     crate::deepmeas::force(None);
 }
 
-/// The fast path takes what fits into its time budget: the newest frames, the older ones are counted as dropped.
+/// The fast path takes the queued frames oldest first up to the queue's bound and leaves the rest for the next step,
+/// none counted as dropped (draw-pipeline plan, step 3b); what fits into its time budget is measured, not a limit.
 #[test]
 fn fast_path_keeps_to_its_budget() {
     use super::*;
@@ -1356,13 +1406,12 @@ fn fast_path_keeps_to_its_budget() {
     };
     shared.lock().unwrap().queue.extend((1..=100).map(frame));
     let mut src = Source::Hw { shared: shared.clone(), seen: 0 };
-    let got = src.drain_newest(30);
-    assert_eq!(got.iter().map(|f| f.seq).collect::<Vec<_>>(), (70..=99).collect::<Vec<_>>());
+    let got = src.drain_newest();
+    assert_eq!(got.iter().map(|f| f.seq).collect::<Vec<_>>(), (1..=99).collect::<Vec<_>>());
     let g = shared.lock().unwrap();
-    assert_eq!((g.queue.len(), g.queue[0].seq, g.dropped), (1, 100, 69));
+    assert_eq!((g.queue.len(), g.queue[0].seq, g.dropped, g.take), (1, 100, 0, crate::board::QUEUE_MAX + 1));
     drop(g);
     let mut ui = crate::ui::testkit::demo_ui();
-    assert_eq!(ui.fast_max(), crate::board::QUEUE_MAX);
     // nothing else in the screen: 28 ms; a slow screen leaves at least 5
     assert_eq!(ui.fast_budget(), 28.0);
     ui.times.render = 40.0;
@@ -1795,15 +1844,16 @@ fn the_frame_loop_counts_a_frame_on_the_other_slope_and_does_not_draw_it() {
 #[test]
 fn the_fast_budget_follows_the_period_of_the_frame_clock() {
     let b = |period: f32, other: f32, show: f32| crate::ui::Ui::fast_budget_of(period, other, show);
-    assert_eq!(b(33.333, 0.0, 0.0), 28.0, "the timer, nothing else in the step: as before");
-    assert_eq!(b(33.333, 2.0, 6.0), 23.0, "the timer: 31 ms less the rest, as before");
+    let timer = crate::pacing::period_ms_of(None);
+    assert_eq!(b(timer, 0.0, 0.0), 28.0, "the timer, nothing else in the step: as before");
+    assert_eq!(b(timer, 2.0, 6.0), 23.0, "the timer: 31 ms less the rest, as before");
     assert!((b(30.8, 2.0, 6.0) - 20.467).abs() < 1e-3, "flip clock: 2.53 ms less than on the timer");
     assert!(b(30.8, 0.0, 0.0) <= 30.8 - 5.3 + 1e-3);
     assert_eq!(b(30.8, 20.0, 10.0), 5.0, "never below 5 ms");
     // the period: three vblanks of the panel on the flip clock, the timer's otherwise
-    assert_eq!(crate::pacing::period_us_of(Some(97.4)), 30_800);
-    assert_eq!(crate::pacing::period_us_of(None), 33_333);
-    assert_eq!(crate::pacing::period_us_of(Some(0.0)), 33_333, "no refresh: the timer");
+    assert_eq!(crate::pacing::period_ns_of(Some(97.4)), 30_800_821);
+    assert_eq!(crate::pacing::period_ns_of(None), 33_333_333, "the timer's period exactly");
+    assert_eq!(crate::pacing::period_ns_of(Some(0.0)), 33_333_333, "no refresh: the timer");
 }
 
 // From the review of #602: after a Clear (no running average yet) the oldest queued frame starts the average and the
@@ -1835,6 +1885,7 @@ fn average_starts_from_the_oldest_queued_frame_and_skips_fpga_averages() {
             fixed_ti: None,
             hw_avg: seq == 3,
             basic: Default::default(),
+            ..Default::default()
         }
     };
     let shared: crate::board::HwShared = Default::default();
@@ -1913,4 +1964,29 @@ fn spectrum_panes_request_native_and_deep_raw_samples() {
     ui.m.spec_src = WaveId::Ref(0);
     assert!(!ui.needs_raw(), "a stored source does not need hardware reads");
     crate::deepmeas::force(None);
+}
+
+// Break it catches: Auto memory offered where it does nothing (a fixed depth, the demo) or missing on the hardware with
+// Auto depth, and a menu step that does not reach the settings of the acquisition thread.
+#[test]
+fn auto_memory_shows_with_auto_depth_on_the_hardware_and_reaches_the_acquisition() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x - 500e-6).abs() < 1e-9).unwrap();
+    ui.m.run = RunState::Run;
+    assert!(ui.items(MenuId::Acquire).contains(&Item::AcqAutoDepth));
+    let want = |ui: &mut Ui| {
+        ui.step(0.02);
+        let g = shared.lock().unwrap();
+        let s = g.want.as_ref().unwrap();
+        (s.depth, s.sample_rate.map(|r| r.get()))
+    };
+    assert_eq!(want(&mut ui), (100_000, None));
+    ui.adjust(Item::AcqAutoDepth, 1);
+    assert_eq!(ui.m.auto_depth, AutoDepth::Screen);
+    assert_eq!(want(&mut ui), (70_312, Some(12_500_000)));
+    ui.m.mdepth = mdepths().iter().position(|d| d.1 == 100_000).unwrap();
+    assert!(!ui.items(MenuId::Acquire).contains(&Item::AcqAutoDepth));
+    assert!(!crate::ui::testkit::demo_ui().items(MenuId::Acquire).contains(&Item::AcqAutoDepth));
 }

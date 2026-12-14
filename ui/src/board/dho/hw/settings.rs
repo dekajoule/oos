@@ -1,7 +1,8 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! The hardware settings for the UI model (`settings`): roll and scan switching, Auto depth, live compression,
+//! The hardware settings for the UI model (`settings`): roll and scan switching, Auto depth and its record
+//! (`Model::auto_depth`), live compression,
 //! averaging, hardware segments and the UI trigger as a TPU trigger. A new field of `Settings` that follows the
 //! model is filled here.
 
@@ -11,7 +12,7 @@ use super::serial::{hw_serial, serial_lines_acquired};
 use super::units::header_probe;
 use crate::board::Slow;
 use crate::model::*;
-use oos_hal::dho::seq::{Chan, Couple, Segments, Settings, Trig};
+use oos_hal::dho::seq::{self, Chan, Couple, Segments, Settings, Trig};
 use oos_hal::dho::{auxout, hz, roll, tpu, uarttrig};
 
 /// Time base from which the hardware source streams in roll mode: 200 ms/div (stock: 50 ms/div). Below it the stream
@@ -73,6 +74,44 @@ fn delay_depth(mask: u32, tdiv: f64, delay: f64, base: i128) -> i128 {
     // at most the deepest record of the board; `settings` then limits it to the channels' memory
     let want = ((2.0 * delay.abs() + 2.0 * tdiv) * full).ceil().min(125e6) as i128;
     ((want + 7) / 8 * 8).max(base)
+}
+
+/// Points a span of `span_fs` holds at `rate`, rounded up.
+fn points_in(span_fs: i128, rate: u64) -> i128 {
+    (span_fs * rate as i128 + hz::FS - 1) / hz::FS
+}
+
+/// Auto memory Screen (ADR 0104): the Auto record `s` (Extended) shortened to the screen and its margin of
+/// `screen_margin`, at the rate Extended takes (`Settings::sample_rate`, `hz::at_rate`: by `hz::prep`'s rule the
+/// shorter record would ask for another rate, mostly one no divider makes). A trigger delay lengthens it to reach from
+/// a division beyond the trigger to the delayed screen, as `delay_depth` does. `s` stays as it is where the record
+/// would not be shorter, or the dividers or the segment do not allow it.
+fn screen_record(s: &mut Settings) {
+    let Ok(extended) = seq::record_geometry(s) else { return };
+    let tdiv_fs = seq::tdiv_fs(s.tdiv);
+    let delay = seq::time_fs(s.delay).abs();
+    let screen = screen_margin(points_in(10 * tdiv_fs, extended.rate));
+    // the record is centred on the delayed screen: the trigger needs half a record beyond the delay
+    let points = if 2 * (delay + extended.dot_fs as i128) > screen * extended.dot_fs as i128 {
+        ((points_in(2 * (delay + tdiv_fs), extended.rate) + 7) / 8 * 8).max(screen)
+    } else {
+        screen
+    };
+    if points >= extended.memsel as i128 {
+        return;
+    }
+    let shorter = hz::at_rate(s.mask, extended.rate, points, seq::time_fs(s.delay));
+    if shorter.is_some_and(|p| p.rate == extended.rate && p.pre > 0 && p.post > 0) {
+        s.depth = points;
+        s.sample_rate = std::num::NonZeroU64::new(extended.rate);
+    }
+}
+
+/// The centred record of `s` as `seq::State::configure` makes it, before LA and hardware average. It cannot fail:
+/// without `Settings::sample_rate` it is `hz::prep`'s record, and `screen_record` sets a rate only for a record
+/// `hz::at_rate` accepted. A fallback here would hide a record `configure` refuses.
+fn record(s: &Settings) -> hz::Params {
+    seq::record_geometry(s).expect("screen_record sets a sample rate only for a record hz::at_rate accepts")
 }
 
 /// The hardware settings for the UI model.
@@ -154,6 +193,7 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
         mask,
         tdiv,
         depth,
+        sample_rate: None,
         ch,
         afe: program_afe,
         // LA line n: the stock source number 9 + n (trigger.md 2.2)
@@ -190,6 +230,7 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
             TrigCoup::HfReject => tpu::Coupling::HfReject,
         },
         frames: 1,
+        lead_unread: false,
         compress: 1,
         trigger: hw_trigger(m),
         window: None,
@@ -211,6 +252,9 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
     if !serial_lines_acquired(&s.trigger, s.mask) {
         s.trigger = Trig::Edge;
     }
+    if mdepths()[m.mdepth].1 == 0 && m.auto_depth == AutoDepth::Screen && slow_mode(m) == Slow::Off && s.la.is_none() {
+        screen_record(&mut s);
+    }
     if let Some(count) = hw_avg_count(m, &s) {
         s.mode = oos_hal::dho::acq::Mode::Average { count };
     }
@@ -221,18 +265,37 @@ pub fn settings(m: &Model, program_afe: bool) -> Settings {
 }
 
 /// The live compression for the model (compress.rs): the factor of `policy::compress::k_for` for the record of `s` where the
-/// model allows it (not in roll or scan), else none.
+/// model allows it (not in roll or scan), else none. The factor is for the time/div on screen: with the fine time base
+/// the record is that of the step above (`s.tdiv`), the screen shows less of it, and a factor for the step left fewer
+/// points per column than the pairs path of the drawing needs (`drawpipe::draw_frame`). Only where it gains
+/// (`policy::compress::gains`): a raw read slower than the recording, a raw record too long for the frame checks, or a
+/// short record whose batch plays only a crop that leaves out a real part of it (`play_window`, the played window on).
 pub(super) fn live_compress(m: &Model, s: &mut Settings) {
+    use crate::board::policy::compress;
     if slow_mode(m) != Slow::Off
-        || !crate::board::policy::compress::allowed(m)
+        || !compress::allowed(m)
         || s.la.is_some()
         || s.segments.is_some()
         || !matches!(s.mode, oos_hal::dho::acq::Mode::Normal)
     {
         return;
     }
-    let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
-    s.compress = crate::board::policy::compress::k_for(p.rate, s.tdiv, p.memsel);
+    // the record as `configure` places it: the delay moves its trigger point, and with it the crop (`play_window`)
+    let p = seq::placed_geometry(s).unwrap_or_else(|_| record(s));
+    // the raw frame's bytes, whatever factor `s` holds already
+    let floor = compress::k_min(seq::frame_bytes(&seq::raw_settings(s), &p));
+    let k = compress::k_for(p.rate, m.time_per_div() as f64, p.memsel, floor);
+    // the points of each channel a batch at that factor plays: its crop (`play_window`), else the whole record
+    let played = match live_crop(&Settings { compress: k, ..s.clone() }, &p) {
+        Some(((_, n, _), true)) => n as u32,
+        _ => p.memsel,
+    };
+    // how long the record lasts (`plan::record_ns`, built for the unit and the tests only)
+    let record_ns = (f64::from(p.memsel) * 1e9 / p.rate.max(1) as f64) as u64;
+    // the raw read's bytes per sample of each played channel (`seq::frame_bytes`: 2 x ratio a sample time)
+    if compress::gains(2 * u64::from(p.ratio) * p.rate, p.memsel, played, record_ns) {
+        s.compress = k;
+    }
 }
 
 /// A reader of every frame in the UI that the model does not show (protocol watch, XY: `Shared::needs_raw`) switches
@@ -247,6 +310,33 @@ pub(super) fn raw_for_ui(s: &mut Settings, needs_raw: bool) {
 /// (`seq::read_raw_again`) for the record the UI keeps.
 pub(super) fn raw_newest(b: &Settings, p: &hz::Params) -> bool {
     b.compress > 1 && p.memsel <= crate::board::policy::compress::MAX_DEPTH
+}
+
+/// The crop of a batch of the live compression (`raw_newest`) unless `acq.play_window = off`: the window of
+/// `policy::compress::crop` for the screen of `b.tdiv` (the record's step; a fine time base shows less of it) around
+/// the trigger point moved by `b.delay`, when `seq::crop_ok` plays it. None with the switch off, for a batch that is
+/// not compressed, already has a window (a deep record), is Single, or whose crop would save nothing; a refused crop is
+/// counted (`:SYSTem:STATe?`) and the whole record is read. STOP, the raw read again and the views after a STOP read
+/// the whole record (`seq::raw_settings`, `stop_plan`).
+pub(super) fn play_window(b: &Settings, p: &hz::Params) -> Option<(u32, i64)> {
+    let ((lo, n, k), ok) = live_crop(b, p)?;
+    crate::board::policy::compress::note_crop(ok.then_some((lo, n, k)));
+    ok.then_some((n as u32, lo - p.pre as i64))
+}
+
+/// The crop `play_window` asks for batch `b`, as (first point, points, k), and whether `seq::crop_ok` plays it; nothing
+/// counted. `live_compress` asks it with the factor it would set.
+fn live_crop(b: &Settings, p: &hz::Params) -> Option<((i64, i64, u32), bool)> {
+    use crate::board::policy::{compress, deep};
+    if !compress::play_window_on() || !raw_newest(b, p) || b.window.is_some() || b.single || p.rate == 0 {
+        return None;
+    }
+    let k = seq::compress_k(b, p);
+    let centre = p.pre as i64 + (b.delay * p.rate as f64).round() as i64;
+    let screen = deep::screen(b.tdiv, p.rate as f64);
+    let (lo, n) = compress::crop(screen, p.memsel as i64, p.pre as i64, centre, k as i64)?;
+    let ok = seq::crop_ok(&Settings { window: Some((n as u32, lo - p.pre as i64)), ..b.clone() }, p).is_ok();
+    Some(((lo, n, k), ok))
 }
 
 /// The AUX OUT set-up of the menu choice. Pass/fail takes the default pulse of `auxout::PassFail` (docs/fork/auxout.md).
@@ -266,7 +356,7 @@ fn hw_avg_count(m: &Model, s: &Settings) -> Option<u32> {
     if m.acq != AcqMode::Average || !m.avg_hw || slow_mode(m) != Slow::Off || s.la.is_some() || s.segments.is_some() {
         return None;
     }
-    let p = hz::avg_params(hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0));
+    let p = hz::avg_params(record(s));
     oos_hal::dho::avg::hw_count(m.avg_count).filter(|_| p.max_frames > 0)
 }
 
@@ -300,8 +390,7 @@ pub fn seg_max(m: &Model) -> Option<usize> {
     if !hw_segments_ok(m) {
         return None;
     }
-    let s = settings(m, false);
-    let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
+    let p = record(&settings(m, false));
     Some(hz::max_record_frames(p.seg) as usize).filter(|&n| n > 0)
 }
 
@@ -404,5 +493,111 @@ fn hw_trigger(m: &Model) -> Trig {
             },
             line: m.video_line,
         },
+    }
+}
+
+#[cfg(test)]
+mod auto_memory_tests {
+    use super::*;
+
+    /// The model at `tdiv` with channel mask `mask`, Auto depth and the record of `policy`.
+    fn model(mask: u32, tdiv: f32, policy: AutoDepth) -> Model {
+        let mut m = Model {
+            tscale: tscales().iter().position(|&t| (t - tdiv).abs() < tdiv * 1e-3).unwrap(),
+            trig_src: mask.trailing_zeros() as usize,
+            auto_depth: policy,
+            ..Default::default()
+        };
+        for c in 0..NCH {
+            m.ch[c].on = mask & (1 << c) != 0;
+        }
+        m
+    }
+
+    /// The record `seq::State::configure` makes for the model: (rate, points, pre, post).
+    fn configured(m: &Model) -> (u64, u32, u32, u32) {
+        let s = settings(m, false);
+        let (_, p) = seq::State::handover(s.mask, None).configure(&s, None, None).unwrap();
+        (p.rate, p.memsel, p.pre, p.post)
+    }
+
+    // Break it catches: Screen that takes the rate `hz::prep` asks for the shorter record (14.06 MSa/s at 500 us/div,
+    // which no divider makes), a record of other than the screen and an eighth, Screen that changes Extended's rate,
+    // and Extended that is no longer the Auto record of before.
+    #[test]
+    fn screen_keeps_the_extended_rate_with_a_shorter_record() {
+        for (mask, tdiv, rate, extended, screen) in [
+            (1, 1e-6f32, 1_250_000_000, 14_064, 14_064),
+            (3, 1e-6, 625_000_000, 7_032, 7_032),
+            (1, 10e-6, 625_000_000, 100_000, 70_312),
+            (3, 10e-6, 625_000_000, 70_312, 70_312),
+            (1, 500e-6, 12_500_000, 100_000, 70_312),
+            (15, 100e-6, 62_500_000, 100_000, 70_312),
+            (1, 10e-3, 500_000, 100_000, 56_256),
+        ] {
+            let at = |policy| configured(&model(mask, tdiv, policy));
+            let half = |n: u32| (n / 2, n - n / 2);
+            assert_eq!(
+                at(AutoDepth::Extended),
+                (rate, extended, half(extended).0, half(extended).1),
+                "{tdiv} {mask:#x}"
+            );
+            assert_eq!(at(AutoDepth::Screen), (rate, screen, half(screen).0, half(screen).1), "{tdiv} {mask:#x}");
+            let s = settings(&model(mask, tdiv, AutoDepth::Screen), false);
+            assert_eq!(s.sample_rate.is_some(), screen < extended, "{tdiv} {mask:#x}");
+            if screen < extended {
+                assert_ne!(hz::prep(mask, seq::tdiv_fs(tdiv as f64), screen as i128, 0).rate, rate);
+            }
+        }
+    }
+
+    // Break it catches: a time base or channel set where Screen takes another rate than Extended or a longer record,
+    // or where its record fails the configuration.
+    #[test]
+    fn screen_is_never_longer_and_never_at_another_rate() {
+        let mut shorter = 0;
+        for tdiv in tscales().iter().copied().filter(|&t| (t as f64) < ROLL_TDIV / 1.001) {
+            for mask in [1, 2, 3, 7, 15] {
+                let extended = configured(&model(mask, tdiv, AutoDepth::Extended));
+                let screen = configured(&model(mask, tdiv, AutoDepth::Screen));
+                assert_eq!(screen.0, extended.0, "{tdiv} s/div {mask:#x}");
+                assert!(screen.1 <= extended.1, "{tdiv} s/div {mask:#x}");
+                shorter += usize::from(screen.1 < extended.1);
+            }
+        }
+        assert!(shorter > 20, "{shorter}");
+    }
+
+    // Break it catches: Screen applied to a fixed depth, with the LA on (whose rate rule comes after) or in roll.
+    #[test]
+    fn screen_leaves_fixed_depths_the_la_and_roll_alone() {
+        let same = |f: &dyn Fn(&mut Model)| {
+            let (mut a, mut b) = (model(1, 500e-6, AutoDepth::Extended), model(1, 500e-6, AutoDepth::Screen));
+            f(&mut a);
+            f(&mut b);
+            assert_eq!(settings(&a, false), settings(&b, false));
+        };
+        same(&|m| m.mdepth = mdepths().iter().position(|d| d.1 == 100_000).unwrap());
+        same(&|m| m.la.on = true);
+        same(&|m| m.tscale = tscales().iter().position(|&t| t as f64 >= ROLL_TDIV).unwrap());
+    }
+
+    // Break it catches: a Screen record centred on a delayed screen that loses the trigger or the screen's edge.
+    #[test]
+    fn screen_with_a_delay_keeps_the_trigger_and_the_screen() {
+        for (delay, shorter) in [(-200e-6f32, false), (-60e-6, true), (0.0, true), (60e-6, true), (200e-6, false)] {
+            let mut m = model(1, 10e-6, AutoDepth::Extended);
+            m.delay = delay;
+            let extended = configured(&m);
+            m.auto_depth = AutoDepth::Screen;
+            let (rate, points, pre, post) = configured(&m);
+            assert_eq!(rate, extended.0);
+            assert_eq!(points < extended.1, shorter, "delay {delay}");
+            assert!(pre > 0 && post > 0, "delay {delay}");
+            let dot = 1.0 / rate as f64;
+            let (first, last) = (-(pre as f64) * dot, post as f64 * dot);
+            let (lo, hi) = (delay as f64 - 50e-6, delay as f64 + 50e-6);
+            assert!(first <= lo + dot && last >= hi - dot, "delay {delay}: {first}..{last}");
+        }
     }
 }

@@ -170,7 +170,7 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     // the view of the STOP read again as pairs: drawn, while the raw frame stays the record measured
     steps(&mut ui, 1);
     assert!(shared.lock().unwrap().stop_view.is_some(), "the UI asks for the view read again");
-    shared.lock().unwrap().replay = Some(view(3, true, pairs.clone()));
+    assert!(shared.lock().unwrap().keep_replay(view(3, true, pairs.clone())));
     steps(&mut ui, 2);
     check(&ui, "the view read as pairs");
     assert_eq!(ui.results.rows[0].n, counted, "the view counted in the statistics");
@@ -190,7 +190,7 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     for d in [-1, 1] {
         ui.adjust(Item::HScale, d);
         steps(&mut ui, 1);
-        shared.lock().unwrap().replay = Some(view(4, true, pairs.clone()));
+        assert!(shared.lock().unwrap().keep_replay(view(4, true, pairs.clone())));
         steps(&mut ui, 2);
         check(&ui, "a new view read as pairs");
         assert!(ui.results.rows.iter().all(|s| s.n == 0), "the record of the STOP counted for the view");
@@ -200,15 +200,24 @@ fn stop_measures_the_final_raw_frame_while_the_views_are_drawn_from_pairs() {
     // far zoomed in the thread reads every sample of the view: that window is the record measured, as before
     ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 10e-6).abs() < 1e-11).unwrap();
     steps(&mut ui, 1);
-    shared.lock().unwrap().replay = Some(view(5, false, vec![3.0; n]));
+    assert!(shared.lock().unwrap().keep_replay(view(5, false, vec![3.0; n])));
     steps(&mut ui, 2);
     assert_eq!(measured(&ui), Some(5));
     assert_eq!(drawn(&ui), None, "the raw window is drawn as the record shown");
+    let raw = ui.channel_page(0, true, 1, 0).unwrap().0;
+    assert_eq!(raw.len(), n, "RAW retains the accepted capture across a far raw view");
+    assert_eq!(raw[..200], raw_head[..]);
+    ui.m.meas_full_record = true;
+    ui.measure_last();
+    assert!((ui.meas(0, Meas::Vavg) - 0.5).abs() < 1e-3, "full-record measurement uses the accepted capture");
+    ui.m.meas_full_record = false;
+    ui.measure_last();
+
     assert!((ui.meas(0, Meas::Vavg) - 3.0).abs() < 1e-3, "mean of the raw window {}", ui.meas(0, Meas::Vavg));
     // zoomed out again: pairs, measured from the raw frame of the STOP again
     ui.m.tscale = tscales().iter().position(|&t| (t as f64 - 1e-3).abs() < 1e-9).unwrap();
     steps(&mut ui, 1);
-    shared.lock().unwrap().replay = Some(view(6, true, pairs.clone()));
+    assert!(shared.lock().unwrap().keep_replay(view(6, true, pairs.clone())));
     steps(&mut ui, 2);
     assert_eq!((measured(&ui), drawn(&ui)), (Some(2), Some((6, true))));
     check(&ui, "pairs after the raw window");
@@ -301,7 +310,13 @@ fn clear_in_stop_keeps_the_hardware_held() {
     ui.step(0.05);
     ui.step(0.05);
     assert!(ui.last[0].is_some() && shared.lock().unwrap().hold);
+    ui.stop.final_until = Some(ui.now + STOP_FINAL_WAIT);
+    let old_stamp = ui.m.hw_stamp;
     ui.clear_display();
+    assert_ne!(ui.m.hw_stamp, old_stamp);
+    // A final raw read that started before CLEAR finishes after it.
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp: old_stamp, ..frame(2) });
+    assert!(ui.channel_page(0, true, 1, 0).is_none(), "Clear must discard the accepted STOP capture immediately");
     for _ in 0..3 {
         ui.step(0.05);
     }
@@ -352,8 +367,9 @@ fn run_after_stop_takes_no_frame_from_before() {
     ui.m.run = RunState::Run;
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(2), "a frame acquired before the RUN became the first record of the run");
-    // what the thread acquires after the RUN is taken
-    shared.lock().unwrap().queue.push_back(frame(4));
+    // what the thread acquires after the RUN, under the identity the RUN published, is taken
+    let run = ui.m.hw_stamp;
+    shared.lock().unwrap().queue.push_back(crate::board::Frame { stamp: run, ..frame(4) });
     ui.step(0.05);
     assert_eq!(seq(&ui), Some(4));
     crate::deepmeas::force(None);
@@ -460,4 +476,264 @@ fn default_keeps_the_stamps_of_the_hardware_session() {
     ui.key(crate::ui::key::DEFAULT);
     assert!(ui.m.hw_avg_clear >= clear, "the average count went back");
     assert!(single(&mut ui), "the SINGLE after Default never ended");
+}
+
+#[test]
+fn raw_fallback_and_no_trigger_run_retain_the_accepted_envelope_capture() {
+    use super::*;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let frame = |seq, envelope, value| crate::board::Frame {
+        seq,
+        envelope,
+        dt: 1e-9,
+        pre: 500,
+        ch: [vec![value; 1000], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1e9, 10_000_000),
+        ..Default::default()
+    };
+    let capture = crate::wave::hw_record(&ui.m, frame(1, true, 0.5));
+    let expected: Vec<f32> = capture.ch[0].iter().map(|v| if v.is_finite() { *v } else { 0.0 }).collect();
+    ui.stop.raw = Some(capture);
+    ui.last[0] = Some(crate::wave::hw_record(&ui.m, frame(2, false, 3.0)));
+    ui.m.run = RunState::Stop;
+    assert_eq!(ui.channel_page(0, true, 1, 0).unwrap().0, expected);
+    ui.m.run = RunState::Run;
+    ui.step(0.01);
+    assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, 1);
+    assert!(ui.stop.raw.is_none());
+    assert!(shared.lock().unwrap().queue.is_empty());
+}
+
+/// The origin of STOP's read again in the probes below: the record the screen saw, one the queue left out (an obsolete
+/// view) before the screen saw it, or none (the batch gave its newest no number).
+#[derive(Clone, Copy)]
+enum Origin {
+    Seen,
+    LeftOut,
+    Absent,
+}
+
+/// Records while running (1, and 2 as `origin` says), STOP's read again of record 2 (its own number 3), record 4 after
+/// RUN, through the frame loop without the deposit workers (draw-pipeline plan, step 2a). Per delivery: the screen's
+/// share of `used`, the balance of what the test acquired against used, left out by the queue and still queued, and
+/// what the step's picture showed.
+fn stop_reread_probe(origin: Origin) -> Vec<(u64, bool, Option<crate::stages::Picture>)> {
+    use super::*;
+    let _out = crate::drawpipe::keep_out();
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let wave = (0..4096).map(|i| ((i as f32 - 2048.0) / 300.0).sin()).collect();
+    let f = crate::board::Frame { dt: 1e-9, pre: 2048, ch: [wave, vec![], vec![], vec![]], ..Default::default() };
+    let mut acquired = 0;
+    let mut out = Vec::new();
+    for run in [true, false, true] {
+        ui.m.run = if run { RunState::Run } else { RunState::Stop };
+        ui.step(0.02);
+        let mut hw = crate::board::lock(&shared);
+        let stamp = ui.m.hw_stamp;
+        let frame = |seq, stamp| crate::board::Frame { seq, stamp, ..f.clone() };
+        if !run {
+            let known = !matches!(origin, Origin::Absent);
+            hw.queue.push_back(crate::board::Frame { reread: true, origin: known.then_some(2), ..frame(3, stamp) });
+            hw.final_ack = hw.final_req;
+        } else if acquired == 0 {
+            hw.queue.push_back(frame(1, stamp));
+            match origin {
+                Origin::Seen => hw.queue.push_back(frame(2, stamp)),
+                // of settings the screen has left: counted an obsolete view when the screen takes from the queue
+                Origin::LeftOut => hw.queue.push_back(frame(2, stamp.wrapping_sub(1))),
+                Origin::Absent => {}
+            }
+        } else {
+            hw.queue.push_back(frame(4, stamp));
+        }
+        acquired += hw.queued();
+        drop(hw);
+        ui.step(0.02);
+        assert!(run || ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).is_some_and(|r| r.frame.reread));
+        let hw = crate::board::lock(&shared);
+        let balanced = acquired == ui.counts.used + hw.dropped + hw.queued();
+        out.push((ui.counts.used, balanced, ui.counts.picture));
+    }
+    out
+}
+
+// Break it catches: STOP's read again counted used, of a record the screen saw, of one the queue left out before the
+// screen saw it (used and left out both), or without the number of its record; a step that shows only the read again
+// classed as a new picture (`:SYSTem:PIPeline:PICTures?`).
+#[test]
+fn a_stop_read_again_earns_no_use_whatever_its_origin() {
+    use crate::stages::Picture::{New, NoBatch};
+    for (origin, used) in [(Origin::Seen, [2, 2, 3]), (Origin::LeftOut, [1, 1, 2]), (Origin::Absent, [1, 1, 2])] {
+        let got = stop_reread_probe(origin);
+        let want: Vec<_> = used.iter().zip([New, NoBatch, New]).map(|(&u, p)| (u, true, Some(p))).collect();
+        assert_eq!(got, want, "origin {}", ["seen", "left out", "absent"][origin as usize]);
+    }
+}
+
+// Break it catches: an AC trigger that moved the record to a crossing of the software level far from the hardware
+// point (trigger.md 7), which STOP then kept as the origin of the record shown and of every view after it
+#[test]
+fn stop_keeps_the_hardware_point_of_an_ac_record_without_a_near_edge() {
+    use super::*;
+    crate::deepmeas::force(Some(false));
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-9).unwrap();
+    (ui.m.trig_level, ui.m.trig_coup, ui.m.ch[0].offset) = (0.0, TrigCoup::Ac, 0.0);
+    for c in 1..NCH {
+        ui.m.ch[c].on = false;
+    }
+    // the only rising crossing of the frame's mean 2000 samples after the hardware point, beyond the near window
+    let (n, dt) = (12_500usize, 0.8e-9);
+    let v: Vec<f32> = (0..n).map(|k| if k >= n / 2 + 2000 { 1.0 } else { -1.0 }).collect();
+    let ch = [v, Vec::new(), Vec::new(), Vec::new()];
+    let f = crate::board::Frame { seq: 1, dt, pre: n / 2, ch, acq: (1.0 / dt, n), ..Default::default() };
+    shared.lock().unwrap().queue.push_back(f);
+    ui.step(0.05);
+    // the record's origin as a sample of its frame, and the frame's number
+    let origin = |ui: &Ui| {
+        let r = ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).expect("a record of samples");
+        (r.frame.seq, r.i0 as f64 - r.t0 / r.frame.dt)
+    };
+    let at_pre = |ui: &Ui, what: &str| {
+        let (seq, ti) = origin(ui);
+        assert!(seq == 1 && (ti - (n / 2) as f64).abs() < 1e-6, "{what}: origin {ti} of record {seq}");
+    };
+    at_pre(&ui, "RUN");
+    ui.m.run = RunState::Stop;
+    ui.step(0.05);
+    {
+        let mut g = shared.lock().unwrap();
+        g.final_ack = g.final_req;
+    }
+    ui.step(0.05);
+    ui.step(0.05);
+    at_pre(&ui, "STOP");
+    assert_eq!(ui.stop.ti_off, Some(0.0));
+    // a new view of the record of the STOP keeps it
+    ui.adjust(Item::HScale, -1);
+    ui.step(0.05);
+    ui.step(0.05);
+    at_pre(&ui, "a new view");
+    crate::deepmeas::force(None);
+}
+
+// Break it catches: a view of a deep record the thread reads again in STOP (`hw::stop`, `Frame::fixed_ti` at the
+// hardware point) drawn without the software offset of the record shown at the STOP (`stop.ti_off`), so the edge of the
+// last RUN picture jumps in the zoom of the same event; or a near-only frame (trigger.md 7) whose only crossing lies
+// far from the hardware point moved there in STOP after RUN kept the point.
+#[test]
+fn a_stop_view_read_again_keeps_the_trigger_of_the_last_run_picture() {
+    use super::*;
+    crate::deepmeas::force(Some(false));
+    // the rising step after the hardware point: 40 samples, inside the near window; 2000, outside it
+    for (after, mode) in [(40usize, TrigMode::Auto), (2000, TrigMode::Normal)] {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.tscale = tscales().iter().position(|&x| (x - 1e-6).abs() < 1e-9).unwrap();
+        (ui.m.trig_level, ui.m.trig_mode, ui.m.ch[0].offset) = (0.0, mode, 0.0);
+        for c in 1..NCH {
+            ui.m.ch[c].on = false;
+        }
+        let step_at = |n: usize, k: usize| -> Vec<f32> { (0..n).map(|i| if i >= k { 1.0 } else { -1.0 }).collect() };
+        // a full-rate frame of a record ten times as deep: STOP reads its views again from the ring
+        let (n, dt) = (12_500usize, 0.8e-9);
+        let deep = (1.0 / dt, 10 * n);
+        let ch = [step_at(n, n / 2 + after), Vec::new(), Vec::new(), Vec::new()];
+        let run = crate::board::Frame { seq: 1, dt, pre: n / 2, ch, acq: deep, full_rate: true, ..Default::default() };
+        shared.lock().unwrap().queue.push_back(run);
+        ui.step(0.05);
+        // the trigger of the record shown as a sample of its frame, and the frame's number
+        let origin = |ui: &Ui| {
+            let r = ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).expect("a record of samples");
+            (r.frame.seq, r.i0 as f64 - r.t0 / r.frame.dt)
+        };
+        let (seq, ti) = origin(&ui);
+        let moved = ti - (n / 2) as f64;
+        assert_eq!(seq, 1, "after {after}: the RUN record");
+        match after {
+            40 => assert!((moved - 40.0).abs() <= 1.0, "a near edge is taken: {moved} samples after the point"),
+            _ => assert!(moved.abs() < 1e-6, "a far crossing leaves the point: moved {moved}"),
+        }
+        ui.m.run = RunState::Stop;
+        ui.step(0.05);
+        {
+            let mut g = shared.lock().unwrap();
+            g.final_ack = g.final_req;
+        }
+        ui.step(0.05);
+        ui.step(0.05);
+        assert_eq!(ui.stop.ti_off.map(|o| (o / dt * 1e6).round() / 1e6), Some((moved * 1e6).round() / 1e6));
+        // zoomed in: the thread reads the part of the record around the event again, its trigger at the hardware point
+        ui.adjust(Item::HScale, -1);
+        ui.step(0.05);
+        assert!(shared.lock().unwrap().stop_view.is_some(), "after {after}: the UI asks for the view read again");
+        let (m, at) = (6000usize, 3000usize);
+        let ch = [step_at(m, at + after), Vec::new(), Vec::new(), Vec::new()];
+        let view = crate::board::Frame {
+            seq: 2,
+            dt,
+            pre: at,
+            fixed_ti: Some(at as f64),
+            ch,
+            acq: deep,
+            full_rate: true,
+            ..Default::default()
+        };
+        assert!(shared.lock().unwrap().keep_replay(view));
+        ui.step(0.05);
+        ui.step(0.05);
+        let (seq, ti) = origin(&ui);
+        assert_eq!(seq, 2, "after {after}: the view read again is shown");
+        let got = ti - at as f64;
+        assert!((got - moved).abs() < 1e-6, "after {after}: STOP view {got} samples from the point, RUN {moved}");
+    }
+    crate::deepmeas::force(None);
+}
+
+// Break it catches: a start edge that leaves the history or a hardware segment selected when segmented recording is
+// off (the next STOP then refuses the final raw frame), that discards the history records then, or that keeps the raw
+// frame of a record shown from playback, so that a STOP before a record of this run asks the hardware for a final
+// frame on behalf of the record played. A history record has no raw frame, a hardware segment's has one.
+#[test]
+fn starting_without_segments_leaves_playback_and_stop_takes_no_final_frame_of_it() {
+    use super::*;
+    // the screen's own frame loop, as on the host: the deposit workers of another test must not take the records
+    let _out = crate::drawpipe::keep_out();
+    let frame = |seq: u64| crate::board::Frame {
+        seq,
+        dt: 1e-9,
+        pre: 500,
+        ch: [vec![0.5; 1000], Vec::new(), Vec::new(), Vec::new()],
+        acq: (1e9, 1000),
+        ..Default::default()
+    };
+    for mode in [TrigMode::Auto, TrigMode::Single] {
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.segments = 0;
+        ui.m.run = RunState::Run;
+        shared.lock().unwrap().queue.push_back(frame(1));
+        ui.step(0.02);
+        ui.history_step(-1);
+        ui.step(0.02);
+        assert!(ui.history.pos.is_some());
+        // a hardware segment shown as an earlier recording left it: selected, with its view, stamps and raw frame
+        (ui.seg.pos, ui.seg.view, ui.seg.times) = (Some(3), Some(Default::default()), vec![Some(0.0)]);
+        let raw = crate::wave::Raw { frame: std::sync::Arc::new(frame(9)), i0: 0, i1: 8, t0: 0.0, conditioned: true };
+        ui.last[0].as_mut().unwrap().raw = Some(raw);
+        let n = ui.history.recs.len();
+        assert!(n > 0);
+        ui.m.trig_mode = mode;
+        ui.m.run = RunState::Run;
+        ui.step(0.02);
+        assert!(ui.history.pos.is_none() && ui.seg.pos.is_none(), "{mode:?}");
+        assert!(ui.seg.view.is_none() && ui.seg.times.is_empty(), "{mode:?}");
+        assert_eq!((ui.history.recs.len(), shared.lock().unwrap().seg.run), (n, 0), "{mode:?}");
+        // the record shown is still the one played, now without a raw frame: STOP has no frame of this run to finish
+        assert!(ui.last[0].as_ref().is_some_and(|r| r.raw.is_none()), "{mode:?}");
+        assert!(!ui.stop_wants_final(), "{mode:?}");
+    }
 }

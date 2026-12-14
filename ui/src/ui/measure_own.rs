@@ -110,7 +110,7 @@ impl Ui {
             match key.source {
                 WaveId::Ref(i) => MeasureSamples::Owned(self.refs.get(i)?.as_ref()?.v[k.lo..k.hi].to_vec()),
                 WaveId::Ch(c) => {
-                    let record = self.last[0].as_ref()?;
+                    let record = self.measurement_record(self.last[0].as_ref()?);
                     let (values, _, _) = self.measurement_channel_samples(record, c)?;
                     if let Some(raw) = record.raw.as_ref().filter(|raw| {
                         let original = &raw.frame.ch[c];
@@ -252,6 +252,25 @@ impl Ui {
         self.azr.own_measure.borrow().pending.iter().any(|request| request.key == key && self.request_current(*request))
     }
 
+    /// A remote query of measurement `kind` of `source` waits for the worker (ADR 0109, `Awaited::Measure`): the value
+    /// of the record measured now is asked of it, and no value of a record of the same settings stands in
+    /// (`computing_like_last`). A running roll or scan, and a row with its own levels while the acquisition runs, are
+    /// replaced faster than the worker answers and keep no earlier value: their query answers at once, as before.
+    pub(in crate::ui) fn meas_number_waits(&self, source: WaveId, kind: Meas) -> bool {
+        if !self.meas_number_computing(source, kind) {
+            return false;
+        }
+        let running = self.m.run == RunState::Run;
+        match source {
+            WaveId::Ref(_) => true,
+            WaveId::Ch(_) if self.own_params(kind, source).is_some() => !running,
+            WaveId::Ch(c) => {
+                let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
+                !(running && frame.is_some_and(|f| f.roll || f.scan)) && !self.computing_like_last(c)
+            }
+        }
+    }
+
     /// Labels only use the matching row analysis; an evicted large analysis may
     /// omit annotations while its numeric value remains cached and available.
     pub(in crate::ui) fn meas_number_analysis(
@@ -267,9 +286,21 @@ impl Ui {
 }
 
 #[cfg(test)]
+impl Ui {
+    pub(in crate::ui) fn wait_reference_job(&self) -> bool {
+        let mut worker = self.azr.ref_measure_worker.borrow_mut();
+        if let Some(worker) = worker.as_mut().filter(|worker| worker.busy()) {
+            worker.wait_ready();
+            true
+        } else {
+            false
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{Duration, Instant};
 
     fn reference(count: usize) -> Ui {
         let mut ui = crate::ui::testkit::demo_ui();
@@ -305,17 +336,46 @@ mod tests {
         ui.meas_own.rows.insert((kind, id), MeasOwn { refs_set: true, low, high, ..MeasOwn::shared(&ui.m) });
     }
 
-    fn wait(ui: &mut Ui, kinds: &[Meas]) -> Vec<f64> {
-        let end = Instant::now() + Duration::from_secs(15);
-        loop {
+    fn wait(ui: &mut Ui, kinds: &[Meas], release: Option<&std::sync::mpsc::Sender<()>>) -> Vec<f64> {
+        for _ in 0..=kinds.len() + NREF + 1 {
             ui.poll_reference_measurements();
             let values: Vec<_> = kinds.iter().map(|&kind| ui.meas_number(WaveId::Ref(0), kind)).collect();
             if values.iter().all(|v| v.is_finite()) {
                 return values;
             }
-            assert!(Instant::now() < end, "custom row jobs did not finish: {values:?}");
-            std::thread::sleep(Duration::from_millis(2));
+            let mut worker = ui.azr.ref_measure_worker.borrow_mut();
+            let worker = worker.as_mut().expect("custom row worker");
+            assert!(worker.busy(), "no job for pending rows: {values:?}");
+            if let Some(release) = release {
+                release.send(()).unwrap();
+            }
+            worker.wait_ready();
         }
+        panic!("custom row jobs did not finish");
+    }
+
+    #[test]
+    fn full_record_own_job_retains_the_capture_after_a_raw_view() {
+        let mut ui = reference(600_000);
+        let values = ui.refs[0].as_ref().unwrap().v.to_vec();
+        let frame = Arc::new(crate::board::Frame {
+            seq: 11,
+            dt: 1e-9,
+            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            ..Default::default()
+        });
+        let record = crate::wave::to_record(&frame, &ui.m, 3600, 600e-6, 0.0);
+        ui.stop.raw = Some(record.clone());
+        let mut view = record;
+        view.raw = None;
+        ui.last[0] = Some(view);
+        let (key, _) = ui.own_key(WaveId::Ch(0), MeasOwn::shared(&ui.m)).unwrap();
+        let job = ui.own_job(key).unwrap();
+        let MeasureSamples::Native { frame: retained, lo, hi, .. } = job.samples else {
+            panic!("a full capture must not be copied from the raw view");
+        };
+        assert!(Arc::ptr_eq(&retained, &frame));
+        assert_eq!((lo, hi), (0, 600_000));
     }
 
     #[test]
@@ -337,12 +397,13 @@ mod tests {
         let mut ui = reference(600_000);
         custom(&mut ui, Meas::Rise, 0.1, 0.9);
         custom(&mut ui, Meas::Fall, 0.2, 0.8);
-        let start = Instant::now();
+        let (worker, release) = RefMeasureWorker::paused();
+        *ui.azr.ref_measure_worker.borrow_mut() = Some(worker);
         assert!(ui.meas_number(WaveId::Ref(0), Meas::Rise).is_nan());
         assert!(ui.meas_number(WaveId::Ref(0), Meas::Fall).is_nan());
-        assert!(start.elapsed() < Duration::from_millis(250), "render reader blocked");
+        assert_eq!(ui.azr.ref_measure_worker.borrow().as_ref().unwrap().submitted, 1);
         assert!(ui.meas_rows().iter().all(|row| row.computing));
-        let values = wait(&mut ui, &[Meas::Rise, Meas::Fall]);
+        let values = wait(&mut ui, &[Meas::Rise, Meas::Fall], Some(&release));
         assert!((values[0] - 79.2e-9).abs() < 3e-9, "{values:?}");
         assert!((values[1] - 59.4e-9).abs() < 3e-9, "{values:?}");
         let submitted = ui.azr.ref_measure_worker.borrow().as_ref().unwrap().submitted;
@@ -370,7 +431,7 @@ mod tests {
         let original = ui.refs[0].as_ref().unwrap().v.clone();
         ui.refs[0].as_mut().unwrap().v = original;
         ui.workflow_epoch = ui.workflow_epoch.wrapping_add(1);
-        let value = wait(&mut ui, &[Meas::Rise])[0];
+        let value = wait(&mut ui, &[Meas::Rise], None)[0];
         assert!((value - 59.4e-9).abs() < 3e-9, "{value}");
         let state = ui.azr.own_measure.borrow();
         assert!(!state.cached.iter().any(|cache| cache.key == old), "stale result entered the cache");

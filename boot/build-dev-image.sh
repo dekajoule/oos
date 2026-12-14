@@ -37,12 +37,12 @@ else
 fi
 # the initramfs is built in Docker: fail now, not after the Rust builds (a failed late step kept the OLD image). The
 # image's busybox, wpa_supplicant and e2fsck are built in arm64 containers.
+. "$root/tools/lib/portable.sh"
 . "$root/tools/lib/docker.sh"
 need_docker_arm64
 # the sources the image builds from: rootfs/deps.lock, and the stamps that say when a part is built again
 DEPS_LOCK="$root/rootfs/deps.lock"
 . "$root/rootfs/deps.sh"
-sha256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi; }
 owner="$(id -u):$(id -g)"
 ui="$root/ui/target/aarch64-unknown-linux-musl/release"
 # always rebuild (incremental), so the image never carries a stale binary
@@ -74,8 +74,8 @@ if dep_stale "$o/busybox" "$root/rootfs/build-busybox.sh" "$root/rootfs/busybox.
 	busybox; then
 	"$root/rootfs/build-busybox.sh"
 fi
-if [ ! -x "$o/wpa_cli" ] || dep_stale "$o/wpa_supplicant" "$root/rootfs/build-wlan-tools.sh" wpa_supplicant libnl \
-	libnl-musl-patch; then
+if [ ! -x "$o/wpa_cli" ] || dep_stale "$o/wpa_supplicant" "$root/rootfs/build-wlan-tools.sh" \
+	"$root/rootfs/wpa-config-roundtrip.c" wpa_supplicant libnl libnl-musl-patch openssl; then
 	"$root/rootfs/build-wlan-tools.sh"
 fi
 # Bluetooth: dbus-daemon, bluetoothd and btmon (docs/bluetooth.md)
@@ -83,8 +83,10 @@ if [ ! -x "$o/btmon" ] || [ ! -x "$o/dbus-daemon" ] || dep_stale "$o/bluetoothd"
 	glib-patch-2 pcre2 gettext gettext-patch-1 gettext-patch-2 gettext-patch-3 "$root/rootfs/build-bluez.sh"; then
 	"$root/rootfs/build-bluez.sh"
 fi
-# /oos is checked before it is mounted
-if dep_stale "$o/e2fsck" "$root/rootfs/build-fsck.sh" e2fsprogs; then "$root/rootfs/build-fsck.sh"; fi
+# /oos is checked before it is mounted, made by e2fsprogs' mke2fs at its first start, and journaled by its tune2fs
+if [ ! -x "$o/mke2fs" ] || [ ! -x "$o/tune2fs" ] || dep_stale "$o/e2fsck" "$root/rootfs/build-fsck.sh" e2fsprogs; then
+	"$root/rootfs/build-fsck.sh"
+fi
 # SSH (Dropbear, built by boot/unit-hook.sh): trusted public keys can be built into the image
 # (OOS_SSH_AUTHORIZED_KEYS); host keys and the password are made once on each scope, on /oos.
 ssh_seed="$root/rootfs/out/ssh-seed"
@@ -120,6 +122,9 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 	# Ask this exact receiver, rather than the host packer, which keys it trusts for staged installs.
 	/fpgad/oos-update staged-keys > $r/etc/oos-staged-keys
 	cp /wlan/wpa_supplicant /wlan/wpa_cli /wlan/e2fsck /wlan/kexec $r/bin/
+	# their own names: BusyBox has applets mke2fs and tune2fs as well
+	cp /wlan/mke2fs $r/bin/mke2fs-e2fsprogs
+	cp /wlan/tune2fs $r/bin/tune2fs-e2fsprogs
 	cp /wlan/dbus-daemon /wlan/bluetoothd /wlan/btmon $r/bin/
 	if [ -s /wlan/ssh-seed/authorized_keys ]; then
 		mkdir -p $r/etc/oos-ssh; cp /wlan/ssh-seed/authorized_keys $r/etc/oos-ssh/authorized_keys
@@ -164,7 +169,8 @@ docker run --rm --platform linux/arm64 -e OUT_OWNER="$owner" -e OOS_NO_AUTOACQ="
 '
 python3 -I "$here/oos-bootimg.py" build --kernel "$k/Image" --dtb "$out/$OOS_IMAGE_NAME.dtb" \
 	--ramdisk "$out/initramfs.cpio.gz" --name "$OOS_IMAGE_NAME" --out "$out/oos-dev.img"
-(cd "$out" && sha256 oos-dev.img > oos-dev.img.sha256 && cat oos-dev.img.sha256)
+img_sum=$(oos_hash sha256 "$out/oos-dev.img")
+printf '%s  oos-dev.img\n' "$img_sum" | tee "$out/oos-dev.img.sha256"
 # signed update package (docs/update.md): install on a running OOS through http://<scope>:8080/update
 # your own key if you have one, else the community key every OOS build trusts
 key="${OOS_UPDATE_KEY:-$HOME/.config/oos/update-signing.key}"

@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Thread placement on a big.LITTLE SoC (fork, docs/fork/perf-plan.md item 6). Without it the frame loop and the
-//! acquisition thread share both A72 of the RK3399 (`pin_to_big_cores`) and the GPU helper goes to every core
-//! (`to_all_cores`). With `perf.place = on`:
-//! the frame loop (and the GPU helper it starts) on the first big core, the acquisition thread on the second. Workers
-//! already go to the little cores (`to_little_cores`). Opt-in until measured on the unit; Linux only, a no-op elsewhere and on SoCs whose cores are
-//! all alike. The xdma interrupt goes to a little core from the rootfs (`/proc/irq/<n>/smp_affinity`), not from here.
+//! Thread placement on a big.LITTLE SoC (fork, docs/fork/perf-plan.md item 6), on by default (ADR 0111): the frame
+//! loop (and the GPU helper it starts) on the first big core, the acquisition thread on the second; workers already go
+//! to the little cores (`to_little_cores`). Verified on the unit (DHO924S, 2026-12-08): frame loop and GPU helper on
+//! cpu4, acquisition on cpu5, step times and gap p95 lower, records/s within ±7 %. `perf.place = off` is the way back
+//! to the old shared-big-core placement, not to unrestricted affinity: `main.rs` and `start_gpu` still call
+//! `pin_to_big_cores`, so the frame loop and the acquisition thread share both A72 of the RK3399, and the GPU helper
+//! goes to every core (`to_all_cores`). Linux only, a no-op elsewhere and on SoCs whose cores are all alike. The xdma
+//! interrupt goes to a little core from the rootfs (`oos-irq-place`, `/proc/irq/<n>/smp_affinity`), not from here.
 
 use std::path::Path;
 
@@ -70,14 +72,14 @@ fn little_of(cap: &[(usize, u32)]) -> Option<usize> {
     Some(cap.iter().filter(|x| x.1 < max).count()).filter(|&n| n > 0)
 }
 
-/// `perf.place = on` in system.conf (it also moves the xdma interrupts: rootfs `oos-irq-place`), or OOS_PLACE set
-/// (any value but empty or 0; off with those).
+/// Placement is on unless `perf.place = off` in system.conf (it also keeps the xdma interrupts where they are: rootfs
+/// `oos-irq-place`) or OOS_PLACE is empty or 0; OOS_PLACE=1 forces it on.
 fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| FLAG.get())
+    *ON.get_or_init(|| !OFF.get())
 }
 
-const FLAG: crate::sysconf::Flag = crate::sysconf::Flag { key: "perf.place", env: Some("OOS_PLACE"), on: "on" };
+const OFF: crate::sysconf::Flag = crate::sysconf::Flag { key: "perf.place", env: Some("OOS_PLACE"), on: "off" };
 
 /// The calling thread (and the threads and processes it starts after this) onto the CPUs of `r`, when placement is on.
 pub fn place(r: Role) {
@@ -168,11 +170,12 @@ pub fn all_cores() -> Vec<usize> {
         .collect()
 }
 
-/// Process `pid`, started by a thread on the fast cores, onto every core: the GPU helper (`gpu::Gpu::start`), unless
-/// `perf.place = on` keeps it with the frame loop. On the two A72 only it waited behind the frame loop and the
-/// acquisition thread (`realtime`) and the frame loop waited for it in turn; anywhere the kernel finds room it is done
-/// in time. Verified on the unit (DHO924S, 2026-11-26): Average at 4 channels 1 us/div, the screen's drawing and
-/// showing 8.2 -> 4.7 ms, waveforms a second +10 %; 4 channels Normal unchanged.
+/// Process `pid`, started by a thread on the fast cores, onto every core: the GPU helper (`gpu::Gpu::start`), only with
+/// `perf.place = off`; by default placement keeps it with the frame loop on the first big core. On the two A72 only
+/// it waited behind the frame loop and the acquisition thread (`realtime`) and the frame loop waited for it in turn;
+/// anywhere the kernel finds room it is done in time. Verified on the unit (DHO924S, 2026-11-26): Average at 4
+/// channels 1 us/div, the screen's drawing and showing 8.2 -> 4.7 ms, waveforms a second +10 %; 4 channels Normal
+/// unchanged.
 #[cfg(target_os = "linux")]
 pub fn to_all_cores(pid: libc::pid_t) {
     if !enabled() {
@@ -180,9 +183,10 @@ pub fn to_all_cores(pid: libc::pid_t) {
     }
 }
 
-/// The calling thread onto the fastest cores (RK3399: the two A72), and the processes it starts after this with it
-/// (the GPU helper then goes to every core, `to_all_cores`). System > Graphics = GPU: the frame loop compares and
-/// sends the layers there (on an A53 a frame's compare took three times as long).
+/// The calling thread onto the fastest cores (RK3399: the two A72), and the processes it starts after this with it,
+/// whatever `perf.place` says: by default `place` then narrows it to one big core; with `perf.place = off` this
+/// shared-big-core mask is what stays, and the GPU helper goes to every core (`to_all_cores`). System > Graphics =
+/// GPU: the frame loop compares and sends the layers there (on an A53 a frame's compare took three times as long).
 #[cfg(target_os = "linux")]
 pub fn pin_to_big_cores() {
     let little = little_cores();
@@ -198,8 +202,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn placement_is_on_without_a_setting_and_off_with_one() {
+        let on = |env: Option<&str>, conf: &str| !OFF.of(env, conf);
+        assert!(on(None, ""), "default on");
+        assert!(on(None, "perf.place = on\n"), "the old value stays on");
+        assert!(!on(None, "perf.place = off  # way back\n"));
+        assert!(!on(Some("0"), ""));
+        assert!(!on(Some(""), ""));
+        assert!(on(Some("1"), "perf.place = off\n"), "the environment variable wins");
+    }
+
+    #[test]
     fn the_switch_reads_both_files() {
-        FLAG.check_both_files();
+        OFF.check_both_files();
         FIFO_OFF.check_both_files();
     }
 

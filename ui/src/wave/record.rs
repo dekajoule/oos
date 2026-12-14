@@ -4,9 +4,11 @@
 //! A frame of the hardware made into a screen record: software trigger near the hardware trigger point, then the
 //! screen window. Board-neutral: it works on frames in volts.
 
-use crate::board::Frame;
+use super::samples::Samples;
+use crate::board::{Board, Frame};
 use crate::model::*;
 use crate::platform::Platform;
+use oos_dsp::edges::near::EdgeSeek;
 use std::sync::Arc;
 
 /// The level the software trigger looks for on the samples of the source: the set level, and with AC or LF-reject
@@ -41,12 +43,62 @@ pub fn trig_mean(m: &Model, v: &[f32]) -> f32 {
     }
 }
 
+/// Whether the trigger's coupling filters the source before its comparators (AC, LF reject): the software level then
+/// only comes close to the one the hardware decided on (`trig_mean`).
+pub fn trig_filtered(m: &Model) -> bool {
+    matches!(m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject)
+}
+
+/// The screen column of the trigger's near window (`oos_dsp::edges::near::near_col`). The workers
+/// (`drawpipe::refine_edge`) and the record path (`edge_near`: `to_record`, the sparse path, the record read again in
+/// STOP) take this one window, whatever each smooths to (a column of the map drawn into, one of the record's points)
+/// and whatever the size of that map; the board's played window keeps it as its margins
+/// (`board::policy::compress::crop_margin`).
+pub use oos_dsp::edges::near::near_col;
+
+/// Whether the software trigger of frame `f` takes an edge only in the near window of the hardware point
+/// (`EdgeSeek::near`) instead of up to half a screen: the one rule of the record path (`edge_near`) and the fast path
+/// (`drawpipe::refine_edge`, trigger.md 7). With AC or LF-reject coupling (`trig_filtered`) a farther crossing of the
+/// software level is not the one the comparators fired on; the raw window of a deep record holds millions of samples;
+/// an edge trigger on a frame read at the full rate (`Frame::full_rate`) fired on the sample at the hardware point; an
+/// edge trigger on a cropped frame of the live compression (`compress::cropped`, which compresses only under an edge
+/// trigger) holds that window and the screen, and no more (`board::policy::compress::crop_margin`): an edge farther
+/// away would move the screen past the crop. Other trigger types keep their search, as they fire at the end of their
+/// condition.
+pub fn trig_near_only(m: &Model, f: &Frame) -> bool {
+    let edge = m.trig_type == TrigType::Edge;
+    trig_filtered(m) || crate::deepmeas::deep_raw_frame(f) || (edge && (f.full_rate || crate::compress::cropped(f)))
+}
+
+/// Whether the hardware trigger point of frame `f` stands as its trigger where the samples show no edge (trigger.md 7):
+/// a filtered trigger path (coupling) can fire there, a deep raw window counts as triggered, and where only the near
+/// window counts every frame of Normal and Single was triggered (in Auto a frame read at the full rate may come from
+/// the timeout). For `edge_near` and `drawpipe::refine_edge`.
+pub fn trig_point_stands(m: &Model, f: &Frame) -> bool {
+    m.trig_coupling() != TrigCoup::Dc
+        || crate::deepmeas::deep_raw_frame(f)
+        || trig_near_only(m, f) && m.trig_mode != TrigMode::Auto
+}
+
 /// The software trigger of `to_record`: the event nearest the hardware trigger point as a fractional sample index
 /// of `f`, None without one (or in roll and scan).
 pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
+    trigger_point_in(f, f, m, n, window, t_first)
+}
+
+/// `trigger_point` of the frame `f` (its fields) with the samples `s` of its channels: the decoded frame, or its
+/// read-out words decoded only where the search reads them (`drawpipe`). The same samples give the same answer.
+pub fn trigger_point_in(
+    f: &Frame,
+    s: &(impl Samples + ?Sized),
+    m: &Model,
+    n: usize,
+    window: f64,
+    t_first: f64,
+) -> Option<f64> {
     // the software trigger looks only around the hardware trigger point: searching whole 100 k-point frames for
     // every record cost most of the frame time; the video trigger counts fields and keeps the whole frame
-    let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
+    let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
     // the hardware trigger already put the event near `pre`: look a tenth of a screen around it, plus the time the
     // trigger condition needs before its decision (pulse widths, timeouts, Nth-edge idle time)
@@ -57,35 +109,28 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
     } else {
         (f.pre.saturating_sub(near + span), (f.pre + near).min(len))
     };
-    let e: [f32; 0] = [];
-    let refs: [&[f32]; NCH] =
-        std::array::from_fn(|c| if f.ch[c].len() < hi || lo >= hi { &e[..] } else { &f.ch[c][lo..hi] });
+    // samples lo..hi of each channel that holds them, read only where a search needs them
+    let windows = |lo: usize, hi: usize| -> [std::borrow::Cow<'_, [f32]>; NCH] {
+        std::array::from_fn(|c| if s.len(c) < hi || lo >= hi { Default::default() } else { s.window(c, lo..hi) })
+    };
     // the hysteresis of the hardware comparators (0.3 div, trigger.md 2.3): with less, noise on an edge of the other
     // direction counts as an edge, and a slow noisy sine is drawn now on one, now on the other edge
     let hyst: [f32; NCH] = std::array::from_fn(|c| m.trig_hyst_div() * m.ch[c].volts_per_div());
-    // the protocol trigger decodes the frame: samples in turn (Peak detect) are read by the means of neighbours, as the
-    // decoder reads the record (`Record::alternates`)
-    let means: [Option<Vec<f32>>; NCH] = std::array::from_fn(|c| {
-        (m.trig_type == TrigType::Bus && frame_peak(f, m)).then(|| crate::trig::pair_means(refs[c]))
-    });
-    let refs: [&[f32]; NCH] = std::array::from_fn(|c| means[c].as_deref().unwrap_or(refs[c]));
-    let inp = oos_dsp::trigger::Input { ch: refs, dt: f.dt, hyst };
-    let usable = m.trig_channels().iter().enumerate().all(|(c, &u)| !u || !refs[c].is_empty());
     // plain edge trigger on a channel
-    let smooth = (m.trig_type == TrigType::Edge
+    let plain = m.trig_type == TrigType::Edge
         && m.trig_line().is_none()
         && !f.roll
         && !f.scan
         && f.fixed_ti.is_none()
-        && f.ch[m.trig_src].len() > 1)
-        .then(|| edge_near(f, m, n, window, t_first))
-        .flatten();
+        && s.len(m.trig_src) > 1;
+    let smooth = plain.then(|| edge_near_in(f, s, m, n, window, t_first)).flatten();
     let found = if let Some(t) = f.fixed_ti {
         // read again in STOP: the trigger of the record as it was shown
         Some(t)
     } else if f.roll || f.scan {
         None
-    } else if smooth.is_some() {
+    } else if smooth.is_some() || plain && trig_near_only(m, f) {
+        // the near window alone (`trig_near_only`): without an edge there, none farther away either
         smooth
     } else if let Some(n) = m.trig_line() {
         // the hardware trigger on an LA line: the analog samples cannot refine it. Without any edge on the line the
@@ -104,7 +149,19 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
     } else if m.pat_on_la() {
         // a pattern over D lines: as above; the frame counts as triggered when the pattern occurs in it
         f.la.as_ref().filter(|l| crate::logic::pattern_at(&l.words, &m.pat_la, 0).is_some()).map(|_| f.pre as f64)
-    } else if usable {
+    } else {
+        let wins = windows(lo, hi);
+        // the protocol trigger decodes the frame: samples in turn (Peak detect) are read by the means of neighbours,
+        // as the decoder reads the record (`Record::alternates`)
+        let means: [Option<Vec<f32>>; NCH] = std::array::from_fn(|c| {
+            (m.trig_type == TrigType::Bus && frame_peak(f, m)).then(|| crate::trig::pair_means(&wins[c]))
+        });
+        let refs: [&[f32]; NCH] = std::array::from_fn(|c| means[c].as_deref().unwrap_or(&wins[c]));
+        let inp = oos_dsp::trigger::Input { ch: refs, dt: f.dt, hyst };
+        let usable = m.trig_channels().iter().enumerate().all(|(c, &u)| !u || !refs[c].is_empty());
+        if !usable {
+            return None;
+        }
         // nearest the hardware trigger among the events that leave the screen window inside the frame: the frame holds
         // little more than the window, and a noisy slow edge can cross the level far from `pre`
         let (first, last) = (-t_first / f.dt, len as f64 - 1.0 - (t_first + window) / f.dt);
@@ -118,9 +175,8 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
                 return all.first().map(|_| f.pre as f64);
             }
             let (lo2, hi2) = (f.pre.saturating_sub(screen / 2), (f.pre + screen / 2).min(len));
-            let refs2: [&[f32]; NCH] =
-                std::array::from_fn(|c| if f.ch[c].len() < hi2 || lo2 >= hi2 { &e[..] } else { &f.ch[c][lo2..hi2] });
-            let inp2 = oos_dsp::trigger::Input { ch: refs2, dt: f.dt, hyst };
+            let wins2 = windows(lo2, hi2);
+            let inp2 = oos_dsp::trigger::Input { ch: std::array::from_fn(|c| &wins2[c][..]), dt: f.dt, hyst };
             let wide: Vec<f64> = crate::trig::find_all(m, &inp2).into_iter().map(|t| t + lo2 as f64).collect();
             wide.iter()
                 .copied()
@@ -128,17 +184,24 @@ pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) 
                 .min_by(nearest)
                 .or_else(|| (!all.is_empty() || !wide.is_empty()).then_some(f.pre as f64))
         })
-    } else {
-        None
     };
     found
 }
 
 /// The plain edge trigger on a channel, for `trigger_point` and the sparse path: the edge of the set direction nearest
 /// the hardware point, on the signal smoothed to one screen point (fastdraw::edge_smooth; the hardware point is not
-/// always on the right edge, trigger.md 8), with the hysteresis of the hardware comparators. None without one.
+/// always on the right edge, trigger.md 8), with the hysteresis of the hardware comparators. None without one. With AC
+/// or LF-reject coupling, on the raw window of a deep record and on a frame read at the full rate only the near window
+/// counts (`trig_near_only`; `EdgeSeek::near` with `near_col`, the window of the fast path's `drawpipe::refine_edge`);
+/// without an edge there the hardware point stands (trigger.md 7), for a full-rate frame in Auto not: it may be a frame
+/// of the timeout.
 pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
-    let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
+    edge_near_in(f, f, m, n, window, t_first)
+}
+
+/// `edge_near` of the frame `f` with the samples `s` of its channels (`trigger_point_in`).
+fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
+    let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
     let hyst = m.trig_hyst_div() * m.ch[m.trig_src].volts_per_div();
     let col = (window / n as f64 / f.dt).floor().clamp(1.0, 256.0) as usize;
@@ -146,27 +209,109 @@ pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> O
     // the screen window stays inside the frame where it can
     let (first, last) = (-t_first / f.dt, len as f64 - 1.0 - (t_first + window) / f.dt);
     let fits = |t: f64| first > last || (first..=last).contains(&t);
-    let found = crate::trignear::edge_smooth_near(
-        &f.ch[m.trig_src],
-        f.pre,
-        sw_trig_level(m, f),
-        hyst,
-        rising,
-        either,
-        screen / 2,
-        col,
-        fits,
-    )
-    .0;
-    // a filtered trigger path (coupling) can fire where the samples show no crossing of that level: the hardware
-    // point stands
-    found.or((m.trig_coupling() != TrigCoup::Dc).then_some(f.pre as f64))
+    // `sw_trig_level` of the samples
+    let level = m.trig_level + s.trig_mean(m, m.trig_src.min(NCH - 1));
+    let seek = EdgeSeek::new(level, hyst, rising, either, screen / 2, col);
+    // a crossing of the software level far from the hardware point is not the one a filtered path or a full-rate read
+    // fired on (moving there made the trace jump, and STOP kept that origin); a deep raw window holds millions of
+    // samples, of which the wide search read up to half a screen when no edge was near
+    let near_only = trig_near_only(m, f);
+    let narrow = seek.near(near_col(window / f.dt));
+    let mut refine = |seek| s.edge_smooth_near(m.trig_src, f.pre, seek, &fits);
+    let (found, any) = refine(if near_only { narrow } else { seek });
+    // the only crossing nearby is of the other slope: the hardware fired on it, the trace would draw mirrored; the fast
+    // path rejects the frame the same way (`drawpipe::refine_edge`)
+    let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
+    if other_slope(m, (rising, either), near_only, (seek, narrow), (found, any), near, &mut refine) {
+        return None;
+    }
+    found.or(trig_point_stands(m, f).then_some(f.pre as f64))
+}
+
+/// Whether the hardware fired on the other slope: no edge of the set direction (`e` None) where the search looked, but
+/// one of the other direction. In Normal and Single every frame was triggered, so one within half a screen is the one
+/// it fired on (on a slow slope the comparator fires hundreds of samples from the level crossing, #580); in Auto only
+/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own. `seek` is the wide search,
+/// `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine` runs a search. Shared by
+/// `edge_near` and `drawpipe::refine_edge`.
+pub fn other_slope(
+    m: &Model,
+    (rising, either): (bool, bool),
+    near_only: bool,
+    (seek, narrow): (EdgeSeek, EdgeSeek),
+    (e, any): (Option<f64>, Option<oos_dsp::edges::Edge>),
+    near: impl Fn(f64) -> bool,
+    refine: &mut impl FnMut(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>),
+) -> bool {
+    let triggered_frame = m.trig_mode != TrigMode::Auto;
+    let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>)| {
+        e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (triggered_frame || near(n.t)))
+    };
+    // the near search saw the near window only, where the comparators of a slow slope need not arm: a crossing of the
+    // other direction there (without hysteresis) is decided as on the wide search, over half a screen
+    if near_only {
+        e.is_none()
+            && !either
+            && refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some()
+            && other(refine(seek))
+    } else {
+        other((e, any))
+    }
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the
-/// full rate there is nothing to detect over). A frame is turned into a record with the mode it was taken in.
+/// full rate there is nothing to detect over). A frame is turned into a record with the mode it was taken in; its
+/// record keeps it (`Record::peak`), and a stopped capture is read again by that (`Taken::of`), whatever the mode is
+/// now.
 pub fn frame_peak(f: &Frame, m: &Model) -> bool {
     m.acq == AcqMode::Peak && 1.0 / f.dt < m.max_srate() * 0.999
+}
+
+/// Whether frame `f`, taken under `m`, is point-sampled at any number of samples a point instead of folded into min/max
+/// pairs: a frame of samples in the software Average, not an envelope (FPGA compression) and not one the FPGA averaged
+/// (`Frame::hw_avg`, which the software average leaves alone and which keeps its pairs). Its record keeps it
+/// (`Record::point_sampled`): a stopped capture is drawn again in the mode it was taken in, whatever the mode is now.
+pub fn avg_points(f: &Frame, m: &Model) -> bool {
+    m.acq == AcqMode::Average && !f.envelope && !f.hw_avg
+}
+
+/// How the acquisition behind a frame was taken, for reading the frame again (`resample`): whether a trigger was found
+/// in it, whether it is point-sampled (`avg_points`), and whether its samples are minimum and maximum in turn
+/// (`frame_peak`).
+#[derive(Clone, Copy, Debug)]
+pub struct Taken {
+    pub triggered: bool,
+    pub points: bool,
+    pub peak: bool,
+}
+
+impl Taken {
+    /// Frame `f` taken now, under `m`.
+    pub fn now(f: &Frame, m: &Model, triggered: bool) -> Taken {
+        Taken { triggered, points: avg_points(f, m), peak: frame_peak(f, m) }
+    }
+
+    /// As record `rec` was taken, whatever the mode is now.
+    pub fn of(rec: &crate::wave::Record) -> Taken {
+        Taken { triggered: rec.triggered, points: rec.point_sampled, peak: rec.peak }
+    }
+}
+
+/// The points of record `rec` (taken under `m`) as what qualifies an acquisition by its extremes reads them, the zone
+/// trigger: where `rec` point-samples a dense frame (`Record::point_sampled`), the min/max pairs of the same samples at
+/// the same trigger point and window, as a record taken in Normal holds them, so a pulse between two point samples is
+/// still seen; else its own points. Only the picture and the fold of the Average take the point samples.
+pub fn extremes<'a>(rec: &'a crate::wave::Record, m: &Model) -> std::borrow::Cow<'a, [Vec<f32>; NCH]> {
+    let n = rec.ch.iter().map(Vec::len).max().unwrap_or(0);
+    match rec.raw.as_ref() {
+        Some(raw) if rec.point_sampled && n > 0 && rec.dt / raw.frame.dt >= 2.0 => {
+            // the trigger point as the redraw in STOP finds it again from the window (`captured_record_view`)
+            let ti = raw.i0 as f64 - raw.t0 / raw.frame.dt;
+            let taken = Taken { points: false, ..Taken::of(rec) };
+            std::borrow::Cow::Owned(resample(&raw.frame, m, n, rec.dt * n as f64, rec.t0, ti, taken).ch)
+        }
+        _ => std::borrow::Cow::Borrowed(&rec.ch),
+    }
 }
 
 /// Whether the fast display path draws frame `f` from its screen record (`to_record`) rather than from its samples:
@@ -216,7 +361,7 @@ pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64)
     } else {
         found.unwrap_or(f.pre as f64)
     };
-    resample(f, m, n, window, t_first, ti, found.is_some())
+    resample(f, m, n, window, t_first, ti, Taken::now(f, m, found.is_some()))
 }
 
 /// Rebuild a display window from the retained acquisition without retriggering.
@@ -228,7 +373,7 @@ pub fn resample(
     window: f64,
     t_first: f64,
     ti: f64,
-    triggered: bool,
+    taken: Taken,
 ) -> crate::wave::Record {
     let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0);
     let dt = window / n.max(1) as f64;
@@ -236,8 +381,17 @@ pub fn resample(
     // a Peak detect frame below the full rate holds minimum and maximum in turn (`frame_peak`): pairs at any number of
     // samples a point, or the points would interpolate between a minimum and a maximum (and miss a spike between
     // two points)
-    let peak = frame_peak(f, m);
-    let pairs = (dt / f.dt >= 2.0 || peak) && m.acq != AcqMode::HiRes;
+    // Average point-samples a frame of samples at any density: the mean of min/max pairs is a band as wide as the
+    // noise, not a thin trace (above the points' Nyquist rate a signal aliases). That the stock firmware's Average
+    // does the same is assumed, not yet verified on hardware. The pairs of an envelope (FPGA compression) stay pairs.
+    // Whether the frame was taken in Average comes with it (`Taken::points`), not from the mode now: a capture taken
+    // in Normal or Peak and drawn again in STOP after a switch to Average keeps its pairs. The same for Peak
+    // (`Taken::peak`): a Peak capture drawn again after a switch to another mode keeps its pairs at any density, and a
+    // Normal capture below two samples a point drawn again in Peak gets none it does not hold (a denser one gets
+    // them by its density, in any mode); High res does not average its minima and maxima
+    let peak = taken.peak;
+    let hires = m.acq == AcqMode::HiRes && !peak;
+    let pairs = (dt / f.dt >= 2.0 || peak) && !hires && !taken.points;
     let mut ch: [Vec<f32>; NCH] = Default::default();
     for c in 0..NCH {
         let v = &f.ch[c];
@@ -246,7 +400,7 @@ pub fn resample(
         }
         let per = dt / f.dt; // samples per output point
         let sparse = !f.envelope && f.dt > 2.0 * dt;
-        if per >= 2.0 && m.acq == AcqMode::HiRes {
+        if per >= 2.0 && hires {
             // high res: the mean of the samples behind each point. A software mode: the hardware has no such filter,
             // so it only gains where the record holds more samples than the screen has points.
             ch[c] = (0..n)
@@ -298,7 +452,8 @@ pub fn resample(
         // "Auto" interpolation; otherwise linear
         if sparse {
             let mut out = Vec::with_capacity(n);
-            oos_dsp::interp::lanczos8_fixed(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
+            let kernels = crate::board::board().kernels();
+            oos_dsp::interp::lanczos8_fixed_with(kernels, v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             ch[c] = out;
             continue;
         }
@@ -329,7 +484,20 @@ pub fn resample(
     } else {
         crate::wave::SampleKind::Raw
     };
-    crate::wave::Record { t0: t_first, dt, ch, triggered, partial: f.partial, raw, la, pairs, peak, input }
+    let (triggered, point_sampled) = (taken.triggered, taken.points);
+    crate::wave::Record {
+        t0: t_first,
+        dt,
+        ch,
+        triggered,
+        partial: f.partial,
+        raw,
+        la,
+        pairs,
+        peak,
+        point_sampled,
+        input,
+    }
 }
 
 #[cfg(test)]
@@ -345,6 +513,10 @@ mod tests {
         (m.trig_type, m.trig_src, m.trig_bus, m.trig_bus_val) = (TrigType::Bus, 0, BusWhat::Data, 0x30);
         let n = peak.len();
         let f = Frame {
+            reread: false,
+            origin: None,
+            drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt,
@@ -356,6 +528,7 @@ mod tests {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -375,6 +548,42 @@ mod tests {
         assert!(want.iter().any(|w| (w - t).abs() < 1.0), "at the field: {t} of {want:?}");
     }
 
+    // Break it catches: the raw screen window of a deep record (`deepmeas::deep_raw_frame`, millions of samples)
+    // searched up to half a screen for its trigger when no edge is near the hardware point, or a near edge not taken.
+    // The deep window takes the near search alone and keeps the hardware point otherwise; the same frame of a record
+    // that is not deep searches as before.
+    #[test]
+    fn a_deep_raw_window_searches_near_the_hardware_point_only() {
+        let m = Model { trig_level: 0.5, ..Default::default() };
+        let (n, dt, pre) = (200_000usize, 1e-9, 100_000usize);
+        let window = 160_000.0 * dt;
+        // a rising edge `after` samples after the hardware point (none: flat), from a record of `depth` points
+        let frame = |after: Option<usize>, depth: usize| Frame {
+            seq: 1,
+            dt,
+            pre,
+            ch: [(0..n).map(|i| after.is_some_and(|a| i >= pre + a) as u8 as f32).collect(), vec![], vec![], vec![]],
+            acq: (1.0 / dt, depth),
+            ..Default::default()
+        };
+        let (deep, shallow) = (10_000_000, 1_000_000);
+        assert!(
+            crate::deepmeas::deep_raw_frame(&frame(None, deep))
+                && !crate::deepmeas::deep_raw_frame(&frame(None, shallow))
+        );
+        let t = |f: &Frame| trigger_point(f, &m, 3600, window, -window / 2.0);
+        let near = |t: Option<f64>, want: usize| t.is_some_and(|t| (t - want as f64).abs() < 50.0);
+        // near (100 samples): found either way
+        assert!(near(t(&frame(Some(100), deep)), pre + 100));
+        assert_eq!(t(&frame(Some(100), deep)), t(&frame(Some(100), shallow)));
+        // far (15 000 samples, beyond the near window of 2560): the deep window keeps the hardware point
+        assert!(near(t(&frame(Some(15_000), shallow)), pre + 15_000));
+        assert_eq!(t(&frame(Some(15_000), deep)), Some(pre as f64));
+        // no edge: the hardware point of the deep window, none found in the other
+        assert_eq!(t(&frame(None, deep)), Some(pre as f64));
+        assert_eq!(t(&frame(None, shallow)), None);
+    }
+
     #[test]
     fn high_res_averages_where_the_record_has_more_samples_than_the_screen() {
         // 100 k samples of noise around 1 V, 3600 points: about 28 samples behind each point
@@ -387,6 +596,10 @@ mod tests {
             .collect();
         let window = 100_000e-9;
         let frame = Arc::new(Frame {
+            reread: false,
+            origin: None,
+            drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt: 1e-9,
@@ -398,6 +611,7 @@ mod tests {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -429,6 +643,10 @@ mod tests {
         let m = Model { trig_level: 0.0, ..Default::default() };
         let window = 9000e-9;
         let f = Frame {
+            reread: false,
+            origin: None,
+            drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt: 1e-9,
@@ -440,6 +658,7 @@ mod tests {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -461,6 +680,10 @@ mod peak_detect {
         let mut v: Vec<f32> = (0..100_000).map(|k| if (k / 25_000) % 2 == 0 { 0.0 } else { 3.0 }).collect();
         v[12_345] = 2.0; // one-sample glitch on the low level
         let f = Arc::new(Frame {
+            reread: false,
+            origin: None,
+            drawn: false,
+            full_rate: false,
             range: Default::default(),
             seq: 1,
             dt: 20e-9,
@@ -472,6 +695,7 @@ mod peak_detect {
             partial: false,
             acq: (0.0, 0),
             stamp: 0,
+            captured: None,
             la: None,
             fixed_ti: None,
             hw_avg: false,
@@ -521,6 +745,45 @@ mod peak_below_the_full_rate {
         for p in pts.chunks(2).filter(|p| p.iter().all(|x| x.is_finite())) {
             assert!(p[0] < p[1], "{p:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod dense_average {
+    use super::*;
+
+    // Break it catches: a record of several samples a point in Average made of min/max pairs, whose average is a band
+    // as wide as the noise instead of a thin trace; and an envelope (FPGA compression) or a frame the FPGA averaged
+    // point-sampled in Average.
+    #[test]
+    fn a_dense_average_record_holds_point_samples_not_min_max_pairs() {
+        // 1 us/div at 0.8 ns: 3.5 samples a point; no edge at the level, so the window stays at the hardware point
+        let mut m = Model { trig_level: 5.0, ..Model::default() };
+        m.tscale = tscales().iter().position(|&x| (x as f64 - 1e-6).abs() < 1e-9).unwrap();
+        let (n, dt, mut x) = (20_000usize, 0.8e-9, 99u32);
+        let v: Vec<f32> = (0..n)
+            .map(|k| {
+                x = x.wrapping_mul(1664525).wrapping_add(1013904223);
+                (k as f32 / 900.0).sin() + ((x >> 8) as f32 / (1 << 24) as f32 - 0.5) * 0.5
+            })
+            .collect();
+        let f = Arc::new(Frame { seq: 1, dt, pre: n / 2, ch: [v.clone(), vec![], vec![], vec![]], ..Frame::default() });
+        let (window, t_first) = (m.time_per_div() as f64 * HDIV as f64, -(m.time_per_div() as f64) * HDIV as f64 / 2.0);
+        assert!(window / 3600.0 / dt > 3.0);
+        assert!(to_record(&f, &m, 3600, window, t_first).pairs, "Normal: min/max pairs");
+        m.acq = AcqMode::Average;
+        let r = to_record(&f, &m, 3600, window, t_first);
+        assert!(!r.pairs && r.input == crate::wave::SampleKind::Raw);
+        // each point the linear interpolation of the samples at its place, bit for bit
+        for (k, y) in r.ch[0].iter().enumerate() {
+            let want = oos_dsp::interp::linear(&v, (n / 2) as f64 + (t_first + k as f64 * r.dt) / dt).unwrap();
+            assert_eq!(y.to_bits(), want.to_bits(), "point {k}");
+        }
+        let env = Arc::new(Frame { envelope: true, ..(*f).clone() });
+        assert!(to_record(&env, &m, 3600, window, t_first).pairs, "an envelope keeps its pairs");
+        let hw = Arc::new(Frame { hw_avg: true, ..(*f).clone() });
+        let r = to_record(&hw, &m, 3600, window, t_first);
+        assert!(r.pairs && !r.point_sampled, "a frame the FPGA averaged keeps its pairs");
     }
 }
 
@@ -625,6 +888,10 @@ mod bench {
             let f = 3.0 / (tdiv * 10.0);
             let v: Vec<f32> = (0..pts).map(|k| (2.0 * std::f64::consts::PI * f * k as f64 * dt).sin() as f32).collect();
             let fr = Arc::new(Frame {
+                reread: false,
+                origin: None,
+                drawn: false,
+                full_rate: false,
                 range: Default::default(),
                 seq: 1,
                 dt,
@@ -636,6 +903,7 @@ mod bench {
                 partial: false,
                 acq: (1.0 / dt, pts),
                 stamp: 0,
+                captured: None,
                 la: None,
                 fixed_ti: None,
                 hw_avg: false,

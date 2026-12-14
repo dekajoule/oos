@@ -40,7 +40,13 @@ impl<J: Send + 'static, R: Send + 'static> Service<J, R> {
         }
         let (tx, jobs) = channel();
         let (out, rx) = channel();
-        if std::thread::Builder::new().name(name.into()).spawn(move || run(jobs, out)).is_ok() {
+        // the end of oos-ui waits for the thread until its deadline (`shutdown::close`)
+        let running = crate::shutdown::running(name);
+        let job = move || {
+            let _running = running;
+            run(jobs, out)
+        };
+        if std::thread::Builder::new().name(name.into()).spawn(job).is_ok() {
             self.tx = Some(tx);
             self.rx = Some(rx);
         }

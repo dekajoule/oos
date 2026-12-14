@@ -6,6 +6,7 @@
 //! settings they bring along. A new item gets its action here and its text in `menu_text.rs`.
 
 use super::*;
+use crate::settings::Resets;
 
 impl Ui {
     /// Switches the decoder protocol. The demo takes the sources, channels and trigger that match its bus traffic
@@ -356,6 +357,8 @@ impl Ui {
                 let pos = sources.iter().position(|&id| id == selected).unwrap_or(0);
                 let id = sources[(pos as i32 + d).rem_euclid(sources.len() as i32) as usize];
                 self.set_trigger_source(id, secondary);
+                // a new source changes what is captured: as `:TRIGger:...:SOURce`, the statistics start over
+                self.settings_changed();
             }
             return;
         }
@@ -439,9 +442,6 @@ impl Ui {
                 m.keep_expand_point(old);
             }
             Item::HDelay => m.delay += d as f32 * m.time_per_div() / 25.0,
-            Item::TrigSrc => {
-                m.trig_src = src_step(m.trig_src, NCH, d);
-            }
             Item::TrigLevel => {
                 m.trig_level += d as f32 * m.ch[m.trig_src].volts_per_div() / 25.0;
                 // the upper level of a two-level type stops at the lower one, as Bode's start stops at its stop
@@ -462,7 +462,6 @@ impl Ui {
                     m.trig_level2 = m.trig_level2.min(m.trig_level);
                 }
             }
-            Item::TrigSrc2 => m.trig_src2 = src_step(m.trig_src2, NCH, d),
             Item::TrigWhen => {
                 let all: &[WhenKind] = if m.trig_type == TrigType::Runt {
                     &[WhenKind::Off, WhenKind::Gt, WhenKind::Lt, WhenKind::In, WhenKind::Out]
@@ -604,8 +603,9 @@ impl Ui {
                 }
             }
             Item::MathScale => {
-                let n = if m.math == MathOp::Fft { FFT_DB.len() } else { math_scales().len() };
+                let n = if m.math_ch(m.math_sel).scale_in_db() { FFT_DB.len() } else { math_scales().len() };
                 m.math_scale = step_index(m.math_scale, n, d);
+                m.fft_unit_fit = false;
             }
             Item::MathOffset => m.math_offset += d as f32 * 0.1,
             Item::MeasStats => self.results.on = !self.results.on,
@@ -747,11 +747,22 @@ impl Ui {
 
     pub(super) fn clear_measurement_statistics(&mut self) {
         self.results.rows.clear();
+        self.meas_bg.tally.clear();
         self.replay.clear_deferred_statistics();
         self.reset_catalog_statistics();
     }
 
+    /// A change of what is measured: the picture, an armed Single and the statistics start over.
     pub(super) fn settings_changed(&mut self) {
+        self.settings_changed_by(Resets::Statistics);
+    }
+
+    /// A change that makes `resets` start over (a row's `Setting::resets`, settings.rs): `Statistics` the picture,
+    /// an armed Single and the statistics of the measurements, `Picture` the first two, `Nothing` nothing.
+    pub(super) fn settings_changed_by(&mut self, resets: Resets) {
+        if matches!(resets, Resets::Nothing { .. }) {
+            return;
+        }
         // whatever moved the upper level (50 %, SCPI's LEVel, a fit) leaves the two levels in order
         self.m.order_trigger_levels();
         self.cancel_bus_candidate(true);
@@ -762,10 +773,15 @@ impl Ui {
         if self.m.run == RunState::Run {
             self.dirty_map = true;
         }
-        self.clear_measurement_statistics();
+        if resets == Resets::Statistics {
+            self.clear_measurement_statistics();
+        }
     }
 
     pub(super) fn activate(&mut self, it: Item) {
+        if self.close_refuses_save(it) {
+            return;
+        }
         if Self::kind(it) == Kind::Action && PARTS.iter().any(|p| p.activate.is_some_and(|f| f(self, it))) {
             return;
         }
@@ -999,14 +1015,12 @@ impl Ui {
             Item::ViewSettings => self.view_settings(),
             Item::About => {
                 let p = oos_hal::model::platform();
-                let build = std::fs::read_to_string("/etc/oos-build").unwrap_or_default();
                 let mut d = vec![
                     "OOS".into(),
                     "An open operating system for the DHO800/DHO900".into(),
-                    if build.is_empty() {
-                        format!("oos-ui {}", env!("CARGO_PKG_VERSION"))
-                    } else {
-                        format!("Build {}", oos_hal::update::short(build.trim()))
+                    match oos_system::system::running_build() {
+                        Some(b) => format!("Build {}", b),
+                        None => format!("oos-ui {}", env!("CARGO_PKG_VERSION")),
                     },
                     self.info.clone(),
                     format!("Rigol {}", p.ident()),

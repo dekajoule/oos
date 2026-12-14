@@ -627,6 +627,22 @@ impl Ui {
         }
     }
 
+    fn picker_rows(&self, it: Item) -> Vec<(bool, String)> {
+        if it == Item::RemName {
+            let saved = self.net_name();
+            return self
+                .name_choices()
+                .map(|(label, value)| (value.as_deref() == Some(saved.as_str()), label))
+                .collect();
+        }
+        if it == Item::RemAllow {
+            let saved = self.sys.net_allow();
+            return self.allow_choices(&saved).map(|(label, value)| (value == Some(saved.as_str()), label)).collect();
+        }
+        let current = self.value(it);
+        self.options(it).into_iter().map(|label| (label == current, label)).collect()
+    }
+
     pub(super) fn draw_menu(&self, cv: &mut Canvas) {
         if !self.menu_open {
             return;
@@ -676,6 +692,7 @@ impl Ui {
         if let Some((bar, _)) = d.bar {
             bar.draw(cv);
         }
+        let picks = self.pick.map(|p| self.picker_rows(p.it));
         for (i, row) in d.rows.iter().enumerate() {
             if row.ctrl.w == 0 {
                 continue; // scrolled out of a long picker
@@ -721,10 +738,8 @@ impl Ui {
                     cv.text_in(&f.mb, pl, 1, "+", TEXT);
                 }
                 Ctl::Button => {
-                    let picked = match (row.it, self.pick) {
-                        (Item::PickOpt(k), Some(p)) => {
-                            self.options(p.it).get(k).map(|o| (o.clone(), *o == self.value(p.it)))
-                        }
+                    let picked = match (row.it, &picks) {
+                        (Item::PickOpt(k), Some(options)) => options.get(k),
                         _ => None,
                     };
                     // orange: added measurement, current option of a picker, active state of a start menu entry
@@ -736,9 +751,9 @@ impl Ui {
                         Item::RunStop => self.m.run == RunState::Run,
                         _ => false,
                     };
-                    let added = on || picked.as_ref().is_some_and(|p| p.1);
+                    let added = on || picked.is_some_and(|(applied, _)| *applied);
                     let txt = match picked {
-                        Some((o, _)) => o,
+                        Some((_, label)) => label.clone(),
                         None if row.it == Item::QuickRun => format!("Quick \u{b7} {}", self.m.quick.short()),
                         None if matches!(row.it, Item::MeasRemove(_)) => {
                             if let Item::MeasRemove(index) = row.it {

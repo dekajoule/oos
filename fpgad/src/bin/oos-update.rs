@@ -8,8 +8,10 @@
 //! On the unit:
 //!   oos-update status [--quick]            what recovery and the rollback slot hold, trial state, boot mode
 //!                                          (--quick: headers only, no SHA-256 over the images)
-//!   oos-update install FILE.oosupd [--execute] [--downgrade] [--force] [--no-kexec | --new-dt]
-//!                                          check the signature and the image (dry run without --execute), then start
+//!   oos-update install FILE.oosupd [--execute] [--downgrade] [--force] [--no-kexec | --new-dt] [--any-build]
+//!                                          check the signature, the release statement (ADR 0106; with
+//!                                          update.releases_only = on only releases, unless --any-build) and the image
+//!                                          (dry run without --execute), then start
 //!                                          the new image by kexec with recovery untouched; a capable image is staged
 //!                                          in the rollback slot first. That start
 //!                                          installs it (rollback slot, recovery, read back, OOS armed), then restarts
@@ -27,22 +29,31 @@
 //!                                          yet (hal target `variants`; docs/install-usb.md 4)
 //!   oos-update confirm                     end the trial by hand (the watcher normally does it); only once the image
 //!                                          on trial runs
+//!   oos-update leave                       before another system takes over: the state forgets the installed build
+//!                                          and the rollback image (no downgrade check, no rollback); nothing on the
+//!                                          card changes; refused while an update is open
 //!   oos-update disarm                      early boot: restore stock selection, without update state
 //!   oos-update arm                         select OOS for the next power-on: only a valid image in recovery, never
 //!                                          while an update job runs (oos-boot-oos-again)
 //!   oos-update mode oneshot|persist        oneshot (default): every power-on after an OOS start boots stock;
 //!                                          persist: OOS arms itself again after every confirmed start
-//!   oos-update boot                        rcS, early: count the start of a trial image; a trial image that starts
-//!                                          a second time without confirmation is rolled back at once
+//!   oos-update boot                        rcS, early: check the state against recovery (an image written outside
+//!                                          an update is untracked); count the start of a trial image; a trial image
+//!                                          that starts a second time without confirmation is rolled back at once
 //!                                          exit 10 after a kexec install: rcS may restart warm when opted in
+//!   oos-update card --setting VALUE        rcS, early: the boot card's SDR104 trial (VALUE: boot.card_bus of
+//!                                          system.conf; sdr104 asks for it); a trial restarts by kexec into the
+//!                                          running image with SDR104 in its device tree (docs/boot.md)
 //!   oos-update watch [--status FILE]       rcS, background: judge the start (oos-ui stable 20 s and start-up
 //!                                          finished = good; 3 oos-ui crashes or no end in 180 s = bad), then confirm
-//!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice
+//!                                          (+ arm in persist mode) or roll back; message in /tmp/oos-update.notice;
+//!                                          a card trial start also by its card timing (SDR104 = good)
 //! Anywhere:
-//!   oos-update verify FILE.oosupd [--keys FILE]   signature and image check, no card access
+//!   oos-update verify FILE.oosupd [--keys FILE]   signature, release statement and image check, no card access
 //!   oos-update keygen [--out FILE]         new signing key (default ~/.config/oos/update-signing.key, mode 0600),
 //!                                          prints the public key line for oos/keys/update.pub
 //!   oos-update pack --image IMG --build ID [--kernel REL] [--key FILE] --out FILE.oosupd
+//!                   [--release vX.Y.Z --attestation SHA256 --release-key FILE]   the release statement (ADR 0106)
 //!
 //! Common options: --card /dev/mmcblk0, --state /oos/update/state, --keys FILE (extra trusted keys: verify, and
 //! install on a card file for tests; refused for the unit's card).
@@ -58,6 +69,7 @@ macro_rules! err {
     ($($arg:tt)*) => { output::stderr(format_args!($($arg)*)) };
 }
 
+use oos_hal::cardmode;
 use oos_hal::update::{self, card, hash::hex, kexec, pkg, Card, InstallOpt, State};
 use std::path::{Path, PathBuf};
 
@@ -76,7 +88,7 @@ impl Args {
         while let Some(s) = it.next() {
             match s.as_str() {
                 "--execute" | "--downgrade" | "--force" | "--quick" | "--any-model" | "--reinstall" | "--no-kexec"
-                | "--new-dt" => a.flags.push(s),
+                | "--new-dt" | "--any-build" => a.flags.push(s),
                 _ if s.starts_with("--") => {
                     let v = it.next().unwrap_or_else(|| die(&format!("{} needs a value", s)));
                     a.vals.push((s, v));
@@ -196,6 +208,15 @@ fn need_data(a: &Args) {
     }
 }
 
+/// The release statement of a checked header, and the package's SHA-256 to compare with a release's SHA256SUMS. Exits
+/// on a false statement, and with `only` (an install while the scope takes only releases) on anything but a checked
+/// release.
+fn provenance(p: &[u8], m: &pkg::Manifest, only: bool) {
+    let pv = update::release::admit(m, &update::release_keys(), only).unwrap_or_else(|e| die(&e));
+    out!("{}", pv.line());
+    out!("package sha256 {}", hex(&update::hash::sha256(p)));
+}
+
 fn read_file(p: &str) -> Vec<u8> {
     std::fs::read(p).unwrap_or_else(|e| die(&format!("{}: {}", p, e)))
 }
@@ -212,6 +233,8 @@ fn main() {
                 Ok((h, img)) => {
                     let m = &h.manifest;
                     out!("{}: signature ok (key {}), build {}, {} bytes", f, hex(&m.key), m.build, m.size);
+                    // what the package is, not whether this scope would install it (`install` says that)
+                    provenance(&p, m, false);
                     match card::check_image(img) {
                         Ok(i) => out!("image '{}', loader id {} ok", i.name, hex(&i.id)),
                         Err(e) => die(&format!("image: {}", e)),
@@ -240,6 +263,15 @@ fn main() {
                 Ok(false) => out!("no image on trial"),
                 Err(e) => die(&e),
             }
+        }
+        "leave" => {
+            need_data(&a);
+            let persist = update::reconcile::leave(&state_path(&a)).unwrap_or_else(|e| die(&e));
+            out!("update tracking cleared: recovery and the rollback slot are untracked; nothing on the card changed");
+            out!(
+                "mode {}; the next power-on follows the boot selection as it is (oos-update status)",
+                if persist { "persist" } else { "oneshot" }
+            );
         }
         "disarm" => {
             open_card(&a, true).disarm_oos().unwrap_or_else(|e| die(&e));
@@ -284,6 +316,7 @@ fn main() {
         }
         "boot" => boot(&a, notice, keep_booted_tree),
         "watch" => watch(&a),
+        "card" => card(&a),
         "keygen" => keygen(&a),
         "pack" => pack(&a),
         "staged-keys" => update::trusted_keys().iter().for_each(|k| out!("{}", hex(k))),
@@ -303,9 +336,19 @@ fn install(a: &Args) {
     let opt = InstallOpt { execute: a.flag("--execute"), downgrade: a.flag("--downgrade"), force: a.flag("--force") };
     let mut c = open_card(a, opt.execute);
     let test_card = c.is_file().unwrap_or_else(|e| die(&e.to_string()));
+    if opt.execute && !test_card && cardmode::trial_start(&kexec::running_cmdline()) {
+        die("this start is the boot card's SDR104 trial: power-cycle into a start at high speed before an update");
+    }
     let keys = keys(a, test_card);
     let sp = state_path(a);
-    let announced = pkg::verify_header(&p, &keys).is_ok_and(|h| kexec::announced(&h.manifest));
+    let header = pkg::verify_header(&p, &keys);
+    // a header that does not check is refused below, with its reason
+    if let Ok(h) = &header {
+        // a settings file that cannot be read may hold the switch: refused, unless the shell says --any-build
+        let only = !a.flag("--any-build") && update::releases_only().unwrap_or_else(|e| die(&e));
+        provenance(&p, &h.manifest, only);
+    }
+    let announced = header.is_ok_and(|h| kexec::announced(&h.manifest));
     // a card file on the build machine cannot be started
     let requested = !test_card && !a.flag("--no-kexec") && !a.flag("--new-dt") && announced;
     let by_kexec = requested && board_can_quiesce(Path::new("/bin/oos-board"));
@@ -348,13 +391,13 @@ fn install(a: &Args) {
     }
 }
 
-/// The oos-ui loop of rcS, started again after a kexec start that failed.
+/// The oos-ui loop of rcS, started again after a kexec start that failed. Its process name is not "oos-ui", which
+/// `ui_pid` follows.
 #[cfg(target_os = "linux")]
-const UI_LOOP: &str =
-    "while [ ! -e /tmp/oos-ui.off ]; do /bin/oos-ui $(cat /tmp/oos-ui.args) >> /tmp/oos-ui.log 2>&1; sleep 2; done";
+const UI_LOOP: &str = "/bin/oos-ui-loop";
 
 /// What was stopped for the kexec start, to put back after a failure.
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 struct Quiet {
     links: Vec<String>,
     routes: Vec<String>,
@@ -429,19 +472,131 @@ fn board_quiesce() -> Result<bool, String> {
     Ok(true)
 }
 
+/// What the way back from a kexec start that did not jump does on the system: the unit's files and commands
+/// (`System`), a fake in `undo_tests.rs`.
+#[cfg(any(target_os = "linux", test))]
+trait Undo {
+    /// The loaded kernel forgotten.
+    fn unload(&self) -> Result<(), String>;
+    /// /oos writable again after it was closed for the jump (`reopen_data`).
+    fn reopen(&self) -> Result<(), String>;
+    /// The handoff cleared from the state, `event` its last event.
+    fn clear(&self, event: &str) -> Result<(), String>;
+    /// The display subsystem bound again.
+    fn bind_display(&self) -> Result<(), String>;
+    /// One `ip` command.
+    fn ip(&self, args: &[&str]) -> Result<(), String>;
+    /// `/tmp/oos-ui.off` removed (one that is gone already is no failure).
+    fn ui_marker(&self) -> Result<(), String>;
+    /// `UI_LOOP` started again, in a session of its own.
+    fn ui_loop(&self) -> Result<(), String>;
+}
+
+/// The way back, in this order: the loaded kernel forgotten, /oos writable again (`reopen`), the handoff cleared
+/// from the state with `event`, then what `stop` stopped (`stopped`): the display, every link, every route (a link
+/// that went down took its routes along), oos-ui's marker and its loop. Every step runs, also after one that failed;
+/// each failure goes to `report` with its step's name, and Err names them all (`kexec::undo`).
+#[cfg(any(target_os = "linux", test))]
+fn back(
+    u: &impl Undo,
+    event: &str,
+    reopen: bool,
+    stopped: Option<&Quiet>,
+    report: impl FnMut(&str),
+) -> Result<(), String> {
+    use kexec::undo::step;
+    let mut steps = vec![step("unload the kernel", || u.unload())];
+    if reopen {
+        steps.push(step("reopen /oos", || u.reopen()));
+    }
+    steps.push(step("clear the handoff", || u.clear(event)));
+    if let Some(q) = stopped {
+        if q.display {
+            steps.push(step("bind the display", || u.bind_display()));
+        }
+        for n in &q.links {
+            steps.push(step(format!("link {} up", n), move || u.ip(&["link", "set", "dev", n, "up"])));
+        }
+        for r in &q.routes {
+            steps.push(step(format!("route {}", r), move || {
+                let mut a = vec!["route", "replace"];
+                a.extend(r.split_whitespace());
+                u.ip(&a)
+            }));
+        }
+        steps.push(step("remove /tmp/oos-ui.off", || u.ui_marker()));
+        steps.push(step("start oos-ui-loop", || u.ui_loop()));
+    }
+    kexec::undo::run(steps, report)
+}
+
+/// The unit's side of `back`, under the update lock `lock`.
 #[cfg(target_os = "linux")]
-fn restore(q: &Quiet) {
-    if q.display {
-        let _ = std::fs::write(format!("{}/bind", DRM), "display-subsystem");
+struct System<'a> {
+    lock: &'a update::Lock,
+    state: &'a Path,
+}
+
+#[cfg(target_os = "linux")]
+impl Undo for System<'_> {
+    fn unload(&self) -> Result<(), String> {
+        kexec::unload()
     }
-    for n in &q.links {
-        let _ = std::process::Command::new("ip").args(["link", "set", "dev", n, "up"]).status();
+    fn reopen(&self) -> Result<(), String> {
+        reopen_data(self)
     }
-    // a link that went down took its routes along
-    for r in &q.routes {
-        let mut a = vec!["route", "replace"];
-        a.extend(r.split_whitespace());
-        let _ = std::process::Command::new("ip").args(&a).status();
+    fn clear(&self, event: &str) -> Result<(), String> {
+        update::kexec_refused(self.lock, self.state, event)
+    }
+    fn bind_display(&self) -> Result<(), String> {
+        std::fs::write(format!("{}/bind", DRM), "display-subsystem").map_err(|e| format!("{}/bind: {}", DRM, e))
+    }
+    fn ip(&self, args: &[&str]) -> Result<(), String> {
+        ran("ip", std::process::Command::new("ip").args(args).status())
+    }
+    fn ui_marker(&self) -> Result<(), String> {
+        match std::fs::remove_file("/tmp/oos-ui.off") {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(format!("/tmp/oos-ui.off: {}", e)),
+            _ => Ok(()),
+        }
+    }
+    fn ui_loop(&self) -> Result<(), String> {
+        std::process::Command::new("setsid")
+            .arg(UI_LOOP)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("setsid {}: {}", UI_LOOP, e))
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Reopen for System<'_> {
+    fn data_reopen(&self) -> Result<String, String> {
+        oos_hal::fsutil::data_close("reopen")
+    }
+    fn unclean(&self) -> bool {
+        Path::new(UNCLEAN).exists()
+    }
+    fn remount(&self) -> Result<(), String> {
+        ran("mount -o remount,rw /oos", std::process::Command::new("mount").args(["-o", "remount,rw", "/oos"]).status())
+    }
+    fn open_marks(&self) {
+        for m in CLOSING {
+            let _ = std::fs::remove_file(m);
+        }
+    }
+}
+
+/// A command's exit: Err with its status when it did not succeed or did not start.
+#[cfg(target_os = "linux")]
+fn ran(what: &str, s: std::io::Result<std::process::ExitStatus>) -> Result<(), String> {
+    match s {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("{}: {}", what, s)),
+        Err(e) => Err(format!("{}: {}", what, e)),
     }
 }
 
@@ -450,92 +605,144 @@ fn restore(q: &Quiet) {
 fn start_kexec(sp: &Path, mut s: update::Staged, f: kexec::Flags) {
     let short = update::short(&s.build).to_string();
     let lock = s.lock.take().expect("an executable handoff retains the update lock");
+    let sys = System { lock: &lock, state: sp };
+    // the way back (`back`), its failures told one by one; the combined error, if any, for the notice
+    let undone = |event: &str, reopen: bool, stopped: Option<&Quiet>| match back(&sys, event, reopen, stopped, tell) {
+        Ok(()) => String::new(),
+        Err(e) => format!("; {}", e),
+    };
     // stopped: None before oos-ui and the devices were stopped
     let undo = |why: &str, stopped: Option<&Quiet>| -> ! {
-        let _ = kexec::unload();
-        if stopped.is_some() {
-            reopen_data();
-        }
-        let _ = update::kexec_refused(
-            &lock,
-            sp,
-            &format!("kexec start of build {} failed ({}): nothing installed", short, why),
-        );
-        if let Some(q) = stopped {
-            restore(q);
-            let _ = std::fs::remove_file("/tmp/oos-ui.off");
-            let _ = std::process::Command::new("setsid")
-                .args(["sh", "-c", UI_LOOP])
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn();
-        }
+        let event = format!("kexec start of build {} failed ({}): nothing installed", short, why);
+        let failed = undone(&event, stopped.is_some(), stopped);
         notice(&format!(
-            "Update {}: the kexec start failed ({}); nothing installed, this build keeps running",
-            short, why
+            "Update {}: the kexec start failed ({}); nothing installed, this build keeps running{}",
+            short, why, failed
         ));
         std::process::exit(1)
     };
     let cmd = kexec::install_cmdline(&kexec::running_cmdline(), f, s.from_slot);
+    // what the next start can read about this one (`kexec::evidence`): best effort, only on a mounted /oos
+    let evidence = kexec::evidence::Evidence::for_state(sp);
+    let kept = |failure: Option<String>| failure.iter().for_each(|m| tell(m));
+    if let Some(e) = &evidence {
+        kept(e.begin(&kexec::evidence::attempt(
+            &short,
+            s.kernel.len(),
+            s.initrd.len(),
+            s.tree.as_ref().map_or(0, Vec::len),
+        )));
+    }
     let loaded = match &s.tree {
-        Some(t) => kexec::load_with_tree(&s.kernel, &s.initrd, t, &cmd),
+        Some(t) => kexec::load_with_tree_kept(&s.kernel, &s.initrd, t, &cmd, |args, o| {
+            let Some(e) = &evidence else { return };
+            let out = format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+            kept(e.mark(
+                &[
+                    kexec::evidence::tool_flags(args),
+                    format!("exit={}", o.status.code().map_or("signal".to_string(), |c| c.to_string())),
+                ],
+                Some(&out),
+            ));
+        }),
         None => kexec::load(&s.kernel, &s.initrd, &cmd),
     };
+    if let Some(e) = &evidence {
+        kept(e.mark(&[loaded.as_ref().map_or_else(|m| format!("load=failed: {}", m), |_| "load=ok".into())], None));
+    }
     if let Err(e) = loaded {
         undo(&e, None);
     }
     drop(s);
-    tell(&format!("build {} loaded; restarting into it by kexec, where it installs itself", short));
-    // under the update lock: a write of the start-up watcher (a rollback, the persist arm) finishes first, then the
-    // watcher is stopped, so no card write runs into the restart
-    stop_watcher();
-    stop_ui();
-    let q = quiesce();
-    // the FPGA link down before the next kernel reloads the FPGA; a driver that stays loaded refuses the kexec start,
-    // and with the link half down this build cannot go on: it restarts warm, nothing installed
-    let released = match board_quiesce() {
-        Ok(released) => released,
-        Err(why) => {
-            let _ = kexec::unload();
-            let event = format!("kexec start of build {} refused ({}): nothing installed", short, why);
-            let _ = update::kexec_refused(&lock, sp, &event);
+    // the hardware watchdog from its kicker (`boot.watchdog = on`) before anything is stopped, pinged after each step
+    // and last right before the jump: a kicker that does not let go, or a failed first ping, refuses the start here
+    // with nothing changed; a later failed ping ends it like a failed jump
+    let mut steps = Start { short: short.clone(), stopped: None, evidence };
+    match kexec::watchdog::run(kexec::watchdog::System { signal }, &mut steps) {
+        kexec::watchdog::Back::Refused(e) => undo(&e, None),
+        // the FPGA link down before the next kernel reloads the FPGA; a driver that stays loaded refuses the kexec
+        // start, and with the link half down this build cannot go on: it restarts warm, nothing installed
+        kexec::watchdog::Back::Board(why) => {
+            let failed =
+                undone(&format!("kexec start of build {} refused ({}): nothing installed", short, why), false, None);
             drop(lock);
-            notice(&format!(
+            let said = format!(
                 "Update {}: the FPGA link could not be stopped for the kexec start ({}); nothing installed, restarting",
                 short, why
-            ));
-            restart()
+            );
+            let said = said + &failed;
+            notice(&said);
+            restart(&said)
         }
-    };
-    // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
-    // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
-    match oos_hal::fsutil::data_close("close") {
-        Ok(l) => out!("{}", l),
-        Err(e) => {
-            unsafe { libc::sync() };
-            out!("warning: {}; synced", e);
+        kexec::watchdog::Back::Failed { why, released: false } => undo(&why, steps.stopped.as_ref()),
+        kexec::watchdog::Back::Failed { why: e, released: true } => {
+            // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it
+            // back. /oos may have gone read only for the jump: writable again first, or the mark stays and the next
+            // start reports a hang (as it does after an unclean close, which leaves /oos read only, `reopen_data`)
+            let failed =
+                undone(&format!("kexec start of build {} failed ({}): nothing installed", short, e), true, None);
+            let said =
+                format!("Update {}: the kexec start failed ({}); nothing installed, restarting{}", short, e, failed);
+            notice(&said);
+            restart(&said)
         }
     }
-    let e = kexec::start();
-    if !released {
-        undo(&e, Some(&q));
-    }
-    // the FPGA link is down by now (`board_quiesce`): oos-ui cannot run on it again, a warm restart brings it back.
-    // /oos went read only for the jump: writable again first, or the mark stays and the next start reports a hang
-    let _ = kexec::unload();
-    reopen_data();
-    let event = format!("kexec start of build {} failed ({}): nothing installed", short, e);
-    if let Err(c) = update::kexec_refused(&lock, sp, &event) {
-        out!("warning: {}", c);
-    }
-    notice(&format!("Update {}: the kexec start failed ({}); nothing installed, restarting", short, e));
-    restart()
 }
 
-/// Retry a failed orderly restart once with BusyBox's forced restart, as rcS does after an install.
+/// The steps of a kexec start on the unit (`kexec::watchdog::Steps`); `stopped`: what `stop` stopped, for the undo.
 #[cfg(target_os = "linux")]
-fn restart() -> ! {
+struct Start {
+    short: String,
+    stopped: Option<Quiet>,
+    /// the evidence of this start (`kexec::evidence`), None without a mounted /oos
+    evidence: Option<kexec::evidence::Evidence>,
+}
+
+#[cfg(target_os = "linux")]
+impl kexec::watchdog::Steps for Start {
+    fn stop(&mut self) {
+        tell(&format!("build {} loaded; restarting into it by kexec, where it installs itself", self.short));
+        // under the update lock: a write of the start-up watcher (a rollback, the persist arm) finishes first, then
+        // the watcher is stopped, so no card write runs into the restart
+        stop_watcher();
+        stop_ui();
+        self.stopped = Some(quiesce());
+    }
+
+    fn board(&mut self) -> Result<bool, String> {
+        let released = board_quiesce()?;
+        // the jump marker, while /oos is still writable: the checkpoint ping that follows this step comes after it, so
+        // the close keeps its 7 s between the last two pings; a failure is told and nothing more, it never stops the jump
+        if let Some(e) = &self.evidence {
+            let lines = [format!("jump={}", kexec::evidence::stamp()), kexec::evidence::watchdog_now().to_string()];
+            e.mark(&lines, None).iter().for_each(|m| tell(m));
+        }
+        Ok(released)
+    }
+
+    fn close(&mut self) {
+        // The read-only lock descriptor keeps the staged slot protected across the remount and kexec start.
+        // the kernel does not sync or unmount on kexec: the stick unmounted, everything synced, /oos read only
+        match oos_hal::fsutil::data_close("close") {
+            Ok(l) => out!("{}", l),
+            Err(e) => {
+                unsafe { libc::sync() };
+                out!("warning: {}; synced", e);
+            }
+        }
+    }
+
+    // the watchdog's last ping after the jump's own sync, right before reboot(KEXEC): its age counts against the next
+    // kernel's takeover (budget.rs); a failed ping refuses the jump
+    fn jump(&mut self, last: impl FnOnce() -> Result<(), String>) -> String {
+        kexec::start(last)
+    }
+}
+
+/// Retry a failed orderly restart once with BusyBox's forced restart, as rcS does after an install. `said`: the
+/// notice so far, which a failed restart keeps (`restart_notice`).
+#[cfg(target_os = "linux")]
+fn restart(said: &str) -> ! {
     let reboot = |force: bool| {
         let mut c = std::process::Command::new("reboot");
         if force {
@@ -543,19 +750,59 @@ fn restart() -> ! {
         }
         c.status().is_ok_and(|s| s.success())
     };
-    if !reboot(false) && !reboot(true) {
-        notice("Update: warm restart failed; power-cycle the scope, acquisition stays off");
+    if let Some(n) = restart_notice(said, reboot) {
+        notice(&n);
     }
     std::process::exit(1)
 }
 
-/// /oos writable again after `data_close("close")`, by a remount when the reopen fails.
-#[cfg(target_os = "linux")]
-fn reopen_data() {
-    if let Err(e) = oos_hal::fsutil::data_close("reopen") {
-        out!("warning: {}", e);
-        let _ = std::process::Command::new("mount").args(["-o", "remount,rw", "/oos"]).status();
+/// `reboot(false)`, then `reboot(true)` when that failed; when both failed, the notice: `said` (with the undo steps
+/// that failed) and the request to power-cycle after it.
+#[cfg(any(target_os = "linux", test))]
+fn restart_notice(said: &str, mut reboot: impl FnMut(bool) -> bool) -> Option<String> {
+    if reboot(false) || reboot(true) {
+        return None;
     }
+    Some(format!("{}; warm restart failed: power-cycle the scope, acquisition stays off", said))
+}
+
+/// The mark of a close that was not clean (`oos-data-close`, docs/boot.md "Closing the card").
+#[cfg(target_os = "linux")]
+const UNCLEAN: &str = "/tmp/oos-data.unclean";
+/// The marks of a close under way: oos-usb mounts no stick while the first is there, the second is its answer.
+#[cfg(target_os = "linux")]
+const CLOSING: [&str; 2] = ["/tmp/oos-closing", "/tmp/oos-usb.closed"];
+
+/// What `reopen_data` does on the system: the unit's commands and files (`System`), a fake in `undo_tests.rs`.
+#[cfg(any(target_os = "linux", test))]
+trait Reopen {
+    /// `oos-data-close reopen`: its line, or its line as the error.
+    fn data_reopen(&self) -> Result<String, String>;
+    /// The close was not clean: `/tmp/oos-data.unclean` is there.
+    fn unclean(&self) -> bool;
+    /// `mount -o remount,rw /oos`.
+    fn remount(&self) -> Result<(), String>;
+    /// The closing marks removed: oos-usb mounts a stick again.
+    fn open_marks(&self);
+}
+
+/// /oos writable again after `data_close("close")`: by `oos-data-close reopen`, or by a remount when that failed for
+/// another reason than an unclean close; the remount removes the closing marks as the reopen does. After an unclean
+/// close nothing makes /oos writable: Err says so and the step is reported; /oos stays read only until the next
+/// start, the marks stay, and the next start reports the close (and the kexec mark this leaves in the state).
+#[cfg(any(target_os = "linux", test))]
+fn reopen_data(r: &impl Reopen) -> Result<(), String> {
+    let e = match r.data_reopen() {
+        Ok(_) => return Ok(()),
+        Err(e) => e,
+    };
+    if r.unclean() {
+        return Err(format!("{}; /oos stays read only until the next start, which reports it", e));
+    }
+    out!("warning: {}", e);
+    r.remount().map_err(|m| format!("{}; {}", e, m))?;
+    r.open_marks();
+    Ok(())
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -645,15 +892,41 @@ fn kexec_check(_: &Args) {
     die("kexec-check runs on the unit only");
 }
 
-/// oos-ui off for the kexec start: no restart, no transfer of the acquisition hardware in flight.
+/// The process name of `UI_LOOP` (and of its timer).
+#[cfg(target_os = "linux")]
+const UI_LOOP_NAME: &str = "oos-ui-loop";
+
+/// oos-ui and its loop off for the kexec start: no restart, no transfer of the acquisition hardware in flight. The
+/// loop is stopped too: one that waits before a slower restart has no oos-ui to stop, and would start one next to
+/// the loop that a failed kexec start launches again.
 #[cfg(target_os = "linux")]
 fn stop_ui() {
     let _ = std::fs::write("/tmp/oos-ui.off", "");
-    for i in 0..50 {
-        let Some(pid) = ui_pid(None) else { return };
-        unsafe { libc::kill(pid as i32, if i < 30 { libc::SIGTERM } else { libc::SIGKILL }) };
-        std::thread::sleep(std::time::Duration::from_millis(100));
+    let find = || {
+        let mut pids = oos_hal::procs::pids_where(|p| oos_hal::procs::comm_is(p, UI_LOOP_NAME)).unwrap_or_default();
+        pids.extend(ui_pid(None));
+        pids
+    };
+    if !stop_all(find, signal, || std::thread::sleep(std::time::Duration::from_millis(100))) {
+        tell("oos-ui or oos-ui-loop still runs after 5 s");
     }
+}
+
+/// Signals every process `find` lists, TERM for 30 rounds of `pause`, then KILL, for at most 50 rounds. The loop ends
+/// on TERM at once in its wait before a start, and after oos-ui otherwise. True when `find` lists none any more.
+#[cfg(any(target_os = "linux", test))]
+fn stop_all(mut find: impl FnMut() -> Vec<u32>, mut kill: impl FnMut(u32, i32), mut pause: impl FnMut()) -> bool {
+    for i in 0..50 {
+        let pids = find();
+        if pids.is_empty() {
+            return true;
+        }
+        for pid in pids {
+            kill(pid, if i < 30 { libc::SIGTERM } else { libc::SIGKILL });
+        }
+        pause();
+    }
+    find().is_empty()
 }
 
 /// The start-up watcher (`oos-update watch`) of this start: stopped before a kexec start (called with the lock held).
@@ -666,15 +939,25 @@ fn stop_watcher() {
         let args: Vec<&[u8]> = cmd.split(|&b| b == 0).collect();
         let is_update = args.first().is_some_and(|a0| a0.ends_with(b"oos-update"));
         if is_update && args.get(1) == Some(&&b"watch"[..]) {
-            unsafe { libc::kill(pid as i32, libc::SIGKILL) };
+            signal(pid, libc::SIGKILL);
         }
     }
+}
+
+/// Sends `sig` to `pid`; a process that is gone already is no error here.
+#[cfg(target_os = "linux")]
+fn signal(pid: u32, sig: i32) {
+    unsafe { libc::kill(pid as i32, sig) };
 }
 
 /// rcS, in the start by kexec: this kernel reached rcS and found the card and /oos. Now the package is installed for
 /// real. The kexec start is no trial start (its device tree and loader path are the old build's, the display comes up
 /// from another state): the next ordinary start is the first one. True only after an install with OOS armed.
 fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
+    // the kernel reached rcS and found /oos: told first, before any read of the package can fail
+    if let Some(e) = kexec::evidence::Evidence::for_state(p) {
+        e.arrived(&kexec::evidence::stamp()).iter().for_each(|m| tell(m));
+    }
     let from_slot = kexec::receive(&kexec::running_cmdline()).is_some_and(|(_, slot)| slot);
     let file = if from_slot { kexec::staged::HEADER_FILE } else { kexec::PACKAGE };
     let pk = if from_slot {
@@ -732,28 +1015,8 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             r.written
         }
         Err(e) => {
-            // a write that began names this build on trial: the previous image goes back, so the watcher of this start
-            // cannot confirm a damaged recovery
-            let st = State::load(p).unwrap_or_default();
-            let began = st.trial.is_some() && st.current.as_ref().is_some_and(|c| c.build.trim() == build.trim());
-            let mut reconciled = !began;
-            let back = if began && st.previous.is_some() {
-                match update::rollback(&mut c, p, "its install after the kexec start failed", true, None) {
-                    Ok(_) => {
-                        reconciled = true;
-                        "the previous build was written back, it starts at the next power-on".to_string()
-                    }
-                    Err(r) => {
-                        format!("writing the previous build back FAILED too ({}): the next power-on starts stock", r)
-                    }
-                }
-            } else {
-                "the next power-on starts the previous build (or stock in one-shot mode)".to_string()
-            };
-            let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, e, back);
-            if reconciled {
-                let _ = update::kexec_clear(p, &m);
-            }
+            // settled from the card, not from the error text (`kexec::staged::settle_failed_install`)
+            let m = kexec::staged::settle_failed_install(p, &short, &e, || Ok(c));
             notice(&m);
             // kept in RAM until the next start: what damaged it shows in the bytes
             tell(&format!("the handoff stays at {} until the next start", file));
@@ -819,8 +1082,13 @@ fn image_identity(st: &State, region: card::Region, len: u64, sha: Option<[u8; 3
     if let Some(e) = st.staged.as_ref().filter(|e| region == card::Region::Slot && matches(e)) {
         return format!("{}staged candidate build {}", prefix, e.build);
     }
-    [&st.current, &st.previous]
-        .into_iter()
+    // recovery is the installed build or untracked: the rollback image there is the state's only once a start or a
+    // rollback took it as installed (docs/update.md, "Recovery check at start")
+    let known: &[&Option<update::Entry>] =
+        if region == card::Region::Recovery { &[&st.current] } else { &[&st.current, &st.previous] };
+    known
+        .iter()
+        .copied()
         .filter_map(Option::as_ref)
         .find(matches)
         .map_or("untracked".to_string(), |e| format!("{}build {}", prefix, e.build))
@@ -888,11 +1156,17 @@ fn status(a: &Args) {
         None => out!("trial        none"),
     }
     out!("mode         {}", if st.persist { "persist" } else { "oneshot" });
+    if let Some(e) = &st.current {
+        out!("release      {}", release_of(e));
+    }
     if let Some(e) = &st.staged {
         out!("staged       build {} (candidate, not rollback)", e.build);
     }
     if let Some(n) = st.kexec_payload {
         out!("kexec bytes  {}", n);
+    }
+    if let Some(t) = kexec::evidence::Evidence::for_state(&p).and_then(|e| e.newest()) {
+        out!("last kexec   {}", kexec::evidence::describe(&t, &kexec::evidence::boot()));
     }
     if !st.event.is_empty() {
         out!("last event   {}", st.event);
@@ -901,6 +1175,14 @@ fn status(a: &Args) {
         out!("running      {}", b.trim());
     }
     out!("trusted keys {}", update::trusted_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
+    out!("release keys {}", update::release_keys().iter().map(|k| hex(&pkg::key_id(k))).collect::<Vec<_>>().join(", "));
+}
+
+/// What the state says about the provenance of the image in recovery (ADR 0106).
+fn release_of(e: &update::Entry) -> String {
+    e.release
+        .as_ref()
+        .map_or("not a checked release".into(), |t| format!("{} of dekajoule/oos (checked at install)", t))
 }
 
 fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bool)) {
@@ -947,6 +1229,13 @@ fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bo
                 }
                 Err(f) if f.pending => report(&format!("update reconciliation failed: {}", f.why)),
                 Err(f) => tell(&format!("update reconciliation: {}", f.why)),
+            }
+            // outside a kexec install: what recovery holds against the state (only the state is written; a failure
+            // keeps the state as it was, and the start goes on)
+            match try_open_card(a, false).and_then(|mut c| update::reconcile::recovery(&mut c, &p)) {
+                Ok(Some(m)) => tell(&format!("update state: {}", m)),
+                Ok(None) => {}
+                Err(e) => tell(&format!("checking the update state against recovery: {}", e)),
             }
         }
     }
@@ -1017,6 +1306,8 @@ fn watch(a: &Args) {
         .as_ref()
         .filter(|c| st0.trial.is_some() && running.as_deref() == Some(c.build.as_str()))
         .map(|c| c.sha256);
+    let card_trial = cardmode::trial_start(&kexec::running_cmdline());
+    let mut card_verdict = None;
     let t0 = std::time::Instant::now();
     let (mut pid, mut since, mut restarts, mut seen) = (None::<u32>, 0.0f64, 0u32, false);
     let verdict = loop {
@@ -1048,9 +1339,21 @@ fn watch(a: &Args) {
         };
         match update::judge(&h) {
             Verdict::Wait => continue,
-            v => break v,
+            // a card trial waits for the card's timing too (`judge_trial`: unknown at the timeout is bad)
+            v => {
+                if card_trial && card_verdict.is_none() {
+                    match cardmode::judge_trial(&card_report(), &h) {
+                        Verdict::Wait => continue,
+                        c => card_verdict = Some(c),
+                    }
+                }
+                break v;
+            }
         }
     };
+    if let Some(v) = card_verdict {
+        card_finish(&p, &v);
+    }
     let st = st0;
     match verdict {
         Verdict::Good => {
@@ -1100,6 +1403,128 @@ fn watch(a: &Args) {
 #[cfg(not(target_os = "linux"))]
 fn watch(_: &Args) {
     die("watch runs on the unit only");
+}
+
+/// The boot card now, the kernel log read with `dmesg` when `ios` cannot be read.
+#[cfg(target_os = "linux")]
+fn card_report() -> oos_hal::bootcard::Report {
+    use oos_hal::bootcard::{self, Report};
+    let controller = oos_hal::target::ACTIVE.card_controller;
+    bootcard::read(Path::new("/sys/class/mmc_host"), Path::new("/sys/kernel/debug"), controller, |name, max| {
+        match std::process::Command::new("dmesg").output() {
+            Ok(o) if o.status.success() => bootcard::from_log(&String::from_utf8_lossy(&o.stdout), name, max),
+            _ => Report { max, ..Report::UNKNOWN },
+        }
+    })
+}
+
+/// The card trial's verdict into its receipt, under the update lock.
+#[cfg(target_os = "linux")]
+fn card_finish(p: &Path, v: &update::Verdict) {
+    let done = update::lock(p).and_then(|_l| cardmode::finish(&cardmode::receipt_path(p), v));
+    match (done, v) {
+        (Err(e), _) => tell(&format!("card trial: {}", e)),
+        (Ok(()), update::Verdict::Bad(why)) => notice(&format!(
+            "Card trial in SDR104 failed ({}); after {} failed trials of a build its starts stay at high speed",
+            why,
+            cardmode::ATTEMPTS
+        )),
+        (Ok(()), _) => tell("card trial: SDR104 negotiated and the start was stable"),
+    }
+}
+
+/// rcS, early, before the watchdog and the board start-up (docs/boot.md, "The SDR104 trial receipt"): what a trial
+/// left, then whether this start tries SDR104. A trial loads the running image from recovery (only the one the update
+/// state names) with the UHS settings in its device tree, writes its receipt durably and restarts into it by kexec;
+/// recovery stays the high-speed image; the boot selection stays at stock (one-shot), so after a hung trial the stock
+/// Android starts first and OOS, started again from it, runs at high speed. Returns when the start stays at high speed.
+#[cfg(target_os = "linux")]
+fn card(a: &Args) {
+    use cardmode::{Setting, Start};
+    let p = state_path(a);
+    let cmd = kexec::running_cmdline();
+    if !p.parent().is_some_and(|d| d.exists()) || cardmode::trial_start(&cmd) {
+        return;
+    }
+    let setting = Setting::of(a.val("--setting"));
+    let policy = cardmode::Policy::default();
+    let rp = cardmode::receipt_path(&p);
+    let lock = match update::lock(&p) {
+        Ok(l) => l,
+        Err(e) => return tell(&format!("card trial: {}: at high speed", e)),
+    };
+    match cardmode::on_next_hs_start(&rp, setting, policy) {
+        Ok(Some(m)) => notice(&m),
+        Ok(None) => {}
+        Err(e) => tell(&format!("card trial: {}", e)),
+    }
+    if setting == Setting::Hs {
+        return;
+    }
+    let st = match State::load(&p) {
+        Ok(st) if !cardmode::update_trial_open(&st) => st,
+        Ok(_) => return tell("card trial: an update is under way: at high speed"),
+        Err(e) => return tell(&format!("card trial: reading the update state: {}: at high speed", e)),
+    };
+    let Some(running) = update::running_build() else { return tell("card trial: the running build is not known") };
+    // the decision as far as it does not need the trial's tree: a start that stays at high speed reads no image
+    let offered = oos_hal::bootcard::Report {
+        max: Some(oos_hal::bootcard::Timing::Sdr104),
+        ..oos_hal::bootcard::Report::UNKNOWN
+    };
+    match cardmode::decide_start(setting, &cardmode::load(&rp), &running, false, &offered, policy) {
+        Start::Trial { .. } => {}
+        Start::Refuse(m) => return tell(&format!("card trial: {}", m)),
+        Start::StayHs => return,
+    }
+    let (sha, max) = match card_load(a, &st, &running, &cmd) {
+        Ok(x) => x,
+        Err(e) => return tell(&format!("card trial: {}: at high speed", e)),
+    };
+    let report = oos_hal::bootcard::Report { max: Some(max), ..oos_hal::bootcard::Report::UNKNOWN };
+    let attempt = match cardmode::begin(&rp, setting, &running, sha, false, &report, policy) {
+        Start::Trial { attempt } => attempt,
+        other => {
+            if let Start::Refuse(m) = other {
+                tell(&format!("card trial: {}", m));
+            }
+            let _ = kexec::unload();
+            return;
+        }
+    };
+    tell(&format!("card trial {}: restarting into SDR104 by kexec", attempt));
+    // the kernel does not sync or unmount on kexec
+    if let Err(e) = oos_hal::fsutil::data_close("close") {
+        out!("warning: {}; synced", e);
+    }
+    let failed = kexec::start(|| Ok(()));
+    // still here: the jump failed; /oos writable again, and the trial counts as a bad one
+    let reopened = oos_hal::fsutil::data_close("reopen").map(drop);
+    let marked = reopened.and_then(|()| cardmode::finish(&rp, &update::Verdict::Bad(failed.clone())));
+    drop(lock);
+    notice(&format!("Card trial {}: the kexec start failed ({}): at high speed", attempt, failed));
+    if let Err(e) = marked {
+        tell(&format!("card trial: {}", e));
+    }
+}
+
+/// The trial start loaded for kexec: the running image from recovery with the trial's device tree. Loaded before the
+/// receipt: a load that fails leaves nothing to count. Its SHA-256 and the maximum the tree offers.
+#[cfg(target_os = "linux")]
+fn card_load(a: &Args, st: &State, running: &str, cmd: &str) -> Result<([u8; 32], oos_hal::bootcard::Timing), String> {
+    let (img, sha) = cardmode::running_image(&mut try_open_card(a, false)?, st, running)?;
+    let (kernel, ramdisk, dt) = kexec::parts(&img)?;
+    let old = update::fdt::rsce_file(dt, update::fdt::TREE)?;
+    let run = std::fs::read(kexec::RUNNING_TREE).map_err(|e| format!("{}: {}", kexec::RUNNING_TREE, e))?;
+    let (tree, _) = update::fdt::with_loader_changes(old, old, &run)?;
+    let (tree, max) = cardmode::trial_tree(&tree, oos_hal::target::ACTIVE.card_controller)?;
+    kexec::load_with_tree(kernel, ramdisk, &tree, &cardmode::trial_cmdline(cmd))?;
+    Ok((sha, max))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn card(_: &Args) {
+    die("card runs on the unit only");
 }
 
 fn default_key() -> PathBuf {
@@ -1182,7 +1607,22 @@ fn pack(a: &Args) {
     if kexec::staged::image_keys(&img).contains(&pk) {
         extra.extend([kexec::staged::LINE, (kexec::staged::KEY, key_text.as_str())]);
     }
-    let p = pkg::build_with(&seed, build, &kernel, &img, &extra).unwrap_or_else(|e| die(&e));
+    let p = match (a.val("--release"), a.val("--attestation"), a.val("--release-key")) {
+        (None, None, None) => pkg::build_with(&seed, build, &kernel, &img, &extra),
+        (Some(tag), Some(att), Some(key)) => {
+            let attestation = update::hash::unhex(att)
+                .and_then(|b| b.try_into().ok())
+                .unwrap_or_else(|| die("--attestation needs the 64 hex digits of the bundle's SHA-256"));
+            let rel = pkg::Release { seed: load_seed(Path::new(key)), tag, attestation };
+            let rk = oos_hal::update::ed25519::public_key(&rel.seed);
+            if !update::release_keys().contains(&rk) {
+                err!("oos-update: WARNING: release key {} is not in oos/keys/release.pub", hex(&pkg::key_id(&rk)));
+            }
+            pkg::build_release(&seed, &rel, build, &kernel, &img, &extra)
+        }
+        _ => die("pack: --release, --attestation and --release-key go together"),
+    }
+    .unwrap_or_else(|e| die(&e));
     pkg::verify(&p, &[pk]).unwrap_or_else(|e| die(&format!("self-check: {}", e)));
     std::fs::write(out, &p).unwrap_or_else(|e| die(&format!("{}: {}", out, e)));
     out!("{}: build {}, {} bytes, key {}", out, build, p.len(), hex(&pkg::key_id(&pk)));
@@ -1212,8 +1652,8 @@ mod compatibility_tests {
     #[test]
     fn status_identifies_staged_candidates_without_claiming_a_hash_check_in_quick_mode() {
         use card::Region::{Recovery, Slot};
-        let candidate = update::Entry { build: "candidate".into(), sha256: [1; 32], len: 100 };
-        let installed = update::Entry { build: "installed".into(), sha256: [2; 32], len: 200 };
+        let candidate = update::Entry { build: "candidate".into(), sha256: [1; 32], len: 100, release: None };
+        let installed = update::Entry { build: "installed".into(), sha256: [2; 32], len: 200, release: None };
         let st = State { staged: Some(candidate), current: Some(installed.clone()), ..State::default() };
         assert_eq!(image_identity(&st, Slot, 100, Some([1; 32])), "staged candidate build candidate");
         assert_eq!(image_identity(&st, Slot, 100, None), "same size as staged candidate build candidate");
@@ -1224,6 +1664,43 @@ mod compatibility_tests {
         assert_eq!(image_identity(&st, Recovery, 200, None), "same size as build installed");
         let st = State { previous: Some(installed), ..State::default() };
         assert_eq!(image_identity(&st, Slot, 200, Some([2; 32])), "build installed");
+        // a dropped trial whose recovery a stick install set back to the rollback image: untracked until a start or a
+        // rollback takes it as installed
+        assert_eq!(image_identity(&st, Recovery, 200, Some([2; 32])), "untracked");
+        assert_eq!(image_identity(&st, Recovery, 200, None), "untracked");
+    }
+
+    // The loop waiting before a slower restart (no oos-ui) is stopped and gone before stop_ui returns, so the loop
+    // that a failed kexec start launches again is the only one
+    #[test]
+    fn a_loop_waiting_before_a_restart_is_stopped_before_the_marker_goes() {
+        use std::cell::RefCell;
+        const LOOP: u32 = 10;
+        const UI: u32 = 11;
+        for running in [vec![LOOP], vec![LOOP, UI], vec![UI]] {
+            let table = RefCell::new(running.clone());
+            let sent = RefCell::new(Vec::new());
+            let done = stop_all(
+                || table.borrow().clone(),
+                |pid, sig| {
+                    sent.borrow_mut().push((pid, sig));
+                    // oos-ui ends on TERM; a loop that runs oos-ui ends after it, one that waits ends at once
+                    let mut t = table.borrow_mut();
+                    if pid == UI || !t.contains(&UI) {
+                        t.retain(|&p| p != pid);
+                    }
+                },
+                || {},
+            );
+            assert!(done && table.borrow().is_empty(), "{:?}", running);
+            assert!(sent.borrow().iter().all(|&(_, sig)| sig == libc::SIGTERM));
+            assert!(running.iter().all(|p| sent.borrow().iter().any(|&(q, _)| q == *p)));
+        }
+        // one that ignores TERM gets KILL after 30 rounds; one that survives that is reported
+        let sent = RefCell::new(Vec::new());
+        assert!(!stop_all(|| vec![LOOP], |pid, sig| sent.borrow_mut().push((pid, sig)), || {}));
+        let sent = sent.into_inner();
+        assert_eq!((sent.len(), sent[29].1, sent[30].1), (50, libc::SIGTERM, libc::SIGKILL));
     }
 
     #[test]
@@ -1250,3 +1727,6 @@ mod compatibility_tests {
 #[path = "oos-update/boot_tests.rs"]
 #[cfg(test)]
 mod boot_tests;
+#[path = "oos-update/undo_tests.rs"]
+#[cfg(test)]
+mod undo_tests;

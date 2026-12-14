@@ -19,6 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 tarball="$here/src/linux-6.12.115-base.tar.xz"
 out="$here/out/base"
 # the host's architecture (see above); a change of the Dockerfile gives a new tag (tools/lib/docker.sh)
+. "$here/../tools/lib/portable.sh"
 . "$here/../tools/lib/docker.sh"
 image=$(oos_image oos-kbuild <<'EOF'
 FROM @UBUNTU@
@@ -37,7 +38,7 @@ if [ "${1:-}" = image ]; then
 fi
 
 [ -f "$tarball" ] || { echo "missing $tarball (kernel/README.md says where it comes from)" >&2; exit 1; }
-(cd "$here" && shasum -a 256 -c base.sha256 >/dev/null 2>&1 || sha256sum -c base.sha256 >/dev/null) || { echo "$tarball: wrong checksum" >&2; exit 1; }
+(cd "$here" && oos_check sha256 <base.sha256 >/dev/null) || { echo "$tarball: wrong checksum" >&2; exit 1; }
 
 docker volume create oos-kbuild >/dev/null
 mkdir -p "$out"

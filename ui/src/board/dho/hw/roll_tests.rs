@@ -21,7 +21,7 @@ fn fixture(mode: Slow, la: bool) -> (Loop<SimPort>, Rc<RefCell<Unit>>) {
     m.ch.iter_mut().for_each(|c| c.on = true);
     m.la.on = la;
     let s = super::settings(&m, false);
-    let p = oos_hal::dho::hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
+    let p = oos_hal::dho::seq::record_geometry(&s).unwrap();
     let scene = Scene {
         volts: Box::new(|c, _| 0.1 * (c + 1) as f64),
         la: la.then(|| Box::new(|_| 0x1234u16) as Box<dyn Fn(f64) -> u16>),
@@ -50,15 +50,19 @@ fn tick(l: &mut Loop<SimPort>, u: &Rc<RefCell<Unit>>) {
 #[test]
 fn roll_replaces_full_snapshots_with_one_four_channel_screen() {
     let (mut l, u) = fixture(Slow::Roll, false);
+    let mut previous = 0;
     for _ in 0..140 {
         tick(&mut l, &u);
+        let g = lock(&l.out);
+        assert!(g.queue.len() <= 1, "roll queue grew at sequence {}", g.frame.seq);
+        if g.frame.seq != previous {
+            assert_eq!(g.queue.front().expect("new roll snapshot").seq, g.frame.seq);
+            previous = g.frame.seq;
+        }
     }
     let g = lock(&l.out);
     assert!(!g.frame.partial && g.frame.ch.iter().all(|c| !c.is_empty()));
-    let bytes = |f: &crate::board::Frame| f.ch.iter().map(|c| c.len() * 4).sum::<usize>();
-    let queued: usize = g.queue.iter().map(bytes).sum();
-    assert_eq!(queued, bytes(&g.frame));
-    assert_eq!(g.queue.len(), 1);
+    assert!(previous > 1, "roll published several snapshots");
 }
 
 // SINGLE's UI raises hold when the first full screen arrives. An idle consumer must stop the producer too.
@@ -70,9 +74,11 @@ fn roll_single_stop_stops_the_stream_and_rearm_discards_old_analog_and_la() {
     }
     assert!(!lock(&l.out).frame.partial);
     let seq = l.n;
+    let produces_chunks = |e: &Event| matches!(e, Event::Chunks { .. });
+    assert!(u.borrow().trace.iter().any(produces_chunks), "roll produced chunks before STOP");
+    let trace_at = u.borrow().trace.len();
     lock(&l.out).hold = true;
     l.pass();
-    let trace_at = u.borrow().trace.len();
     for _ in 0..400 {
         tick(&mut l, &u);
     }
@@ -80,7 +86,8 @@ fn roll_single_stop_stops_the_stream_and_rearm_discards_old_analog_and_la() {
     assert_eq!(lock(&l.out).frame.seq, seq, "STOP retains the displayed record");
     assert_eq!(lock(&l.out).queue.len(), 1);
     assert_eq!(lock(&l.out).queue.back().unwrap().seq, seq, "STOP retains the latest queued snapshot");
-    assert!(!u.borrow().trace[trace_at..].iter().any(|e| matches!(e, Event::Chunks { .. } | Event::Stream { .. })));
+    assert!(!u.borrow().trace[trace_at..].iter().any(produces_chunks), "producer stopped on hold");
+    assert!(!u.borrow().trace[trace_at..].iter().any(|e| matches!(e, Event::Stream { .. })), "no DMA while held");
     {
         let mut g = lock(&l.out);
         (g.hold, g.rearm) = (false, true);
@@ -191,4 +198,25 @@ fn roll_does_not_publish_when_hold_arrives_during_the_read() {
     assert_eq!(l.n, seq);
     assert_eq!(lock(&l.out).frame.seq, seq);
     assert_eq!(lock(&l.out).decoded, decoded);
+}
+
+// Break it catches: a STOP in roll or scan read as running from the second on, because arming stays paused there
+// between a STOP and the next (no batch pass ends the pause)
+#[test]
+fn every_stop_of_roll_and_scan_has_its_state_and_every_run_ends_it() {
+    use crate::board::policy::capture::Stop;
+    for mode in [Slow::Roll, Slow::Scan { delay: 0.0, single: false }] {
+        let (mut l, u) = fixture(mode, false);
+        for _ in 0..5 {
+            tick(&mut l, &u);
+        }
+        for round in 0..3 {
+            lock(&l.out).hold = true;
+            tick(&mut l, &u);
+            assert_eq!(l.stop.stop_seen(), Stop::Unarmed, "{mode:?}: STOP {round}");
+            lock(&l.out).hold = false;
+            tick(&mut l, &u);
+            assert_eq!(l.stop.stop_seen(), Stop::Running, "{mode:?}: RUN {round}");
+        }
+    }
 }

@@ -1,6 +1,6 @@
 # ADR 0081: The acquisition arms only what the deposit workers can draw
 
-- Status: proposed
+- Status: superseded by ADR 0088 (acquisition and drawing follow one plan per screen step)
 - Date: 2026-11-25
 - Category: code
 

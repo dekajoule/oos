@@ -180,6 +180,7 @@ fn cut_rollback_copy_retries_but_cut_recovery_reconciles_to_previous() {
             assert_eq!(&f.magic(), b"KRNL");
             assert!(reconciled(&f).written);
             assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+            assert_eq!(&f.magic(), b"OOSK", "rollback arms the restored image");
             assert!(f.st().trial.is_none() && f.st().kexec.is_none());
         }
     }
@@ -201,6 +202,104 @@ fn completed_recovery_with_pending_mark_remains_an_unstarted_trial() {
     assert!(kexec_missed(&f.state(), false).unwrap().is_none());
     assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
     assert!(reconciled(&f).lines.is_empty());
+}
+
+/// The receiver of a kexec start (`finish_kexec`) settles a failed install with `settle_failed_install`. A candidate written and
+/// read back whole whose state save fails keeps its image, the rollback slot and the pending mark; `reconcile` then
+/// counts it as installed instead of writing the previous build back.
+#[test]
+fn a_failed_state_save_after_the_read_back_keeps_the_image_for_reconcile() {
+    let f = ready("slot-receiver-late-save");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    FAIL_INSTALLED_SAVE.with(|x| x.set(true));
+    let e = slot::install(&mut f.card(), &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
+    assert!(e.contains("injected failure"), "{e}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7), "the read-back candidate is in recovery");
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the pending mark stays");
+    let m = slot::settle_failed_install(&f.state(), "build", &e, || Ok(f.card()));
+    assert!(m.contains("injected failure") && m.contains("reconciled completed kexec install"), "{m}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7), "nothing is written back");
+    assert_eq!((f.st().trial, f.st().kexec), (Some(0), None));
+    assert_eq!(f.st().previous.map(|p| p.len), Some(bootimg_dt(1, 7).len() as u64), "the rollback slot stays");
+}
+
+/// An error before recovery is written: `reconcile` finds nothing pending and leaves recovery and the state alone;
+/// `settle_failed_install` (what `finish_kexec` calls) then clears the mark.
+#[test]
+fn an_error_before_the_recovery_write_leaves_nothing_for_reconcile() {
+    let f = ready("slot-receiver-early");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut st = f.st();
+    st.current = Some(Entry { build: "older".into(), sha256: [1; 32], len: 1000, release: None });
+    st.save(&f.state()).unwrap();
+    assert!(slot::install(&mut f.card(), &f.state(), header(&package), "other", &[pk()], &RUN).is_err());
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
+    let m = slot::settle_failed_install(&f.state(), "build", "boom", || panic!("no install is pending: no card"));
+    assert!(m.contains("boom") && m.contains("starts the previous build"), "{m}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    assert!(f.st().kexec.is_none() && f.st().trial.is_none());
+    assert_eq!(f.st().current.map(|c| c.build).as_deref(), Some("older"));
+}
+
+/// A kexec install cut after the recovery write and read-back but before its state save and `arm_oos`: recovery holds
+/// the candidate whole, the state still carries the pending mark, the selector is `KRNL`. Then the start the user makes
+/// by hand runs rcS in its ordinary order: `oos-oneshot` disarms, the update state is reconciled, the start is counted.
+fn cut_before_arm_then_started_by_hand(name: &str, persist: bool) -> Fake {
+    let f = ready(name);
+    let package = candidate();
+    set_mode(&f.state(), persist).unwrap();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    receive(&f, &package).unwrap();
+    let mut st = f.st();
+    st.kexec = Some(KX_BUILD.into());
+    st.save(&f.state()).unwrap();
+    f.card().disarm_oos().unwrap();
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
+    // rcS: `oos-oneshot`, then `oos-update boot`
+    f.card().disarm_oos().unwrap();
+    let r = reconciled(&f);
+    assert!(!r.written);
+    assert_eq!(&f.magic(), b"KRNL", "reconciling on an ordinary start never writes the selector");
+    assert!(f.st().kexec.is_none());
+    assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Trial(1));
+    f
+}
+
+#[test]
+fn a_reconciled_install_that_hangs_before_confirmation_leaves_stock_selected() {
+    for persist in [false, true] {
+        let f = cut_before_arm_then_started_by_hand(
+            if persist { "slot-cut-arm-hang-p" } else { "slot-cut-arm-hang" },
+            persist,
+        );
+        // the start hangs: no confirmation, no arming; the next power-on starts stock
+        assert_eq!(&f.magic(), b"KRNL");
+        assert_eq!(f.st().trial, Some(1));
+        // a second start by hand without a confirmation rolls the candidate back
+        f.card().disarm_oos().unwrap();
+        assert!(reconciled(&f).lines.is_empty());
+        assert_eq!(boot_started(&f.state(), Some(KX_BUILD)).unwrap(), Boot::Rollback);
+        rollback(&mut f.card(), &f.state(), "host test", true, None).unwrap();
+        assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+    }
+}
+
+#[test]
+fn a_reconciled_install_confirmed_reaches_the_selection_of_the_boot_mode() {
+    for (persist, magic) in [(false, b"KRNL"), (true, b"OOSK")] {
+        let f =
+            cut_before_arm_then_started_by_hand(if persist { "slot-cut-arm-ok-p" } else { "slot-cut-arm-ok" }, persist);
+        // the watcher's good verdict: confirm the trial, then persist mode arms OOS (`oos-update watch`)
+        assert!(confirm_running(&f.state(), None, Some(KX_BUILD)).unwrap());
+        if f.st().persist {
+            assert!(arm_checked(&mut f.card(), &f.state()).unwrap());
+        }
+        assert_eq!(&f.magic(), magic, "persist {}", persist);
+        assert!(f.st().trial.is_none() && f.st().kexec.is_none());
+        assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7));
+    }
 }
 
 #[test]
@@ -317,6 +416,40 @@ fn reconciliation_failure_keeps_pending_evidence_and_never_arms_damaged_recovery
     assert!(slot::reconcile(&f.state(), || Ok(f.card())).unwrap_err().pending);
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
     assert_eq!(f.st().trial, Some(0));
+    assert_eq!(&f.magic(), b"KRNL");
+}
+
+/// An install of the receiver cut in its write of `recovery` (incomplete): `settle_failed_install` writes the previous
+/// build back and clears the mark. When the card cannot be opened, or the rollback copy is damaged, it settles
+/// nothing: the mark and the evidence stay and the message says so (the next OOS start tries again).
+#[test]
+fn an_incomplete_write_is_rolled_back_and_a_failed_settlement_keeps_the_mark() {
+    let cut = |name: &str| {
+        let f = ready(name);
+        let package = candidate();
+        stage(&f, &package, Some(&tree(7)), None).unwrap();
+        let mut card = f.card();
+        card.cut = Some(Region::Recovery);
+        let e = slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
+        (f, e)
+    };
+    let (f, e) = cut("slot-settle-incomplete");
+    let m = slot::settle_failed_install(&f.state(), "build", &e, || Ok(f.card()));
+    assert!(m.contains("power cut") && !m.contains("FAILED"), "{m}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
+    assert!(f.st().trial.is_none() && f.st().kexec.is_none());
+
+    let (f, e) = cut("slot-settle-no-card");
+    let m = slot::settle_failed_install(&f.state(), "build", &e, || Err("no card".into()));
+    assert!(m.contains("settling it FAILED (no card)") && m.contains("tries again"), "{m}");
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the mark stays");
+    assert_eq!(f.st().trial, Some(0));
+
+    let (f, e) = cut("slot-settle-bad-rollback");
+    f.poke(SLOT_LBA + 5, b"bad rollback");
+    let m = slot::settle_failed_install(&f.state(), "build", &e, || Ok(f.card()));
+    assert!(m.contains("settling it FAILED"), "{m}");
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the mark stays");
     assert_eq!(&f.magic(), b"KRNL");
 }
 

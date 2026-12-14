@@ -19,16 +19,16 @@ set -eu
 
 die() { echo "error: $*" >&2; exit 1; }
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/lib/portable.sh"
 . "$here/lib/docker.sh"
 
 os=$(uname -s)
 case "$os" in Darwin|Linux) ;; *) die "macOS or Linux only, not $os";; esac
 
 dev_name() { echo "${1#/dev/}"; } # disk4, /dev/disk4, sdX and /dev/sdX all name the disk
-
-# shasum where Perl brings it (macOS, most Linux), else sha256sum of coreutils (#67)
-sha256() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 "$@"; else sha256sum "$@"; fi | cut -d' ' -f1; }
-sha256_check() { if command -v shasum >/dev/null 2>&1; then shasum -a 256 -c "$1"; else sha256sum -c "$1"; fi; }
+# the free bytes of the file system of DIR. -P keeps a long device name from wrapping the line; printf, as mawk
+# prints a product above 2^31 as 1.48428e+11, which [ cannot compare (also fsbytes below)
+free_bytes() { df -Pk "$1" | awk 'NR==2 {printf "%.0f\n", $4 * 1024}'; }
 
 if [ "$os" = Darwin ]; then
 	info() { diskutil info "/dev/$1" 2>/dev/null; }
@@ -164,7 +164,7 @@ read)
 	check_disk "$d"; describe "$d"
 	[ ! -e "$out" ] || die "$out exists, refusing to overwrite"
 	bytes=$(disk_bytes "$d")
-	free=$(df -k "$(dirname "$out")" | awk 'NR==2 {print $4 * 1024}')
+	free=$(free_bytes "$(dirname "$out")")
 	[ "$free" -gt "$bytes" ] || die "not enough free space for $bytes bytes next to $out"
 	unmount_disk "$d"
 	raw=$(raw_dev "$d")
@@ -177,8 +177,8 @@ read)
 	sudo chown "$(id -u):$(id -g)" "$out"
 	[ "$(file_bytes "$out")" -eq "$bytes" ] || die "image size differs from the card size"
 	echo "hashing image and card ..."
-	h_img=$(sha256 "$out")
-	h_dev=$(sudo dd if="$raw" bs=4194304 2>/dev/null | sha256)
+	h_img=$(oos_hash sha256 "$out")
+	h_dev=$(sudo dd if="$raw" bs=4194304 2>/dev/null | oos_hash sha256)
 	[ "$h_img" = "$h_dev" ] || die "sha256 mismatch: image $h_img, card $h_dev"
 	echo "$h_img  $(basename "$out")" > "$out.sha256"
 	echo "ok: sha256 $h_img"
@@ -194,7 +194,8 @@ write)
 	[ "$ib" -le "$db" ] || die "image ($ib bytes) is larger than the card ($db bytes); for a smaller card: $0 fit $img $d fitted.img"
 	if [ -f "$img.sha256" ] && [ "${IMAGE_VERIFIED:-0}" != 1 ]; then
 		echo "checking $img against $img.sha256 ..."
-		(cd "$(dirname "$img")" && sha256_check "$(basename "$img").sha256") || die "image does not match its .sha256"
+		(cd "$(dirname "$img")" && oos_check sha256 <"$(basename "$img").sha256") ||
+			die "image does not match its .sha256"
 	fi
 	echo "ALL DATA ON $d WILL BE REPLACED by $img."
 	printf "type the disk id (%s) to continue: " "$d"; read -r answer
@@ -219,8 +220,13 @@ verify)
 	# a card still mounted stops the check: a file system on it could change it while it is read
 	unmount_disk "$d"
 	drop_cache "$d"
-	if [ -f "$img.sha256" ] && [ "${IMAGE_VERIFIED:-0}" = 1 ]; then h_img=$(cut -d' ' -f1 "$img.sha256"); else h_img=$(sha256 "$img"); fi
-	h_dev=$(sudo dd if="$(raw_dev "$d")" bs=4194304 count=$(( (ib + 4194303) / 4194304 )) 2>/dev/null | head -c "$ib" | sha256)
+	if [ -f "$img.sha256" ] && [ "${IMAGE_VERIFIED:-0}" = 1 ]; then
+		h_img=$(cut -d' ' -f1 "$img.sha256")
+	else
+		h_img=$(oos_hash sha256 "$img")
+	fi
+	h_dev=$(sudo dd if="$(raw_dev "$d")" bs=4194304 count=$(( (ib + 4194303) / 4194304 )) 2>/dev/null | head -c "$ib" |
+		oos_hash sha256)
 	[ "$h_img" = "$h_dev" ] && echo "verify ok: $h_img" || die "verify FAILED: image $h_img, card $h_dev"
 	;;
 fit)
@@ -257,7 +263,7 @@ EOF
 	# whole 4 MiB below the end of the new card
 	avail=$(( (tb - off) / 4194304 * 4194304 ))
 	[ "$avail" -gt 0 ] || die "$name starts at $off bytes, past the end of $tb bytes"
-	free=$(df -k "$(dirname "$out")" | awk 'NR==2 {print $4 * 1024}')
+	free=$(free_bytes "$(dirname "$out")")
 	[ "$free" -gt "$tb" ] || die "not enough free space for $tb bytes next to $out"
 	docker info >/dev/null 2>&1 || die "Docker is not running"
 	echo "$name at LBA $lba: its ext4 shrunk to $avail bytes, for a card of $tb bytes"
@@ -270,7 +276,7 @@ EOF
 		p=/w/part; rm -f $p
 		trap "rm -f $p" EXIT
 		dd if="/in/$IMG" of=$p bs=4M iflag=skip_bytes skip="$OFF" conv=sparse status=none
-		fsbytes() { dumpe2fs -h $p 2>/dev/null | awk -F: "/^Block count:/ {c=\$2} /^Block size:/ {s=\$2} END {print c * s}"; }
+		fsbytes() { dumpe2fs -h $p 2>/dev/null | awk -F: "/^Block count:/ {c=\$2} /^Block size:/ {s=\$2} END {printf \"%.0f\n\", c * s}"; }
 		[ "$(fsbytes)" -gt 0 ] || { echo "$NAME holds no ext2/3/4 file system"; exit 1; }
 		# resize2fs wants a freshly checked file system; this changes only the copy
 		rc=0; e2fsck -f -y $p >/w/fsck.log 2>&1 || rc=$?
@@ -290,7 +296,7 @@ EOF
 	' || { rm -f "$out"; die "fit failed, $img is unchanged"; }
 	ob=$(file_bytes "$out")
 	[ "$ob" -le "$tb" ] || die "$out came out larger than the card ($ob > $tb)"
-	h=$(sha256 "$out")
+	h=$(oos_hash sha256 "$out")
 	echo "$h  $(basename "$out")" > "$out.sha256"
 	echo "ok: $out ($ob bytes, sha256 $h). Next: $0 write $out DISK"
 	;;

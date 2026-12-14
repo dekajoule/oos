@@ -12,7 +12,7 @@ use super::*;
 pub struct Power {
     /// the dialog is open; it is drawn over everything and takes the next tap
     pub open: bool,
-    /// what the dialog asked for, taken by the main loop (main.rs)
+    /// what the dialog asked for once the storage owners are drained (drain.rs), taken by the main loop (main.rs)
     pub action: Option<PowerAction>,
 }
 
@@ -21,17 +21,33 @@ pub struct Power {
 pub struct Asks {
     /// a screenshot: its file, or empty for the default name
     pub shot: Option<String>,
+    /// a problem report of the next picture: its file (ADR 0120)
+    pub report: Option<String>,
     /// the end of the program (the command file's `quit`, the tests)
     pub quit: bool,
     /// commands for the front panel (the power handshake)
     pub panel: Vec<crate::board::PanelCmd>,
 }
 
+impl Asks {
+    /// A screenshot or a report stores the frame of this step (`chores` in main.rs): the GPU hands its picture back
+    /// into the canvas at once, not one step later.
+    pub fn picture_now(&self) -> bool {
+        self.shot.is_some() || self.report.is_some()
+    }
+}
+
+/// A front-panel key awaiting its long action or repeating after an immediate action.
+#[derive(Clone, Copy)]
+enum Held {
+    Long { key: u8, since: f64, done: bool },
+    Repeat { key: u8, since: f64, next: f64 },
+}
+
 /// What the input keeps between two events (ADR 0062).
 pub(super) struct State {
-    /// a key held on the front panel that has a long press (a channel key, Measure): the key, since when, and whether
-    /// it was held long enough for its long press already (`panel_key`)
-    pub held: Option<(u8, f64, bool)>,
+    /// a key held on the front panel (`panel_key`)
+    held: Option<Held>,
     /// a finger on the card of a channel that is on, since when (a long touch: AC/DC, as the key)
     pub card: Option<(usize, f64)>,
     /// when each knob turned last, for its acceleration (`knob_accel`)
@@ -40,6 +56,8 @@ pub(super) struct State {
     pub zone_path: Vec<(i32, i32)>,
     /// two fingers on the plot
     pub pinch: Pinch,
+    /// in the XY cursor mode the multipurpose knobs move the horizontal cursors Y1 and Y2, not X1 and X2 (`cursor_knob`)
+    pub cursor_y: bool,
 }
 
 impl Default for State {
@@ -49,6 +67,7 @@ impl Default for State {
             card: None,
             knob_t: [0.0; 16],
             zone_path: Vec::new(),
+            cursor_y: false,
             pinch: Pinch {
                 active: false,
                 p0: (0, 0),
@@ -146,33 +165,53 @@ impl Ui {
     /// A key of the front panel (the panel sends a key's code when it is pressed and 0 when it is let go): as `key`,
     /// but a key with a long press acts when it is let go, and held for `LONG_PRESS` it does its long press instead (at
     /// once, while still held): a channel key switches the channel between AC and DC coupling, Measure adds the next
-    /// usual measurement. Scripts, the control FIFO and the web remote press keys through `key`, as before.
+    /// usual measurement. History keys step immediately and repeat while held. Scripts, the control FIFO and the web
+    /// remote press keys through `key`, as before.
     pub fn panel_key(&mut self, k: u8) {
         let c = k.wrapping_sub(key::CH1) as usize;
         if (c < 4 && c < n_ch()) || k == key::MEASURE {
             // a second such key while one is held: the held one counts as a short press
             self.held_release();
-            self.input.held = Some((k, self.now, false));
+            self.input.held = Some(Held::Long { key: k, since: self.now, done: false });
             return;
         }
         if k == 0 || self.input.held.is_some() {
             self.held_release();
         }
+        let repeat = matches!(k, key::NAV_BACK | key::NAV_FWD) && self.history_keys_active();
         self.key(k);
+        if repeat {
+            self.input.held = Some(Held::Repeat { key: k, since: self.now, next: self.now + LONG_PRESS });
+        }
+    }
+
+    /// History keys must not repeat an action consumed by a dialog.
+    fn history_keys_active(&self) -> bool {
+        !self.load_slot_ask && !self.power.open && self.wlan.osk.is_none() && self.dialog.is_none()
+    }
+
+    /// Whether another history step can advance, without requesting the endpoint again.
+    fn history_can_repeat(&self, k: u8) -> bool {
+        let (pos, len) = if let Some(v) =
+            self.seg.view.filter(|v| self.seg_hw_on() && v.phase == crate::board::SegPhase::Done && v.recorded > 0)
+        {
+            (self.seg.pos, v.recorded as usize)
+        } else {
+            (self.history.pos, self.history.recs.len())
+        };
+        pos.is_some_and(|i| if k == key::NAV_BACK { i > 0 } else { i + 1 < len })
     }
 
     /// A held key let go: its own action, unless it was held long enough for its long press.
     fn held_release(&mut self) {
-        if let Some((k, _, long)) = self.input.held.take() {
-            if !long {
-                self.key(k);
-            }
+        if let Some(Held::Long { key, done: false, .. }) = self.input.held.take() {
+            self.key(key);
         }
     }
 
     /// A key held for `LONG_PRESS`: its long press once (AC/DC for a channel key, a measurement for Measure); letting
     /// it go then does nothing more. A finger held on a channel's card: AC/DC as well, and the finger's lift is no
-    /// tap.
+    /// tap. History keys repeat after the same delay, at an increasing rate.
     pub(super) fn ch_hold_poll(&mut self) {
         if let Some((c, t)) = self.input.card {
             let still = self.touch.down
@@ -186,14 +225,24 @@ impl Ui {
                 self.toggle_ac_dc(c);
             }
         }
-        if let Some((k, t, false)) = self.input.held {
+        if let Some(Held::Long { key: k, since: t, done: false }) = self.input.held {
             if self.now - t >= LONG_PRESS {
-                self.input.held = Some((k, t, true));
+                self.input.held = Some(Held::Long { key: k, since: t, done: true });
                 if k == key::MEASURE {
                     self.add_usual_meas();
                 } else {
                     self.toggle_ac_dc(k.wrapping_sub(key::CH1) as usize);
                 }
+            }
+        }
+        if let Some(Held::Repeat { key: k, since, next }) = self.input.held {
+            if self.m.run != RunState::Stop || !self.history_keys_active() || !self.history_can_repeat(k) {
+                self.input.held = None;
+            } else if self.now >= next {
+                self.key(k);
+                // Start slowly, then increase the rate with time held. At most one step per poll.
+                let interval = if self.now - since >= 2.0 * LONG_PRESS { 0.1 } else { 0.25 };
+                self.input.held = Some(Held::Repeat { key: k, since, next: self.now + interval });
             }
         }
     }
@@ -516,6 +565,10 @@ impl Ui {
                     if base == 0xa0 && !push && self.bode_cursor_step(dir * acc) {
                         return;
                     }
+                    // with the cursors on, each knob moves one cursor and a push switches vertical and horizontal ones
+                    if self.cursor_knob(base == 0xb0, push, dir * acc) {
+                        return;
+                    }
                     self.open_menu(MenuId::Main);
                     return;
                 }
@@ -644,6 +697,18 @@ impl Ui {
         let midpoint = ((p.p0.0 + p.p1.0) as f32 * 0.5, (p.p0.1 + p.p1.1) as f32 * 0.5);
         let fx = ((midpoint.0 - area.x as f32) / area.w.max(1) as f32).clamp(0.0, 1.0);
         let fy = ((midpoint.1 - area.y as f32) / area.h.max(1) as f32).clamp(0.0, 1.0);
+        // an FFT that gives the axes of this window: its span and its scale (`fft_touch.rs`)
+        // with the zoom on the gestures stay with it, as a drag does (`pick_drag`)
+        if let Some(k) = if detail || self.m.zoom { None } else { self.fft_axis_in(area) } {
+            if dt != 0 {
+                self.fft_span_step(k, dt, fx);
+            }
+            if dv != 0 {
+                self.fft_select_for_edit(k);
+                self.adjust(Item::MathScale, dv);
+            }
+            return;
+        }
         if dt != 0 {
             if detail {
                 self.zoom_horizontal_step(dt, area, fx);
@@ -737,6 +802,7 @@ impl Ui {
             start_delay: sd,
             start_level: self.m.trig_level,
             start_cur: 0.0,
+            start_fft: 0.0,
             win: self.plot.cur_win,
         };
         if self.m.touch_lock || self.dialog.is_some() || self.power.open || self.wlan.osk.is_some() {
@@ -868,6 +934,13 @@ impl Ui {
             } else {
                 Drag::Level
             }
+        } else if let Some(k) = self.fft_axis().filter(|_| !m.zoom) {
+            // an FFT that gives the axes here: its band and its offset, not the time base and a channel
+            if dy.abs() > dx.abs() {
+                Drag::FftOffset(k)
+            } else {
+                Drag::FftCentre(k)
+            }
         } else if m.zoom && dy.abs() > dx.abs() {
             Drag::ZoomVertical
         } else if let Some(r) = self.drag_reference().filter(|_| dy.abs() > dx.abs()) {
@@ -905,6 +978,9 @@ impl Ui {
 
     /// The start values of a drag just picked, and the source it selects.
     fn touch_start_drag(&mut self, drag: Drag) {
+        if self.fft_start_drag(drag) {
+            return;
+        }
         let start_offset = match drag {
             Drag::Offset(c) => self.m.ch[c].offset,
             Drag::RefOffset(i) => self.refs[i].as_ref().map_or(0.0, |reference| reference.offset),
@@ -949,6 +1025,14 @@ impl Ui {
         let ppx = self.plot.area.w as f32 / HDIV;
         let ppy = self.plot.area.h as f32 / VDIV;
         match t.drag {
+            Drag::FftCentre(k) => {
+                let start = t.start_fft;
+                self.fft_drag_centre(k, start, dx as f64 / ppx as f64);
+            }
+            Drag::FftOffset(k) => {
+                let start = t.start_offset;
+                self.fft_drag_offset(k, start + dy as f32 / ppy);
+            }
             Drag::ZoomVertical => {
                 self.zoom_view.vcenter = t.start_offset + dy as f32 / ppy / self.zoom_view.vfactor;
                 self.dirty_map = true;
@@ -1271,6 +1355,9 @@ impl Ui {
         if self.tap_menu(x, y) {
             return;
         }
+        if self.fft_label_tap(x, y) {
+            return;
+        }
         if self.waves_board_tap(x, y) {
             return;
         }
@@ -1339,7 +1426,7 @@ impl Ui {
         self.tap_top_bar(x, y);
     }
 
-    /// A tap while the power dialog is open: it closes; Power off or Restart is taken unless an update runs.
+    /// A tap while the power dialog is open: it closes; Power off or Restart begins the drain unless an update runs.
     fn power_tap(&mut self, x: i32, y: i32) {
         self.power.open = false;
         let (_, [off, restart, _]) = self.pwr_layout();
@@ -1347,10 +1434,11 @@ impl Ui {
             // a cut now leaves recovery half-written (docs/update.md)
             self.toast("Update running: wait until it is done");
         } else if off.contains(x, y) {
-            self.power.action = Some(PowerAction::Off);
+            // the drain first: a log it ends says so in the log, the screen says what comes
+            self.close_begin(PowerAction::Off);
             self.toast("Powering off ...");
         } else if restart.contains(x, y) {
-            self.power.action = Some(PowerAction::Restart);
+            self.close_begin(PowerAction::Restart);
             self.toast("Restarting ...");
         }
     }
@@ -1479,6 +1567,19 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::ui::testkit::demo_ui;
+
+    // Break it catches: a report packing the picture of the step before (the menu still open, the address still in the
+    // top bar), because the GPU kept the frame of its step and handed it back one step later
+    #[test]
+    fn a_screenshot_and_a_report_take_the_picture_of_their_step() {
+        let mut a = Asks::default();
+        assert!(!a.picture_now());
+        a.report = Some("r.tar".into());
+        assert!(a.picture_now(), "report");
+        a.report = None;
+        a.shot = Some(String::new());
+        assert!(a.picture_now(), "screenshot");
+    }
 
     #[test]
     fn stored_and_sim_panel_arms_request_memory_recovery() {

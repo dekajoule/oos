@@ -62,10 +62,7 @@ fn store(path: &str, hz: f64) -> std::io::Result<()> {
     };
     let new = with_adc_clock(&old, hz);
     if new.trim().is_empty() {
-        return match fs::remove_file(path) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-            _ => oos_hal::fsutil::sync_dir(path.as_ref()),
-        };
+        return oos_hal::fsutil::remove_durable(path.as_ref());
     }
     oos_hal::fsutil::write_atomic(
         path.as_ref(),
@@ -77,6 +74,9 @@ fn store(path: &str, hz: f64) -> std::io::Result<()> {
 impl Ui {
     /// One step up or down the list (`d` from the picker can be several).
     pub(super) fn overclock_step(&mut self, d: i32) {
+        if self.close_refuses("overclock not saved") {
+            return;
+        }
         let n = board().clock_steps().len() as i32;
         let i = board().clock_steps().iter().position(|&hz| hz == self.overclock.hz).unwrap_or(0) as i32;
         // no wrap: one step down from the standard clock must not land on the test clock

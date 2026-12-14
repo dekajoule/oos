@@ -19,7 +19,7 @@ starts OOS once more at the next power-on. When OOS works for you, set **System 
 - **Top bar:** run state, sample rate and memory depth, the menus, network and USB. While the scope runs, the run
   state box also shows the waveforms a second that reach the screen and the share of the time they capture (100 %:
   no gap between the waveforms; see [Waveforms a second](#waveforms-a-second)).
-- **Plot:** the waveforms. Drag offset, delay and trigger level, pinch to zoom. The button with four corners at its top right gives the plot the whole screen (below).
+- **Plot:** the waveforms. Drag offset, delay and trigger level, pinch to zoom. The button with four corners at its top right gives the plot the whole screen (below). A Math FFT is moved the same way once it has the plot: tap its label at the top right (a white rim shows it is selected; tap again or touch a channel to let it go), or give it a window of its own, or open its Math menu. Then one finger moves its centre (sideways) or its offset (up and down), and two fingers its span and its scale; widening the span to half the sample rate shows the whole band again.
 - **Strip:** the measurements.
 - **Cards:** Menu, channels, logic analyser, generator, time base and trigger. Tap a card for its settings.
 
@@ -77,6 +77,13 @@ record. OOS also acquires a hidden trigger channel, so it takes memory too
 The row names it when the shown channels alone would fit the request and its limit matches the applied depth. The
 picker keeps the requested choice. In Roll and Scan the row shows the requested depth. Before an accepted frame, the
 preview includes the trigger channels as well as the shown channels.
+
+With **Memory** on Auto, **Auto memory** chooses how long the record is (on the scope, not in the demo). **Extended**,
+the default, keeps the record OOS always took: up to 100 k points, from 10 us/div on one to two and a half screens.
+**Screen** records the screen and an eighth at the same sample rate, so at slow time bases the scope takes more
+records a second; what lay beyond the screen in a stopped record is then not there. Screen does nothing with the
+logic analyser on, in Roll and Scan, or where the sample rate would have to change. It is new and not yet tried on a
+scope. Over SCPI it is `:ACQuire:MDEPth:AUTO`.
 
 ## Auto
 
@@ -151,10 +158,12 @@ with the other preferences and across restarts; Default set-up and Recall keep i
 
 ## Display settings
 
-- **Display > Dots:** how the samples are drawn. On (the default) draws a dot for every sample; Off joins them with
-  lines. Auto draws lines, and once the samples lie 8 pixels or more apart (the fast time bases, where the line between
-  them is interpolated) marks the samples the scope really took over the line; in XY it draws dots. The idea of Auto
-  comes from fumingcaps' fork.
+- **Display > Grid:** choose Full, Light or None. Changing only the grid preserves accumulated measurement statistics
+  and an armed Single capture.
+- **Display > Dots:** how the samples are drawn. Auto (the default, also after Default and `*RST`) draws lines, and
+  once the samples lie 8 pixels or more apart (the fast time bases, where the line between them is interpolated) marks
+  the samples the scope really took over the line; in XY it draws dots. On draws a dot for every sample; Off joins them
+  with lines. A saved setup keeps the choice it was saved with. The idea of Auto comes from fumingcaps' fork.
 - **Display > Backlight** (from 0.1.9): the panel's brightness, 10 to 100 %, in steps that look even. It is a
   setting of the scope (`/oos/system.conf`).
 - **System > Graphics** (from 0.1.7; under Display until 0.1.11): GPU (the default) or CPU. With GPU the scope's
@@ -189,6 +198,10 @@ and the stick can be pulled whenever nothing is being saved. Without a stick the
 lost at power-off, unless you set another directory with `--store-dir`. The web remote saves them to your computer
 too.
 
+**Screenshot** is in the Display group of the start menu (Menu at the bottom left; it used to be under System, where
+**Report a problem** now stands: [[Reporting a Problem]]). F12 saves one too, and the Quick key when it is set to
+Screenshot.
+
 **Waveform files.** Storage saves CSV and a compact binary file `wave-NNN.bin` (`wave-<date>-<time>.bin` once the
 clock is set), little endian: `OOSW`, u32 version (1), u32 channels, u64 samples per channel, f64 dt, f64 t0, then per
 channel its number (u32) and the samples (f32, volts). Both hold the record on the screen. A binary file with fewer
@@ -209,5 +222,20 @@ settings are in `/oos/system.conf`, see [docs/network.md](https://github.com/dek
 ## Self-calibration
 
 **System > Self-cal.** Warm the scope up for 30 minutes and disconnect all inputs. It takes about 5 minutes per
-channel and pass, with 4 passes. Results go to `/oos/cal` and are preferred over the factory files, which are never
-changed.
+channel and pass, with 4 passes. Results go to `/oos/cal` as one complete set and are preferred over the factory files,
+which are never changed. A run that is cut off (power off, crash) leaves either the set before or the new complete set
+in use, never a mix of the two; an older OOS release reads the calibration from before the first set.
+
+From the second press of Start the item is **Cancel** and the top bar shows CAL; a further Start is refused until
+the run ends. A run uses the newest set at its start, also one saved meanwhile by `oos-fpgad selfcal --save`.
+
+## STOP and RUN
+
+STOP keeps the accepted capture for RAW export and full-record measurements while pan and zoom change the screen
+view. A raw window read for a far zoom does not replace that capture. RUN keeps the accepted capture until a new
+record arrives, including in Normal mode without a trigger. Acquisition setting edits made during STOP apply at RUN;
+DVM and level requests continue with the applied settings. The stopped capture keeps the look of the mode it was taken
+in while you zoom: a Peak capture below the full sample rate stays drawn as minimum/maximum pairs after a switch to
+Normal, an Average capture as point samples, except a record read through the compression (a deep record in
+Average), where the mode now decides. A STOP that the acquisition thread cannot confirm shows a notice. A completed
+SINGLE stays unarmed if its screen takeover takes longer than three seconds.

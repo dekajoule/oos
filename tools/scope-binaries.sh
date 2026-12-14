@@ -27,6 +27,7 @@
 # Exit 0: equal. 1: a program differs. 2: the comparison could not be made. Touches no scope.
 set -u
 cd "$(dirname "$0")/.."
+. tools/lib/portable.sh
 export PATH="$HOME/.cargo/bin:$PATH"
 root=$PWD
 stop() {
@@ -80,12 +81,8 @@ sums() { # sums NAME: build the programs, print their sums
 	(cd fpgad && RUSTC_BOOTSTRAP=1 cargo build --release --locked --quiet --target "$target" \
 		--config "target.$target.rustflags=[$flags]") || return 1
 	u="ui/target/$target/release" f="fpgad/target/$target/release"
-	# shasum where Perl brings it (macOS, most Linux), else sha256sum of coreutils (#67)
-	if command -v shasum >/dev/null 2>&1; then
-		shasum -a 256 "$u/oos-ui" "$f/oos-fpgad" "$f/oos-update"
-	else
-		sha256sum "$u/oos-ui" "$f/oos-fpgad" "$f/oos-update"
-	fi | awk -v n="$1" '{ sub(".*/", "", $2); print n, $2, $1 }'
+	printf '%s\n' "$u/oos-ui" "$f/oos-fpgad" "$f/oos-update" | oos_sums sha256 |
+		awk -v n="$1" '{ sub(".*/", "", $2); print n, $2, $1 }'
 }
 work=$(mktemp -d)
 trap 'git checkout -q "$back" 2>/dev/null; rm -rf "$work"' EXIT

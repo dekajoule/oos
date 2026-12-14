@@ -15,8 +15,9 @@ that whole hardware variant verified ([docs/models.md](docs/models.md) 2.1).
   programs and scripts of its start-up) may be used; names from inside the firmware's programs may not
   ([ADR 0030](docs/adr/process/0030-independent-reimplementation-from-black-box-descriptions.md)).
 - **No vendor code or vendor data.** No firmware images, no code or binaries from any stock or modified firmware, no
-  calibration files, no `vendor.bin`. The four crates only depend on `libc`, and it stays that way unless there is a
-  strong reason ([ADR 0013](docs/adr/process/0013-no-vendor-code-only-libc.md)).
+  calibration files, no `vendor.bin`. The four crates only depend on `libc` and, for the update's signature check and
+  inflate, the crates of `tools/crates.txt`; it stays that way unless there is a strong reason
+  ([ADR 0013](docs/adr/process/0013-no-vendor-code-only-libc.md), ADR 0105).
 - **No vendor material in the texts either.** Code, comments, documents, commit messages, pull request descriptions
   and issues describe the hardware as behaviour, in your own words: no listings, copied tables or strings from the
   stock or a modified firmware, and no names of its functions, classes or files. What the vendor publishes for users
@@ -49,7 +50,9 @@ change goes. Whatever you add brings its texts along (AGENTS.md, "Keeping the te
 ### A new setting
 
 - **Declare it** as one row in its group's file of `ui/model/src/settings/`: the key in setup files, the type with its
-  range or choices, the menu label, the SCPI command or why it has none, and its docs text. The setup file, the
+  range or choices, the menu label, the SCPI command or why it has none, its docs text, and what its change starts
+  over (`resets`: its table's `RESETS`, or the statistics, only the picture or nothing, and why;
+  [ADR 0108](docs/adr/code/0108-a-setting-states-what-its-change-starts-over.md)). The setup file, the
   remote command, the menu row and the table in `docs/scpi.md` follow from the row
   ([ADR 0043](docs/adr/code/0043-one-declaration-per-setting.md),
   [ADR 0044](docs/adr/code/0044-settings-table-real-numbers-and-row-steps.md)). The groups with a table so far: Display,
@@ -62,10 +65,13 @@ change goes. Whatever you add brings its texts along (AGENTS.md, "Keeping the te
   `ui/src/store/settings_snapshot/scpi_probes.rs`).
 - **Generate** its line of the docs table with `(cd ui/model && OOS_BLESS=1 cargo test --locked -q settings::tests)` and
   its lines of `ui/tests/golden/settings.txt` with `(cd ui && OOS_BLESS=1 cargo test --locked -q settings_snapshot)`.
-- **The check:** `ui/model/src/settings/tests.rs::every_row_is_complete` fails on a row without its command or the reason,
-  its docs text or its query; `ui/src/ui/setting_items.rs::every_row_has_its_item_and_a_step_changes_it` on a row
-  that is in no menu; `ui/src/store/settings_snapshot/setup_probes.rs::every_key_the_setup_writes_or_reads_is_probed`
-  on a key without probes.
+- **The check:** a row without `resets` does not build; `ui/model/src/settings/tests.rs::every_row_is_complete` fails
+  on a row without its command or the reason, its docs text, its query, or the reason it keeps the statistics;
+  `ui/src/ui/setting_items.rs::every_row_has_its_item_and_a_step_changes_it` on a row that is in no menu,
+  `ui/src/ui/setting_items.rs::a_row_resets_alike_in_the_menu_and_over_scpi` on a menu row or command
+  that starts over something else than its row says;
+  `ui/src/store/settings_snapshot/setup_probes.rs::every_key_the_setup_writes_or_reads_is_probed` on a key without
+  probes.
 
 ### A new measurement
 
@@ -246,15 +252,22 @@ On Linux, on macOS, or on Windows inside WSL 2
 Windows build. On Windows:
 
 - Install WSL 2 with a current Ubuntu, and Rust inside it (`rustup`, with the target `aarch64-unknown-linux-musl`).
+- Install what a fresh WSL Ubuntu lacks and CI's runner has:
+
+  ```sh
+  sudo apt install build-essential jq ruby   # a C compiler for Rust, jq for the gate's tests, ruby for the workflows
+  ```
+
 - Clone into the Linux file system (`~/oos`), not under `/mnt/c`: builds there are much slower.
-- `tools/check.sh` and `cargo run -- --serve` are used as on Linux; the browser on Windows reaches the web remote at
-  `http://localhost:8080/`.
+- `tools/check.sh` and `cargo run -- --serve` are used as on Linux; Windows reaches the web remote at
+  `http://127.0.0.1:8080/`. With `localhost` a browser is as fast, but other programs (a script, `curl`, VISA) wait
+  about 2 s per connection: Windows tries `::1` first, and `oos-ui` listens on IPv4 only.
 - The sims (`tools/check.sh sim`) need Docker inside WSL.
 - A card reader is not a block device inside WSL: back up and write cards with the Windows tools of
   [docs/sdcard-backup.md](docs/sdcard-backup.md).
 
-WSL has not been tried by the maintainer yet. If a step fails there, open an issue with what you ran and what it
-printed.
+On WSL 2 with Ubuntu 24.04 and 22.04, `tools/check.sh` passes with these steps (#717). If a step fails there, open an
+issue with what you ran and what it printed.
 
 ## Before a pull request
 
@@ -312,7 +325,8 @@ The same way for everyone, the maintainer included
 - Nobody pushes to main. Every change is a pull request, merged squashed once CI is green. The rules that hold this
   are files: `.github/rulesets/` and `.github/CODEOWNERS`
   ([ADR 0036](docs/adr/process/0036-the-rules-of-the-repository-are-files-a-change-by-others-needs-the-maintainers-review.md)).
-  A pull request that is not the maintainer's needs the maintainer's approving review.
+  A pull request that is not the maintainer's needs the maintainer's approving review, or a co-maintainer's
+  ([ADR 0112](docs/adr/process/0112-a-co-maintainer-passes-owner-like-the-maintainer.md)).
 - A pull request that changes behaviour, a rule or many files stays open at least 24 hours, so others see it coming.
   Fixes for a red main, security fixes and documentation corrections can go in as soon as CI is green.
 - A decision record comes in as `proposed` and stays open at least 72 hours for discussion before it is merged as
@@ -320,12 +334,13 @@ The same way for everyone, the maintainer included
 - A pull request can be merged when six checks have passed
   ([ADR 0038](docs/adr/process/0038-auto-merge-for-the-maintainer-and-the-bots.md),
   [ADR 0039](docs/adr/process/0039-one-development-agent-with-its-own-identity-merges-under-the-checks.md)): `test` and
-  `compare` from CI, and four statuses: `waited` (the waiting time is over), `owner` (it is the maintainer's or the
-  development agent's, or the maintainer approved its newest commit), `unit` (it changes nothing that is only proven
-  on a scope, it was tried on one, the programs for the scope are byte-identical to the base's, or it is a
-  refactoring of register-sequence code the comparison found equal) and `review` (GitHub Copilot reviewed it and
-  its comments are answered). A pull request from a fork needs the maintainer's approval and is merged by the
-  maintainer.
+  `compare` from CI, and four statuses: `waited` (the waiting time is over), `owner` (it is the maintainer's, the
+  development agent's or a co-maintainer's, or the maintainer or a co-maintainer approved its newest commit and neither
+  asked for changes of it), `unit` (it changes nothing that is only proven on a scope, it was tried on one, the programs
+  for the scope are byte-identical to the base's, or it is a refactoring of register-sequence code the comparison found
+  equal) and `review` (GitHub Copilot reviewed it and its comments are answered). A pull request from a fork needs the
+  approval of the maintainer or a co-maintainer and is merged by one of them. The co-maintainers are the logins in the
+  repository variable `OOS_CO_MAINTAINERS`; the maintainer revokes the role by clearing it.
 - No waiting time for a pull request that only corrects documents, or that says `Behaviour: unchanged` and whose
   comparison with the base found nothing, outside the hardware paths, the pipeline, the tools and the rules. The
   label `hold` stops any pull request.

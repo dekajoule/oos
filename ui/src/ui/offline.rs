@@ -141,7 +141,7 @@ impl Ui {
             };
         }
         match (self.m.run, self.m.status) {
-            _ if self.cal_running() => ("CAL", ACCENT),
+            _ if self.cal_owned() => ("CAL", ACCENT),
             (RunState::Stop, _) | (_, TrigStatus::Stop) => ("STOP", RED),
             // roll mode streams without a trigger: no TRIG'D there
             _ if board().slow_mode(&self.m) == crate::board::Slow::Roll => ("ROLL", GREEN),

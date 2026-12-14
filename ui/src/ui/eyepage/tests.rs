@@ -80,6 +80,7 @@ fn record(s: Sig, n: &mut Noise) -> Record {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     }
 }
@@ -281,15 +282,40 @@ fn disabled_eye_source_and_clock_ignore_samples_retained_in_the_last_record() {
     let records = ui.azr.page.records;
     ui.m.ch[0].on = false;
     ui.eye_update(&rec);
-    assert_eq!(ui.azr.page.status[0], "CH1 is off");
+    assert_eq!(ui.azr.page.missing.as_ref().unwrap()[0], "CH1 is off");
     assert_eq!(ui.azr.page.records, records);
     ui.m.ch[0].on = true;
     rec.ch[1] = rec.ch[0].clone();
     ui.m.ch[1].on = false;
     ui.m.eye_b = Some(WaveId::Ch(1));
     ui.eye_update(&rec);
-    assert_eq!(ui.azr.page.status[0], "CH2 is off");
+    assert_eq!(ui.azr.page.missing.as_ref().unwrap()[0], "CH2 is off");
     assert_eq!(ui.azr.page.records, records);
+}
+
+#[test]
+fn stopped_eye_missing_notice_does_not_need_an_earlier_update() {
+    let mut ui = page(CLEAN, 0);
+    ui.m.ch[0].on = false;
+    let missing = ui.eye_current_missing().unwrap();
+    assert!(ui.azr.page.readings.is_empty());
+    assert!(ui.azr.page.missing.is_none());
+    let mut before = Canvas::new(PANEL_W, PANEL_H);
+    ui.draw_eye(&mut before);
+    ui.azr.page.missing = Some(ui.eye_missing_notice(missing));
+    let mut after = Canvas::new(PANEL_W, PANEL_H);
+    ui.draw_eye(&mut after);
+    assert!(before.px == after.px, "the stopped notice must not depend on the cached page");
+    let plot = layout(ui.eye_page_rect(), ui.full_on()).plot;
+    let amber = |cv: &Canvas| {
+        (plot.y..plot.y + plot.h).any(|y| (plot.x..plot.x + plot.w).any(|x| cv.px[(y * cv.w + x) as usize] == AMBER))
+    };
+    assert!(amber(&before), "the notice is drawn on the plot");
+    ui.m.ch[0].on = true;
+    ui.azr.page.missing = None;
+    let mut present = Canvas::new(PANEL_W, PANEL_H);
+    ui.draw_eye(&mut present);
+    assert!(!amber(&present), "no notice once the source is back");
 }
 
 /// Every figure the page draws has one number for SCPI, including the ones that came out missing.
@@ -464,7 +490,7 @@ fn it_draws_at_every_height_and_with_the_source_off() {
     rec.ch[0].clear();
     ui.last[0] = Some(rec);
     ui.analyzer_update();
-    assert!(ui.azr.page.status[0].contains("off"));
+    assert_eq!(ui.azr.page.missing.as_ref().unwrap()[0], "CH1 has no samples");
     ui.draw_eye(&mut cv);
 }
 

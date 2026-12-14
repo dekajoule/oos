@@ -8,6 +8,14 @@
 
 use super::axis_label;
 
+#[test]
+fn demo_step_draws_a_trace_on_ch1() {
+    let mut ui = crate::ui::testkit::demo_ui();
+    assert!(ui.ph.map[0].iter().all(|&hits| hits == 0));
+    ui.step(0.02);
+    assert!(ui.ph.map[0].iter().any(|&hits| hits > 0), "demo step deposits CH1 trace hits");
+}
+
 /// Measure > Add item: a second tap on a measurement removes it again, the others stay.
 #[test]
 fn add_item_toggles_a_measurement() {
@@ -809,6 +817,8 @@ fn power_key_dialog() {
     ui.key(key::POWER);
     ui.key(key::RUNSTOP);
     assert!(!ui.power.open && ui.power.action.is_none());
+    // the power did not go: the next frame admits writes and power actions again (drain.rs)
+    ui.close_poll();
     let b = ui.pwr_layout().1[1];
     ui.key(key::POWER);
     ui.tap(b.x + 5, b.y + 5);
@@ -1154,6 +1164,7 @@ fn level_50_with_ac_trigger_coupling_counts_from_the_mean() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     ui.last[0] = Some(rec);

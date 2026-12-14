@@ -168,13 +168,8 @@ impl Ui {
         self.relayout();
     }
 
-    pub(super) fn accept_catalog_stat(
-        &mut self,
-        entry: (u16, WaveId, WaveId, WaveId, WaveId),
-        value: f64,
-        capture: u64,
-    ) {
-        if capture == 0 || capture != self.counts.wfm_total || self.record_mode() || !value.is_finite() {
+    pub(super) fn accept_catalog_stat(&mut self, entry: (u16, WaveId, WaveId, WaveId, WaveId), value: f64) {
+        if self.record_mode() || !value.is_finite() {
             return;
         }
         let Some(index) = self.m.cat.iter().position(|row| *row == entry) else { return };
@@ -218,6 +213,17 @@ impl Ui {
         oos_dsp::measure::Clip::of(vmin, vmax, (lo as f64, hi as f64), tol)
     }
 
+    /// Channel `c` is on and its record reaches an end of the range its samples can read (`channel_clip`): what it
+    /// shows there is the limit of the converter, not the signal. False without a range (demo, replay) and in record
+    /// mode. The plot says so in red and `:CHANnel<n>:CLIPping?` answers it.
+    pub fn channel_clipping(&self, c: usize) -> bool {
+        if self.record_mode() || !self.m.ch.get(c).is_some_and(|ch| ch.on) {
+            return false;
+        }
+        let clip = self.channel_clip(c);
+        clip.top || clip.bottom || clip.all
+    }
+
     /// Max or Min of channel `c` as `meas_unclipped` reads it, when it is a number.
     fn meas_unclipped_basic(&self, c: usize, k: Meas) -> Option<f64> {
         Some(self.meas_unclipped(WaveId::Ch(c), k)).filter(|v| v.is_finite())
@@ -233,7 +239,10 @@ impl Ui {
                 // that of the last raw record (`measure_rec` in the step's hold) between the pair records
                 let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
                 if crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown) {
-                    // before the first raw record Max, Min and Pk-pk still come from the pairs
+                    // before the first raw record Max, Min and Pk-pk still come from the pairs. Not yet the analysis
+                    // of the set levels and gate: `ana_get` reads `measured.ch`, which `measure_rec` fills over the
+                    // screen's samples at 10 and 90 % (`measure_channels`), so Rise at 20 and 80 % of a held deep or
+                    // compressed record still reads the 10-90 % time (`meas_while_computing` covers the running case)
                     let held = self.ana_get(channel, k);
                     if held.is_finite() || crate::framestats::needs_samples(k) {
                         return held;

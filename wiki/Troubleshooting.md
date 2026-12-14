@@ -36,4 +36,5 @@ talks at 115200 8N1 on the same pins, so switch the terminal to 1500000 after "S
 reports there why it refuses an image
 ([docs/boot.md](https://github.com/dekajoule/oos/blob/main/docs/boot.md#serial-console)).
 
-When you report a problem, please add the build from **System > About OOS** and `/tmp/oos-boot.status`.
+When you report a problem, attach the file of **Menu > System > Report a problem** ([[Reporting a Problem]]); for a
+problem of the start, add `/tmp/oos-boot.status`.

@@ -322,7 +322,9 @@ pub struct Model {
     pub seg_hw: bool,
     /// hardware segments: wait after each segment before the next arm, seconds (0 = back to back)
     pub seg_ivl: f32,
-    pub mdepth: usize,  // index into `mdepths()` (0 = auto)
+    pub mdepth: usize, // index into `mdepths()` (0 = auto)
+    /// the record length of Auto memory depth on the hardware (`AutoDepth`); kept with a fixed depth too
+    pub auto_depth: AutoDepth,
     pub persist: usize, // index into PERSIST
     pub intensity: u32, // 10..100 %
     pub grid: Grid,
@@ -374,7 +376,7 @@ pub struct Model {
     pub math: MathOp,
     pub math_a: usize,
     pub math_b: usize,
-    pub math_scale: usize, // index into math::math_scales() (waveform) or FFT_DB (FFT)
+    pub math_scale: usize, // index into math::math_scales() (waveform, FFT in Vrms) or FFT_DB (FFT in dBV)
     /// corner frequency of the math low-/high-pass (Hz)
     pub math_fc: f32,
     /// Linear: A x + B
@@ -390,6 +392,10 @@ pub struct Model {
     /// the selected math channel's FFT centre and span (Hz, `MathCh::center` and `span`)
     pub fft_center: f64,
     pub fft_span: f64,
+    /// the selected math channel's FFT unit is Vrms, not dBV (`MathCh::vrms`)
+    pub fft_vrms: bool,
+    /// the selected math channel's `MathCh::unit_fit`
+    pub fft_unit_fit: bool,
     /// bandwidth of the math band-pass/band-stop (Hz)
     pub math_bw: f32,
     /// the math channel the fields above edit (0..NMATH); the others are kept in `maths`

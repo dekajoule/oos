@@ -93,8 +93,8 @@ pub const HDMI_MODES: [HdmiMode; 3] = [HdmiMode::Mirror, HdmiMode::Waveform, Hdm
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum Dots {
     Off,
-    #[default]
     On,
+    #[default]
     Auto,
 }
 
@@ -251,7 +251,8 @@ mod dots_tests {
     use super::*;
 
     // Break it catches: Auto drawing dots in the time domain, marks at the dense time bases (a dotted band over the
-    // line), lines in XY with Auto, or the switch of before (true / false) loading as another choice
+    // line), lines in XY with Auto, the switch of before (true / false) loading as another choice, or a default other
+    // than Auto
     #[test]
     fn auto_draws_lines_marks_sparse_samples_and_dots_in_xy() {
         for (mode, yt, xy) in [(Dots::Off, false, false), (Dots::On, true, true), (Dots::Auto, false, true)] {
@@ -261,6 +262,8 @@ mod dots_tests {
             assert_eq!(Dots::Auto.marks(px), marks, "{} px", px);
             assert!(!Dots::On.marks(px) && !Dots::Off.marks(px));
         }
-        assert_eq!((Dots::from(true), Dots::from(false), Dots::default()), (Dots::On, Dots::Off, Dots::On));
+        assert_eq!((Dots::from(true), Dots::from(false), Dots::default()), (Dots::On, Dots::Off, Dots::Auto));
+        // a fresh set-up draws Auto, as the fork's release 0.2.2 (*RST and Default restore it, scpi::tests)
+        assert_eq!(crate::model::Model::default().dots, Dots::Auto);
     }
 }

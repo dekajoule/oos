@@ -18,6 +18,7 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/.." && pwd)
 out="$root/rootfs/out"
 DEPS_LOCK="$root/rootfs/deps.lock"
+. "$root/tools/lib/portable.sh"
 . "$root/rootfs/deps.sh"
 ver=$(dep_ver mesa)
 . "$root/tools/lib/docker.sh"

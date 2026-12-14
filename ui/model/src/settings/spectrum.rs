@@ -13,12 +13,15 @@
 //! shows what the last spectrum used when they are on Auto), the harmonics of the pane and the order of the peaks
 //! (`spec_peaks`; the menu's names come from the pane).
 
-use super::{math, Arg, Choice, Scpi, Setting, Ty, Unknown, Val, NO_COMMAND_YET};
+use super::{math, Arg, Choice, Resets, Scpi, Setting, Ty, Unknown, Val, NO_COMMAND_YET};
 use crate::math::WINDOWS;
 use crate::model::{decades, ladder_step, si_short};
 
 /// The slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 3] = [&SPEC, &ACPR, &MARGIN];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise.
+const RESETS: Resets = Resets::nothing("the spectrum page starts its own averaging again");
 
 /// One step of a frequency on the 1-2-5 ladder from 1 Hz to 5 GHz with 0 in front (full span, Auto RBW); a value on
 /// no step starts from 0.
@@ -40,6 +43,7 @@ pub const SPEC: [Setting; 6] = [
         #[cfg(test)]
         doc: "The centre of the band the page shows (with a span), and the frequency Centre on peak sets. The menu \
               steps 1-2-5.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(freq_step(m.spec_center, d))),
         get: |m, _| Val::F64(m.spec_center),
@@ -52,6 +56,7 @@ pub const SPEC: [Setting; 6] = [
         label: "Window",
         #[cfg(test)]
         doc: "The window the record is multiplied with before the transform.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Index(WINDOWS.iter().position(|&w| w == m.spec_win).unwrap_or(0)),
@@ -75,6 +80,7 @@ pub const SPEC: [Setting; 6] = [
         #[cfg(test)]
         doc: "What the trace shows of the spectra one after the other: the last one, their average, or the largest or \
               smallest value of each frequency.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Index(m.spec_trace.min(3)),
@@ -87,6 +93,7 @@ pub const SPEC: [Setting; 6] = [
         label: "Ref level",
         #[cfg(test)]
         doc: "The level at the top of the plot, in dBV. The menu steps by 5 dB.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F32(m.spec_ref + 5.0 * d as f32)),
         get: |m, _| Val::F32(m.spec_ref),
@@ -99,6 +106,7 @@ pub const SPEC: [Setting; 6] = [
         label: "Waterfall",
         #[cfg(test)]
         doc: "The spectra one after the other as a waterfall under the trace.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.spec_wf),
@@ -111,6 +119,7 @@ pub const SPEC: [Setting; 6] = [
         label: "THD / SNR",
         #[cfg(test)]
         doc: "The distortion figures of the largest component (THD, THD+N, SNR, SINAD, SFDR, ENOB) on the page.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.spec_dist),
@@ -134,6 +143,7 @@ pub const ACPR: [Setting; 2] = [
         doc:
             "The width of the main channel and of its neighbours for the adjacent channel power ratio. The menu steps \
               1-2-5 from 1 Hz.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(acpr_step(m.spec_acpr_w, d))),
         get: |m, _| Val::F64(m.spec_acpr_w),
@@ -147,6 +157,7 @@ pub const ACPR: [Setting; 2] = [
         #[cfg(test)]
         doc: "The distance from the centre of the main channel to the centres of its neighbours. The menu steps 1-2-5 \
               from 1 Hz.",
+        resets: RESETS,
         accept: None,
         step: Some(|m, _, d| Val::F64(acpr_step(m.spec_acpr_s, d))),
         get: |m, _| Val::F64(m.spec_acpr_s),
@@ -162,6 +173,7 @@ pub const MARGIN: [Setting; 1] = [Setting {
     label: "Limit margin",
     #[cfg(test)]
     doc: "How far above the trace (its highest level nearby) Limit from trace puts the limit line, 0 to 60 dB.",
+    resets: RESETS,
     accept: None,
     step: Some(|m, _, d| Val::F32((m.spec_margin + d as f32).clamp(0.0, 60.0))),
     get: |m, _| Val::F32(m.spec_margin),

@@ -31,6 +31,13 @@ fn every_row_is_complete() {
             }
             Scpi::None { why } => assert!(!why.is_empty(), "{}: no command, and no reason", s.key),
         }
+        // a row without `resets` does not build; one that keeps the statistics says why
+        match s.resets {
+            Resets::Statistics => {}
+            Resets::Picture { why } | Resets::Nothing { why } => {
+                assert!(!why.is_empty(), "{}: keeps the statistics, and no reason", s.key)
+            }
+        }
         if let Ty::Real { .. } = s.ty {
             assert!(s.step.is_some(), "{}: a real number steps by its row's step", s.key);
         }
@@ -43,6 +50,17 @@ fn every_row_is_complete() {
         } else {
             assert!(n >= 2, "{}: a choice of {}", s.key, n);
         }
+    }
+}
+
+/// The rows that change what is measured start the statistics over, pinned by key: `every_row_is_complete` asks a
+/// row that keeps them for a reason, but would not see a reason on one of these. The channel scale and offset, the
+/// time base and the trigger level are not rows; ui/setting_items.rs tests them through the menu.
+#[test]
+fn the_rows_of_what_is_measured_start_the_statistics_over() {
+    for key in ["acq", "avg_count", "ch<n>.bw", "ch<n>.invert", "slope", "holdoff", "trig_coup"] {
+        let s = find(key).unwrap_or_else(|| panic!("{}: no such row", key));
+        assert_eq!(s.resets, Resets::Statistics, "{}: keeps the statistics", key);
     }
 }
 

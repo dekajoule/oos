@@ -1,14 +1,14 @@
 # ADR 0088: Acquisition and drawing follow one plan per screen step, and draw a record from one pass over its codes
 
-- Status: proposed
+- Status: accepted (2026-12-02, by the maintainer)
 - Date: 2026-11-29
 - Category: code
 
-Review amendment, 2026-12-01: complete-path reservations, live conservation and overload policy. The record stays
-proposed; no new record supersedes it.
+Review amendment, 2026-12-01: complete-path reservations, live conservation and overload policy, part of the record
+as accepted; no new record supersedes it.
 
-Supersedes ADR 0081. Extends ADR 0083. Builds on ADR 0059 and keeps ADR 0074 (ADR 0074 and ADR 0081 are still
-proposed). When this record is accepted, ADR 0081 becomes "superseded by ADR 0088". Measurements, current thinking
+Supersedes ADR 0081 (now "superseded by ADR 0088"). Extends ADR 0083. Builds on ADR 0059 and keeps ADR 0074 (ADR
+0074 is still proposed). Measurements, current thinking
 and the migration are in [draw-pipeline-plan.md](../../draw-pipeline-plan.md).
 
 ## Context

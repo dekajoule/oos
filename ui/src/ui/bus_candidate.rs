@@ -66,6 +66,14 @@ impl Ui {
             self.bus_candidate.force = false;
         }
     }
+    /// The candidate's hardware frame while it waits for its decode: in flight (`pipe::InFlight::held`), 0 or 1. A
+    /// candidate that the decode refuses, that is cancelled, or that is older than the arm is not counted when it is
+    /// dropped, neither used nor left out (ADR 0088 decision 7): a gap in the balance (docs/scpi.md,
+    /// `:SYSTem:PIPeline:COUNt?`).
+    pub(crate) fn held_candidate(&self) -> u64 {
+        let r = self.bus_candidate.record.as_ref().filter(|_| matches!(self.src, Source::Hw { .. }));
+        r.is_some_and(|r| !r.raw.as_ref().is_some_and(|raw| raw.frame.reread)) as u64
+    }
     pub(super) fn bus_candidate_waiting(&self) -> bool {
         self.bus_candidate.record.is_some()
     }
@@ -134,29 +142,36 @@ impl Ui {
         }
         true
     }
+    pub(super) fn mixed_bus_hardware_model(&self) -> Model {
+        let mut candidate = self.m.clone();
+        candidate.trig_type = TrigType::Edge;
+        candidate.trig_mode = TrigMode::Auto;
+        candidate.trig_src = candidate.dec_src;
+        candidate.trig_ref = None;
+        candidate.trig_level = candidate.dec_thr;
+        candidate.slope = Slope::Rise;
+        candidate
+    }
+
     fn acquire_mixed_bus_record(&mut self, elapsed: f64) -> Option<Record> {
         if let Source::Hw { shared, seen } = &mut self.src {
-            let mut candidate_model = self.m.clone();
-            candidate_model.trig_type = TrigType::Edge;
-            candidate_model.trig_mode = TrigMode::Auto;
-            candidate_model.trig_src = candidate_model.dec_src;
-            candidate_model.trig_ref = None;
-            candidate_model.trig_level = candidate_model.dec_thr;
-            candidate_model.slope = Slope::Rise;
             let mut state = crate::wave::hw(shared);
-            state.want = Some(board().want(&candidate_model));
-            state.slow = crate::board::Slow::Off;
-            state.stamp = self.m.hw_stamp;
             let frame = state.queue.pop_front()?;
             *seen = frame.seq;
             drop(state);
-            if frame.stamp < self.bus_candidate.minimum_stamp || !frame.dt.is_finite() || frame.dt <= 0.0 {
+            // a frame not taken is counted under its cause: of settings left behind, or failing the time check
+            let stale = frame.stamp != self.m.hw_stamp || frame.stamp < self.bus_candidate.minimum_stamp;
+            if stale || !frame.dt.is_finite() || frame.dt <= 0.0 {
+                use crate::board::pipe::{counters, Cause};
+                if !frame.reread {
+                    counters().exclude(if stale { Cause::ObsoleteView } else { Cause::Filtered }, 1);
+                }
                 return None;
             }
             let window = self.m.time_per_div() as f64 * HDIV as f64;
             // Preserve the hardware's original time zero. Refining an Edge on
             // CH alone here would shift it relative to the fixed R roles.
-            let pre = frame.pre as f64;
+            let (pre, taken) = (frame.pre as f64, crate::wave::Taken::now(&frame, &self.m, false));
             return Some(crate::wave::resample_record(
                 &std::sync::Arc::new(frame),
                 &self.m,
@@ -164,7 +179,7 @@ impl Ui {
                 window,
                 self.m.delay as f64 - window * 0.5,
                 pre,
-                false,
+                taken,
             ));
         }
         let previous =
@@ -348,6 +363,7 @@ mod tests {
         ui.relayout();
         ui.dirty_map = false;
         assert!(ui.mixed_bus_mode());
+        ui.step(0.0); // publish the effective candidate settings before hardware frames arrive
         (ui, shared)
     }
     fn push(ui: &Ui, shared: &crate::board::HwShared, points: usize, byte: u8, sequence: u64) {
@@ -419,13 +435,14 @@ mod tests {
         // after it, wait for that actual snapshot before testing stopped repaint.
         until(&mut ui, |ui| ui.azr.eye.is_some());
         assert_eq!((ui.counts.records, ui.counts.wfm_total), (before.0 + 1, before.1 + 1));
-        assert_eq!(shared.lock().unwrap().queue.len(), 1);
         assert!(ui.azr.eye_auto.snapshot_caption().unwrap().contains(&format!("CH1 #{}", ui.counts.records)));
         let stopped = (ui.counts.records, ui.counts.wfm_total, ui.azr.eye.as_ref().unwrap().records);
         for _ in 0..4 {
             ui.step(0.02);
         }
         assert_eq!((ui.counts.records, ui.counts.wfm_total, ui.azr.eye.as_ref().unwrap().records), stopped);
+        // the next candidate is never taken in STOP: left out as an obsolete view, nothing stays in flight
+        assert_eq!(shared.lock().unwrap().queue.len(), 0);
     }
 
     #[test]

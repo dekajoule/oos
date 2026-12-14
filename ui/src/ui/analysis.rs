@@ -23,6 +23,7 @@ mod measure;
 #[cfg(test)]
 mod measurement_gate_tests;
 mod menu;
+mod peaks;
 #[cfg(test)]
 mod spectrum_input_tests;
 mod update;
@@ -36,6 +37,12 @@ pub(in crate::ui) use measure::{analyze_samples, Measured, RefMeasureKey, Source
 mod channel_measurement_tests;
 #[path = "measure_own.rs"]
 mod own;
+
+/// Which display requests analysis. Only the panel owns the lifetime of its peak rows.
+pub(super) enum AnalyzerView {
+    Panel,
+    Monitor,
+}
 
 /// Analyser state kept between records.
 #[derive(Default)]
@@ -62,8 +69,10 @@ pub struct State {
     pub(super) bg: background::Background,
     pub wf: Option<spectrum::Waterfall>,
     pub dist: Option<spectrum::Distortion>,
-    /// the lines for table and markers, in the order of the table
+    /// the lines of the last update, in the order of the table
     pub peaks: Vec<spectrum::Marker>,
+    /// the rows of the table and the markers, kept from update to update (`peaks.rs`)
+    pub(super) peak_rows: peaks::Tracker,
     /// top of the band the pane follows (0 = none yet), and when the Results pane last had a spectrum
     pub spec_stop: f64,
     pub spec_t: f64,
@@ -101,8 +110,13 @@ pub struct State {
     pub watch: bool,
     pub watch_seen: Vec<String>,
     pub watch_t: f64,
-    /// bandwidth test (bwtest.rs): result, info line, time of the last update
+    /// bandwidth test (bwtest.rs): result, info line, time of the last update, the fold in the background
     pub bw: Option<oos_dsp::bandwidth::StepResponse>,
     pub bw_info: String,
     pub bw_t: f64,
+    pub bw_bg: super::bwtest::Background,
 }
+
+#[cfg(test)]
+#[path = "analysis_monitor_tests.rs"]
+mod analysis_monitor_tests;

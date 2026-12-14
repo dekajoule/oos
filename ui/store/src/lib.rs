@@ -197,6 +197,7 @@ fn acquire_window_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
     crate::settings::write(&crate::settings::acquisition::SEG_HW, m, 0, kv);
     kv("seg_interval", m.seg_ivl.to_string());
     kv("mdepth", m.mdepth.to_string());
+    crate::settings::write(&crate::settings::acquisition::AUTO_DEPTH, m, 0, kv);
     crate::settings::write(&crate::settings::display::VIEW, m, 0, kv);
     kv("windows", name(m.win_layout));
     crate::settings::write(&crate::settings::display::DENSITY, m, 0, kv);
@@ -256,6 +257,7 @@ fn math_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
     kv("math", name(m.math));
     kv("math_a", m.math_a.to_string());
     kv("math_b", m.math_b.to_string());
+    crate::settings::write(&crate::settings::math::FFT_UNIT, m, 0, kv);
     kv("math_scale", m.math_scale.to_string());
     crate::settings::write(&crate::settings::math::FC, m, 0, kv);
     kv("math_lin", format!("{} {}", m.math_lin.0, m.math_lin.1));
@@ -281,6 +283,7 @@ fn math_lines(m: &Model, kv: &mut dyn FnMut(&str, String)) {
         kv(&p("win"), name(c.win));
         kv(&p("center"), c.center.to_string());
         kv(&p("span"), c.span.to_string());
+        kv(&p("unit"), if c.vrms { "Vrms" } else { "dBV" }.into());
         kv(&p("lin"), format!("{} {}", c.lin.0, c.lin.1));
     }
 }

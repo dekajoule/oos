@@ -54,6 +54,7 @@ impl Ui {
             dialog: None,
             sysinfo: sysinfo::Page::default(),
             power: Default::default(),
+            close: Default::default(),
             upd: Default::default(),
             wlan: Default::default(),
             keypad: String::new(),
@@ -87,6 +88,7 @@ impl Ui {
                 start_delay: 0.0,
                 start_level: 0.0,
                 start_cur: 0.0,
+                start_fft: 0.0,
                 win: 0,
             },
             pn: Default::default(),
@@ -114,6 +116,7 @@ impl Ui {
             sys_path: None,
             ntp: Default::default(),
             ssh: Default::default(),
+            report: Default::default(),
             remote: Default::default(),
             clock_known: false,
             times: acquire::FrameTimes::default(),
@@ -133,6 +136,7 @@ impl Ui {
             mask_sw: Default::default(),
             mask_unit: Default::default(),
             asks: input::Asks::default(),
+            reports: Default::default(),
         };
         ui.ensure_meas_own();
         ui.relayout();

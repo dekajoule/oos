@@ -30,6 +30,7 @@ mod bus;
 mod busview;
 mod deskew;
 mod dpt;
+mod drain;
 mod eyepage;
 pub(crate) mod facts;
 #[cfg(test)]
@@ -84,20 +85,24 @@ mod wlan;
 mod worker;
 mod workflow;
 mod workspace;
-pub(crate) use scpi_operations::{OperationState, OperationToken, Operations};
+pub(crate) use scpi_operations::{OperationState, OperationToken, Operations, QueryFence};
 mod backlight;
 mod bus_candidate;
 mod capture_memory;
 mod capture_rate;
 mod features;
+mod fft_cursors;
+mod fft_touch;
 mod graphics;
 #[cfg(test)]
 mod interplay_tests;
 mod mathwave;
 mod monitor;
+mod picture;
 mod reference_decode;
 mod reference_search;
 mod remote;
+pub mod report;
 #[cfg(test)]
 mod session_tests;
 mod setting_items;
@@ -484,6 +489,8 @@ pub enum MenuId {
     Decoders(usize),
     /// which network services run (ui/remote.rs)
     Remote,
+    /// Report a problem: what the report holds, and where it is saved (ui/report.rs)
+    Report,
     /// the SSH server: password, host key, trusted keys (ui/ssh.rs)
     Ssh,
     /// mice and keyboards through a Bluetooth stick (ui/bt.rs)
@@ -619,6 +626,9 @@ enum Drag {
     ZoomBox,
     Offset(usize),
     RefOffset(usize),
+    /// the FFT of math channel k: its centre (horizontal) or its offset (vertical), `fft_touch.rs`
+    FftCentre(usize),
+    FftOffset(usize),
     Delay,
     Overview,
     ZoomLeft,
@@ -647,6 +657,8 @@ struct TouchState {
     start_delay: f32,
     start_level: f32,
     start_cur: f32,
+    /// the centre of the FFT a drag moves (Hz, `Drag::FftCentre`)
+    start_fft: f64,
     /// the waveform window the finger went down in
     win: usize,
 }
@@ -675,9 +687,9 @@ impl MeasSrc {
 }
 
 /// One record's measurements: (channel, samples, dt, the smallest swing that counts as a signal, min/max pairs).
-type MeasJob = (u64, Vec<(usize, MeasSrc, f64, f64, bool)>);
+type MeasJob = (records::MeasTag, Vec<(usize, MeasSrc, f64, f64, bool)>);
 type MeasWork<'a> = (usize, &'a [f32], f64, f64, bool);
-type MeasDone = (u64, Vec<(usize, Stats, oos_dsp::measure::Analysis)>);
+type MeasDone = (records::MeasTag, Vec<(usize, Stats, oos_dsp::measure::Analysis)>);
 
 /// The measurements of a record, each channel on its own thread (the four channels of 100 kpts took 27 ms in a row
 /// on the unit); min/max pairs in time on the mean of neighbours (#118).
@@ -707,14 +719,16 @@ impl MeasWorker {
     fn start() -> Option<MeasWorker> {
         let (tx, jobs) = std::sync::mpsc::channel::<MeasJob>();
         let (done, rx) = std::sync::mpsc::channel::<MeasDone>();
+        let running = crate::shutdown::running("measure");
         std::thread::Builder::new()
             .name("measure".into())
             .spawn(move || {
+                let _running = running;
                 crate::placement::to_little_cores();
-                while let Ok((n, work)) = jobs.recv() {
+                while let Ok((tag, work)) = jobs.recv() {
                     let w: Vec<MeasWork> =
                         work.iter().map(|(c, v, dt, min, p)| (*c, v.samples(), *dt, *min, *p)).collect();
-                    if done.send((n, measure_channels(&w))).is_err() {
+                    if done.send((tag, measure_channels(&w))).is_err() {
                         break;
                     }
                 }
@@ -868,6 +882,8 @@ pub struct Ui {
     /// NTP worker and schedule (ui/time.rs)
     ntp: time::NtpUi,
     ssh: ssh::SshUi,
+    /// the page Report a problem and its report (report.rs)
+    report: report::ReportUi,
     /// System > Network > Remote services > Allowed (ui/remote.rs)
     remote: remote::RemoteUi,
     /// the system clock was set in this boot (NTP or by hand): file names carry the date
@@ -895,8 +911,12 @@ pub struct Ui {
     mask_unit: hwmask::Unit,
     /// what the screen asks of the main loop: a screenshot, the end, commands for the front panel (input.rs)
     pub asks: input::Asks,
+    /// the problem report: what the picture in the main loop's canvas shows, the report gathered last (report.rs)
+    pub reports: report::Reports,
     /// the power key's dialog and what it asked the main loop for (input.rs)
     pub power: input::Power,
+    /// closing the card: the drain of the storage owners before Power off or Restart (drain.rs)
+    close: drain::Closing,
     /// hex entry of the keypad picker (protocol trigger value)
     keypad: String,
     /// the decoded lines of the records shown, analog and LA, with times in s (render_derived.rs)
@@ -931,6 +951,12 @@ impl Ui {
         self.settings_changed();
     }
 
+    /// `mark_changed` of a row of the settings table: what its change makes start over (`Setting::resets`), as the
+    /// menu row does.
+    pub fn mark_changed_by(&mut self, resets: crate::settings::Resets) {
+        self.settings_changed_by(resets);
+    }
+
     pub fn toast(&mut self, s: &str) {
         self.toast = Some((s.to_string(), self.now + 2.5));
     }
@@ -939,6 +965,12 @@ impl Ui {
     /// waveforms, persistence / colour-grade maps, averaging, measurements and their statistics, mask counts and
     /// search marks start over; in STOP the screen stays empty until the next acquisition (RUN draws again at once).
     fn clear_display(&mut self) {
+        self.src.hw_clear(&mut self.m);
+        if self.src.is_hw() {
+            if let Some(pipe) = crate::drawpipe::pipe() {
+                pipe.set_view(None, 0, 0);
+            }
+        }
         self.counts.wfm_total = 0;
         self.bus_views_clear();
         self.ph.clear();
@@ -946,6 +978,7 @@ impl Ui {
         (self.grade.vmax, self.grade.vmaxz, self.grade.vmax_cg, self.grade.vmaxz_cg) = ([1; NCH], [1; NCH], 1, 1);
         // without a last record there is nothing to redraw in STOP, average with, compute math / decode / search on
         self.last[0] = None;
+        (self.stop.raw, self.stop.pic, self.stop.ti_off) = (None, None, None);
         self.history.pos = None;
         self.cleared = true;
         self.measured.stats = [Stats::default(); NCH];
@@ -1269,6 +1302,10 @@ mod acquisition_tests;
 mod average_native_tests;
 #[cfg(test)]
 mod menu_tests;
+#[cfg(test)]
+mod newest_counted_once_tests;
+#[cfg(test)]
+mod stop_mode_tests;
 #[cfg(test)]
 mod stop_tests;
 #[cfg(test)]

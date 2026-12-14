@@ -128,6 +128,9 @@ pub struct Settings {
     pub tdiv: f64,
     /// memory depth (points per channel), 0 = Auto
     pub depth: i128,
+    /// sample rate in real Sa/s for a record whose depth does not set it (`hz::at_rate`); None: the time base and
+    /// the depth choose it (`hz::prep`)
+    pub sample_rate: Option<std::num::NonZeroU64>,
     pub ch: [Chan; 4],
     /// program the AFEs of the enabled channels (else they keep the stock set-up)
     pub afe: bool,
@@ -160,8 +163,12 @@ pub struct Settings {
     /// frames per batch: one arm records this many triggered frames, one type-4 play and one read return them all
     /// (limited to `Params::max_frames`; needs `play4`)
     pub frames: u32,
-    /// FPGA compression between memory and TX (0x1170, the stock live display path): k > 1 reads
-    /// the whole record as ceil(memsel / k) points per channel; 1 = pass-through
+    /// the caller leaves the first frames of a batch longer than `frame::UNREAD_OVER` out unseen (frames 0 and 1,
+    /// issue #5): the read-out starts after them (`unread_lead`), so the FPGA does not play them and the link does not
+    /// carry them. Needs `play4`; the read of such a batch holds `unread_lead` frames fewer than it recorded.
+    pub lead_unread: bool,
+    /// FPGA compression between memory and TX (0x1170, the stock live display path): k > 1 reads the whole record, or a
+    /// `window` that `crop_ok` accepts, as about points / k points per channel (`compressed_len`); 1 = pass-through
     pub compress: u32,
     /// logic analyser on (la.md, UNTESTED on the unit): LA set-up after the acquisition configuration (halved analog rate with a channel
     /// shown, LA doubling, rate block, thresholds), and after the analog read a second, raw LA read (`la_read_steps`).
@@ -236,6 +243,7 @@ impl Default for Settings {
             mask: 1,
             tdiv: 200e-6,
             depth: 0,
+            sample_rate: None,
             ch: [c; 4],
             afe: false,
             trig_src: 1,
@@ -252,6 +260,7 @@ impl Default for Settings {
             noise_reject: false,
             trig_couple: tpu::Coupling::Dc,
             frames: 1,
+            lead_unread: false,
             compress: 1,
             la: None,
             segments: None,

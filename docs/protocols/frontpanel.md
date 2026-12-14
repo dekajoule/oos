@@ -89,6 +89,9 @@ LEDs: `cmd 1/2/3, data 0xff` switched all front-panel LEDs on (verified on the u
   RUN, STOP and both SINGLE bits are driven together as the run state. The slope pair (bits 9 and 8) follows the trigger
   slope. Verified on the unit, by eye: bit 4 lights the blue Intensity LED; CH1-CH4 (in their channel colours), RUN/STOP
   green, the rising-slope LED.
+- The arrows of the multipurpose knobs show what the knobs move while the cursors are on and the menu closed:
+  left/right for vertical cursors, up/down for horizontal ones. A is Multipurpose 1 (hardware bits 7 up/down, 6
+  left/right), B is Multipurpose 2 (3 up/down, 5 left/right). Verified on the unit, by eye (DHO804, 2026-12-01).
 - Power commands, the power LED and the MCU firmware version: `board.md` section 4. Motor functions exist for other
   Rigol products and are unused on the DHO.
 

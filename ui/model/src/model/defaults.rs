@@ -72,6 +72,7 @@ impl Default for Model {
             seg_hw: false,
             seg_ivl: 0.0,
             mdepth: 0,
+            auto_depth: AutoDepth::Extended,
             persist: 0,
             intensity: 60,
             grid: Grid::Full,
@@ -106,6 +107,8 @@ impl Default for Model {
             fft_win: Window::Hann,
             fft_center: 0.0,
             fft_span: 0.0,
+            fft_vrms: false,
+            fft_unit_fit: false,
             math_bw: 2e3,
             math_sel: 0,
             maths: [crate::math::MathCh::default(); crate::math::NMATH],
@@ -155,8 +158,8 @@ impl Default for Model {
             zscale: 0,
             zdelay: 0.0,
             color_grade: false,
-            // samples as dots by default
-            dots: Dots::On,
+            // lines, with the samples marked at the sparse time bases (Auto, as the fork's release 0.2.2)
+            dots: Dots::Auto,
             hdmi: HdmiMode::Waveform,
             bar_compact: false,
             hdmi_view: 0,

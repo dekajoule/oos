@@ -251,6 +251,19 @@ fn run_page_script(script: &str, preset: &str, storage_throws: bool) -> Option<S
     const HARNESS: &str = r#"
 const fs = require('fs'), vm = require('vm');
 const log = [], inm = [], store = {};
+let notify = () => {}, stopped = false;
+const waitForPictures = n => new Promise(resolve => {
+  notify = () => { if (log.length >= n) resolve(); };
+  notify();
+});
+// the page's timers run at once; a page that keeps polling without the pictures asked for is cut off after a bound
+// of timers, so the test fails (empty output, exit 1) instead of hanging
+let ticks = 0;
+global.setTimeout = cb => {
+  if (stopped) return;
+  if (++ticks > 100000) { stopped = true; console.error('no picture request after ' + ticks + ' timers'); process.exitCode = 1; return; }
+  setImmediate(cb);
+};
 if (process.env.PRESET) store.fmt = process.env.PRESET;
 const els = {};
 const el = id => els[id] || (els[id] = { id, textContent: '', className: '', addEventListener() {}, getBoundingClientRect: () => ({ left: 0, top: 0, width: 1024, height: 600 }) });
@@ -265,22 +278,22 @@ global.fetch = (u, o) => {
   // the remote controls' state poll (/ui-state) is not picture traffic: answered, not logged
   if (!u.startsWith('/screen')) return Promise.resolve({ ok: true, status: 200, headers: { get: () => null }, json: () => Promise.resolve({}), text: () => Promise.resolve(''), blob: () => Promise.resolve({}) });
   const have = (o && o.headers && o.headers['If-None-Match']) || '';
-  log.push(u); inm.push(have);
+  log.push(u); inm.push(have); notify();
   const png = u.startsWith('/screen.png'), status = png && have == '"t"' ? 304 : 200;
   return Promise.resolve({ ok: status == 200, status, headers: { get: k => (png && k == 'ETag' ? '"t"' : null) }, blob: () => Promise.resolve({}) });
 };
 global.setInterval = () => 0;
 vm.runInThisContext(fs.readFileSync(process.argv[2], 'utf8'));
-setTimeout(() => {
+(async () => {
+  await waitForPictures(3);
   const first = log.slice(), inm0 = inm.slice(), cls0 = [el('fp').className, el('fb').className];
   let err = '';
   try { setfmt('bmp'); } catch (e) { err = String(e); }
   const mark = log.length;
-  setTimeout(() => {
-    console.log(JSON.stringify({ first, inm0, cls0, cls1: [el('fp').className, el('fb').className], after: log.slice(mark), inm1: inm.slice(mark), store, err }));
-    process.exit(0);
-  }, 500);
-}, 400);
+  await waitForPictures(mark + 2);
+  stopped = true;
+  console.log(JSON.stringify({ first, inm0, cls0, cls1: [el('fp').className, el('fb').className], after: log.slice(mark), inm1: inm.slice(mark), store, err }));
+})().catch(e => { console.error(e); process.exitCode = 1; });
 "#;
     let dir = std::env::temp_dir().join(format!(
         "oos-ui-page-{}-{}",
@@ -790,13 +803,15 @@ fn net_allow_follows_a_change_without_a_restart() {
 #[test]
 fn identification_names_the_listeners() {
     let mut h = Web::open(0);
-    h.offer(Offer { scpi_port: Some(5555), vxi11: false, hislip_port: Some(crate::hislip::PORT) });
+    let version = env!("CARGO_PKG_VERSION");
+    h.offer(Offer { scpi_port: Some(5555), vxi11: false, hislip_port: Some(crate::hislip::PORT), version });
     let (mut scpi, mut ui, cv) = crate::ui::testkit::scpi_session();
     let r = request(&mut h, &mut ui, &cv, &mut scpi, b"GET /lxi/identification HTTP/1.1\r\n\r\n".to_vec());
     assert!(r.contains("TCPIP::hislip0::INSTR"), "{}", r);
     assert!(r.contains("TCPIP::5555::SOCKET"), "{}", r);
     assert!(!r.contains("TCPIP::INSTR<"), "{}", r);
     assert!(r.contains("<IdentificationURL>/lxi/identification</IdentificationURL>"), "{}", r);
+    assert!(r.contains(&format!("<FirmwareRevision>oos-ui {version}</FirmwareRevision>")), "oos-ui's version: {r}");
 }
 
 #[test]
@@ -871,6 +886,107 @@ fn mcp_empty_query_is_empty_text_while_an_empty_write_is_ok() {
     let compound = crate::site::mcp(r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scpi","arguments":{"command":":MEAS:STRIP?;*OPC?"}}}"#,
             &mut Ctx::new(&mut ui, &cv, &mut scpi)).unwrap().text();
     assert!(compound.contains("\"text\":\";1\""), "{compound}");
+}
+
+fn mcp_panel_request(cx: &mut Ctx<'_>, id: i32) -> Body {
+    use oos_remote::http::Site;
+    let request = format!(r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":"screenshot"}}}}"#);
+    let (content_type, body, failed) = cx.answer("/mcp", true, request.as_bytes()).unwrap();
+    assert_eq!(content_type, "application/json");
+    assert!(!failed);
+    body
+}
+
+fn assert_panel_pixels(body: Body, id: i32, cv: &Canvas) {
+    use crate::json::{parse, J};
+    let json = parse(&body.text()).unwrap();
+    assert_eq!(json.get("id"), Some(&J::Num(f64::from(id))));
+    let Some(J::Arr(content)) = json.get("result").and_then(|r| r.get("content")) else {
+        panic!("missing image: {json}");
+    };
+    assert_eq!(content[0].get("mimeType").and_then(J::str), Some("image/png"));
+    let expected = crate::base64::encode(&crate::gfx::png::png_of(cv));
+    assert_eq!(content[0].get("data").and_then(J::str), Some(expected.as_str()));
+}
+
+fn assert_panel_error(body: Body, id: i32, message: &str) {
+    use crate::json::{parse, J};
+    let json = parse(&body.text()).unwrap();
+    assert_eq!(json.get("id"), Some(&J::Num(f64::from(id))));
+    let error = json.get("error").unwrap();
+    assert_eq!(error.get("code"), Some(&J::Num(-32000.0)));
+    assert_eq!(error.get("message").and_then(J::str), Some(message));
+}
+
+#[test]
+fn mcp_panel_screenshot_uses_the_next_panel_pixels() {
+    let (mut scpi, mut ui, _) = crate::ui::testkit::scpi_session();
+    let live = Live::default();
+    let mut cv = Canvas::new(1, 1);
+    cv.clear(0x102030);
+    let mut cx = Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live);
+    let first = mcp_panel_request(&mut cx, 1);
+    let second = mcp_panel_request(&mut cx, 2);
+    assert_eq!(live.panel.outstanding(), crate::shots::panel::MAX_READERS);
+    let busy = mcp_panel_request(&mut cx, 3);
+    assert!(matches!(busy, Body::Now(_)));
+    assert_panel_error(busy, 3, "panel capture busy");
+
+    // An older readback updates the legacy picture path without taking any of these requests.
+    live.picture_read_back(&cv);
+    let submitted = live.panel.take().unwrap();
+    cv.clear(0x405060);
+    submitted.complete(&cv);
+    let mut expected = Canvas::new(1, 1);
+    expected.clear(0x405060);
+    cv.clear(0x706080);
+    assert_panel_pixels(first, 1, &expected);
+    assert_eq!(live.panel.outstanding(), 1);
+    let next = mcp_panel_request(&mut Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live), 4);
+    live.panel.take().unwrap().complete(&cv);
+    assert_panel_pixels(second, 2, &expected);
+    assert_panel_pixels(next, 4, &cv);
+    assert_eq!(live.panel.outstanding(), 0);
+}
+
+#[test]
+fn mcp_panel_renderer_reset_cancels_both_groups_and_cpu_can_answer() {
+    let (mut scpi, mut ui, _) = crate::ui::testkit::scpi_session();
+    let live = Live::default();
+    let mut cv = Canvas::new(1, 1);
+    let mut cx = Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live);
+    let submitted = mcp_panel_request(&mut cx, 1);
+    let lost_ticket = live.panel.take().unwrap();
+    let queued = mcp_panel_request(&mut cx, 2);
+    drop(lost_ticket);
+    live.panel.cancel_queued();
+    assert!(live.panel.take().is_none(), "renderer reset cancels the live queued request");
+
+    for (response, id) in [(submitted, 1), (queued, 2)] {
+        assert_panel_error(response, id, "panel capture unavailable");
+    }
+    assert_eq!(live.panel.outstanding(), 0);
+    drop(mcp_panel_request(&mut cx, 3));
+    assert!(live.panel.take().is_none(), "a sender refused by the transport leaves no capture");
+    let cpu = mcp_panel_request(&mut cx, 4);
+    cv.clear(0x345678);
+    live.panel.presented(&cv, false);
+    assert_panel_pixels(cpu, 4, &cv);
+    assert_eq!(live.panel.outstanding(), 0);
+}
+
+#[test]
+fn mcp_panel_screenshot_waits_past_a_held_picture() {
+    let (mut scpi, mut ui, _) = crate::ui::testkit::scpi_session();
+    let live = Live::default();
+    let mut cv = Canvas::new(1, 1);
+    let waiting = mcp_panel_request(&mut Ctx::new(&mut ui, &cv, &mut scpi).with_panel(&live), 1);
+    cv.clear(0x102030);
+    live.panel.presented(&cv, true);
+    cv.clear(0x405060);
+    live.panel.presented(&cv, false);
+    assert_panel_pixels(waiting, 1, &cv);
+    assert_eq!(live.panel.outstanding(), 0);
 }
 
 #[test]
@@ -1089,4 +1205,61 @@ fn each_route_takes_its_methods_and_a_head_gets_no_body() {
     assert!(head.starts_with("HTTP/1.1 413") && body.is_empty(), "{head} / {body}");
     let (head, body) = parts(&request(&mut h, &mut ui, &cv, &mut scpi, too_big("GET")));
     assert!(head.starts_with("HTTP/1.1 413") && body == "request too large", "{head} / {body}");
+}
+
+/// `GET /report.tar` (ADR 0120): the tar of the problem report with the screenshot, packed off the frame loop; none
+/// while the screen shows what identifies the unit; refused outside `net.allow` like `/update`.
+#[test]
+fn the_problem_report_downloads_as_a_tar_and_only_from_allowed_peers() {
+    let mut h = Web::open(0);
+    let (mut scpi, mut ui, mut cv) = crate::ui::testkit::scpi_session();
+    ui.step(0.02);
+    ui.render(&mut cv);
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let at = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&raw[..at]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains("application/x-tar"), "{}", head);
+    let tar = &raw[at..];
+    assert!(
+        tar.len() > 1024 && tar.len() <= crate::report::MAX_BYTES && tar.len().is_multiple_of(512),
+        "{}",
+        tar.len()
+    );
+    assert!(tar.starts_with(b"oos-report/report.json"));
+    let has = |name: &[u8]| tar.chunks(512).any(|b| b.starts_with(name));
+    assert!(has(b"oos-report/screen.png") && has(b"oos-report/SHA256SUMS"));
+    // Show address on: the drawn top bar may hold the address, so no screenshot either
+    ui.sys.show_addr = true;
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("screenshot omitted"), "Show address");
+    // turned off again, the picture still the one drawn with it (the web is served before the next frame): none
+    ui.render(&mut cv);
+    ui.sys.show_addr = false;
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("show the address"), "address drawn before");
+    // a page with the address open: the tar says why it has no screenshot
+    ui.render(&mut cv);
+    crate::cmd::run(&mut ui, "menu System");
+    crate::cmd::run(&mut ui, "do Network");
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("device identity"), "no screenshot");
+    // the page drawn, then closed before the next frame: the picture still shows it
+    ui.render(&mut cv);
+    crate::cmd::run(&mut ui, "close");
+    assert!(!ui.screen_shows_identity());
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("device identity"), "identity drawn before");
+    // a frame of the screen as it is now: the screenshot again
+    ui.render(&mut cv);
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    assert!(String::from_utf8_lossy(&raw).contains("oos-report/screen.png"), "drawn without identity");
+    // outside net.allow
+    h.acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
+    h.acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    let r = request(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    assert!(r.starts_with("HTTP/1.1 403") && r.ends_with("refused"), "{r}");
 }

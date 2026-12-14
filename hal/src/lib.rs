@@ -13,7 +13,9 @@
 //! write-only registers), so they are unit-tested on the host; `dho::bus` applies them to the hardware.
 
 pub mod bluez;
+pub mod bootcard;
 pub mod bootstatus;
+pub mod cardmode;
 pub mod dbus;
 pub mod fsutil;
 #[cfg(test)]
@@ -49,6 +51,30 @@ pub fn key_value_lines<'a>(
     let lines = text.lines().map(cut).enumerate();
     let lines = lines.filter(|(_, l)| l.trim_start().chars().next().is_some_and(|c| c != '#'));
     lines.map(|(n, l)| (n + 1, l, l.split_once('=')))
+}
+
+/// The system settings on OOS's own data partition (docs/network.md 5).
+pub const CONF_PATH: &str = "/oos/system.conf";
+/// The defaults of an image built for one unit (boot/build-dev-image.sh `OOS_UNIT`, docs/network.md 6).
+pub const CONF_IMAGE_PATH: &str = "/etc/oos/system.conf";
+/// The system settings without the data partition: in RAM, lost at power-off.
+pub const CONF_TMP_PATH: &str = "/tmp/oos-system.conf";
+/// The data partition is there when this is a directory (oos-ui's `sysconf::data_partition`; the scripts of the image
+/// ask `[ -d /oos/setups ]`).
+pub const SETUPS_DIR: &str = "/oos/setups";
+
+/// The end of a value of system.conf: a comment starts with `#` after a space or a tab.
+pub fn conf_uncomment(v: &str) -> &str {
+    v.split(" #").next().unwrap_or("").split("\t#").next().unwrap_or("").trim()
+}
+
+/// The value of `key` in the text of a `key = value` file, by the one rule of system.conf (`SysConf::parse` of oos-ui,
+/// `oos-conf` for the scripts): a line that starts with `#` is a comment, so is the rest of a line from a `#` after a
+/// space or a tab, and of several lines of one key the last wins.
+pub fn conf_value<'a>(text: &'a str, key: &str) -> Option<&'a str> {
+    key_value_lines(text, str::trim)
+        .filter_map(|(_, _, kv)| kv.filter(|(k, _)| k.trim() == key).map(|(_, v)| conf_uncomment(v)))
+        .last()
 }
 
 /// CRC-32 tables for eight bytes per step ("slicing by 8"): `T[0]` is the usual byte table, `T[k][n]` the CRC of byte

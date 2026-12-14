@@ -8,11 +8,14 @@
 //! stored), the gate (`meas_full_record`: over SCPI it also clears the statistics) and the parameters of
 //! `meas_cfg` (one setup line of several values).
 
-use super::{Arg, Choice, Scpi, Setting, Ty, Unknown, Val};
+use super::{Arg, Choice, Resets, Scpi, Setting, Ty, Unknown, Val};
 use crate::model::{step_index, StripDock};
 
 /// The one slice, in the order of the docs table.
 pub const SLICES: [&[Setting]; 1] = [&VIEW];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise.
+const RESETS: Resets = Resets::picture("how the results show, not what is measured");
 
 /// The row of `:MEASure:INDicator`, which `:CURSor:MEASure:INDicator` sets too.
 pub const INDICATOR: &Setting = &VIEW[0];
@@ -26,6 +29,7 @@ pub const VIEW: [Setting; 2] = [
         label: "Labels on trace",
         #[cfg(test)]
         doc: "Draws the labels of the measurements on the trace; `:CURSor:MEASure:INDicator[?]` is the same switch.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.meas_labels),
@@ -47,6 +51,7 @@ pub const VIEW: [Setting; 2] = [
         label: "Dock",
         #[cfg(test)]
         doc: "Where the strip of results docks to the plot; the menu steps to the end of the list and stops.",
+        resets: Resets::nothing("where the strip of results docks: the screen's layout"),
         accept: None,
         step: Some(|m, _, d| {
             let i = StripDock::ALL.iter().position(|&s| s == m.strip_dock).unwrap_or(0);

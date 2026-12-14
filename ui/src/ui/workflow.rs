@@ -478,6 +478,7 @@ mod tests {
             la: None,
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         });
         u.refs[3] = Some(RefWave { color: 1, vpd: 0.2, ..RefWave::test(square(80), 1e-9, 0.0) });
@@ -636,6 +637,12 @@ impl Ui {
     pub fn record_mode(&self) -> bool {
         // A reference drawn with the live channels is not a session. Take over, Offline waveforms, and SIM are.
         self.offline.on || self.session_is_sim || self.sim_play
+    }
+
+    /// Tests outside the screen's modules: a SIM record session on (`record_mode`), without its player.
+    #[cfg(test)]
+    pub(crate) fn sim_session_for_tests(&mut self) {
+        self.session_is_sim = true;
     }
 
     pub(super) fn active_reference(&self) -> usize {

@@ -3,7 +3,7 @@
 //! Sparse frames on the fast display path (fork, docs/fork/perf-plan.md item 4): fewer than two samples per screen
 //! column, the short time bases where the waveform rate peaks. The fast path made a full screen record of each such
 //! frame (`wave::to_record`: a copy of the frame, every channel, the raw window and the LA record) only to draw its
-//! points. `draw` computes the same points of the channels that are on, with the same expressions, into reused
+//! points. `draw_rows` computes the same points of the channels that are on, with the same expressions, into reused
 //! buffers and draws them. It answers only in the plain case (edge trigger found on a channel, interpolated points);
 //! everything else returns None and takes `to_record` as before. The interpolated points come from the fixed-point
 //! kernel of the screen record (`oos_dsp::interp::lanczos8_fixed`), so both draw the same picture.
@@ -12,11 +12,12 @@
 //! cheaper (short time bases), within half a pixel of the exact points and one pixel on the screen (guarded); `exact`
 //! stays the default until a screenshot comparison on the unit.
 
-use crate::board::Frame;
+use crate::board::{Board, Frame};
 use crate::model::*;
 use crate::wave::edge_near;
 use crate::wave::Phosphor;
 use std::cell::RefCell;
+use std::ops::Range;
 
 /// Points of the screen record, as in `Source::acquire` and the fast path (`drawpipe::draw_frame`).
 pub const POINTS: usize = 3600;
@@ -26,13 +27,27 @@ thread_local! {
 }
 
 /// Draws a sparse frame into `ph` like `to_record` + `draw_ex` with weight `wgt`: Some(triggered), or None when the
-/// frame needs `to_record`.
-pub fn draw(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16) -> Option<bool> {
-    draw_with(ph, m, f, wgt, interp())
+/// frame needs `to_record` (then nothing is drawn). The rows of each channel's map it added to go to `rows`
+/// (`wave::draw_trace`; a channel it does not draw keeps its entry): the drawers fold only those (`drawpipe::fold`).
+pub fn draw_rows(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16, rows: &mut [Range<usize>; NCH]) -> Option<bool> {
+    draw_in(ph, m, f, wgt, interp(), rows)
 }
 
-/// `draw` with interpolation `mode`.
+/// `draw_rows` with interpolation `mode`, without the rows.
+#[cfg(test)]
 pub fn draw_with(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16, mode: Interp) -> Option<bool> {
+    draw_in(ph, m, f, wgt, mode, &mut Default::default())
+}
+
+/// `draw_rows` with interpolation `mode`.
+fn draw_in(
+    ph: &mut Phosphor,
+    m: &Model,
+    f: &Frame,
+    wgt: u16,
+    mode: Interp,
+    rows: &mut [Range<usize>; NCH],
+) -> Option<bool> {
     let tdiv = m.time_per_div() as f64;
     let window = tdiv * HDIV as f64;
     let t_first = m.delay as f64 - window / 2.0;
@@ -48,22 +63,23 @@ pub fn draw_with(ph: &mut Phosphor, m: &Model, f: &Frame, wgt: u16, mode: Interp
     let ti = trigger(f, m, n, window, t_first)?;
     let sparse = f.dt > 2.0 * dt;
     crate::wave::places(t_first, dt, f.dt, n, |u| {
-        draw_points(ph, m, f, wgt, mode, (ti, t_first, dt, n, sparse), u);
+        draw_points(ph, m, f, (wgt, mode, rows), (ti, t_first, dt, n, sparse), u);
     });
     Some(true)
 }
 
 /// The points of `draw_with` from their places `u` in samples (`wave::places`): the point k at `ti + u[k]`, the same value as
-/// `ti + (t_first + k * dt) / f.dt` worked out for each frame.
+/// `ti + (t_first + k * dt) / f.dt` worked out for each frame. `rows[c]`: the rows channel `c` drew (`draw_trace`).
 fn draw_points(
     ph: &mut Phosphor,
     m: &Model,
     f: &Frame,
-    wgt: u16,
-    mode: Interp,
+    (wgt, mode, rows): (u16, Interp, &mut [Range<usize>; NCH]),
     (ti, t_first, dt, n, sparse): (f64, f64, f64, usize, bool),
     u: &[f64],
 ) {
+    // the board's kernels (ADR 0083): the sparse grid with its NEON inner points on the scope
+    let kernels = crate::board::board().kernels();
     BUF.with(|b| {
         let mut out = b.borrow_mut();
         for c in 0..NCH {
@@ -77,11 +93,11 @@ fn draw_points(
                 fast_many(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             } else if sparse {
                 // the record path's points (`wave::to_record`), the same grid
-                oos_dsp::interp::lanczos8_fixed(v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
+                oos_dsp::interp::lanczos8_fixed_with(kernels, v, ti + t_first / f.dt, dt / f.dt, n, &mut out);
             } else {
                 out.extend(xs.map(|x| oos_dsp::interp::linear(v, x).unwrap_or(f32::NAN)));
             }
-            ph.draw_ex(c, m, (m.time_per_div(), m.delay), t_first, dt, &out, wgt, None, false);
+            rows[c] = ph.draw_ex(c, m, (m.time_per_div(), m.delay), t_first, dt, &out, wgt, None, false);
         }
     });
 }
@@ -244,6 +260,72 @@ mod tests {
             oos_dsp::sim::add_noise(v, 0.03, seed + c as u64);
         }
         Frame { seq: 1, dt, pre: len / 2, ch, ..Default::default() }
+    }
+
+    // Break it catches: an AC or LF-reject trigger that moves the frame to a crossing of the software level far from
+    // the hardware point (the comparators decided on the filtered signal, trigger.md 7), a near slow crossing not
+    // found, a far edge taken over a near one, the unfiltered DC search changed, or the sparse path and `to_record`
+    // placing the frame differently. Rising edge, level 0, 1408 samples at 50 ns/div: the near window is 80 samples.
+    #[test]
+    fn filtered_coupling_takes_the_edge_near_the_hardware_point() {
+        let (w, h) = (970, 448);
+        let base = model(5e-8, 1);
+        let (len, pre) = (1408usize, 704usize);
+        let at = |v: Vec<f32>| Frame { ch: [v, Vec::new(), Vec::new(), Vec::new()], ..frame(len, 1, 1e7, 1) };
+        // steps of +-1 V: (sample, high from there)
+        let steps = |s: &[(usize, bool)]| {
+            at((0..len)
+                .map(|i| if s.iter().rev().find(|e| i >= e.0).is_some_and(|e| e.1) { 1.0 } else { -1.0 })
+                .collect())
+        };
+        // the only crossing 200 samples after the hardware point
+        let distant = steps(&[(pre + 200, true)]);
+        // a ramp over 60 samples around 30 samples after it
+        let slow = at((0..len).map(|i| ((i as f32 - (pre + 30) as f32) / 30.0).clamp(-1.0, 1.0)).collect());
+        // a rising edge 100 samples before it (followed by a fall) and one 60 samples after it
+        let both = steps(&[(pre - 100, true), (pre - 60, false), (pre + 60, true)]);
+        for (coup, f, want, tol) in [
+            (TrigCoup::Ac, &distant, pre as f64, 0.0),
+            (TrigCoup::LfReject, &distant, pre as f64, 0.0),
+            (TrigCoup::Dc, &distant, (pre + 200) as f64, 1.5),
+            (TrigCoup::Ac, &slow, (pre + 30) as f64, 3.0),
+            (TrigCoup::Ac, &both, (pre + 60) as f64, 1.5),
+        ] {
+            let mut m = base.clone();
+            (m.trig_coup, m.trig_level) = (coup, 0.0);
+            let window = m.time_per_div() as f64 * HDIV as f64;
+            let t_first = m.delay as f64 - window / 2.0;
+            // `to_record`'s origin and the sparse path's
+            let rec = crate::wave::trigger_point(f, &m, POINTS, window, t_first);
+            let sparse = trigger(f, &m, POINTS, window, t_first);
+            assert_eq!(rec, sparse, "{coup:?}");
+            let t = rec.unwrap_or_else(|| panic!("{coup:?}: no trigger"));
+            assert!((t - want).abs() <= tol, "{coup:?}: origin {t} instead of {want}");
+            let (mut a, mut b) = (Phosphor::new(w, h), Phosphor::new(w, h));
+            let triggered = reference(&mut a, &m, f);
+            assert_eq!(draw_with(&mut b, &m, f, 24, Interp::Exact), Some(triggered), "{coup:?}");
+            assert!(a.map[0] == b.map[0], "{coup:?}: pixels differ");
+        }
+    }
+
+    // Break it catches: a full-rate DC frame in Normal whose only crossing near the hardware point has the opposite
+    // slope drawn mirrored on the record path while the fast path rejects it (`drawpipe::refine_edge`, `wrong`).
+    #[test]
+    fn a_full_rate_frame_with_only_the_other_slope_near_has_no_trigger() {
+        let mut m = model(5e-8, 1);
+        (m.trig_coup, m.trig_level, m.trig_mode, m.slope) = (TrigCoup::Dc, 0.0, TrigMode::Normal, Slope::Rise);
+        let (len, pre) = (1408usize, 704usize);
+        // a fall 3 samples after the hardware point, no rise anywhere
+        let v = (0..len).map(|i| if i < pre + 3 { 1.0 } else { -1.0 }).collect();
+        let mut f = Frame { ch: [v, Vec::new(), Vec::new(), Vec::new()], ..frame(len, 1, 1e7, 1) };
+        f.full_rate = true;
+        let window = m.time_per_div() as f64 * HDIV as f64;
+        let t_first = m.delay as f64 - window / 2.0;
+        assert_eq!(crate::wave::edge_near(&f, &m, POINTS, window, t_first), None);
+        // the set slope found there is taken
+        m.slope = Slope::Fall;
+        let t = crate::wave::edge_near(&f, &m, POINTS, window, t_first).expect("fall");
+        assert!((t - (pre + 3) as f64).abs() <= 1.5, "{t}");
     }
 
     /// From the review of #598: a Peak detect frame below the full rate holds minimum and maximum in turn; drawn here

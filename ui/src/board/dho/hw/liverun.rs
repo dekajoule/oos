@@ -49,6 +49,8 @@ enum Act {
     Set(fn(&mut Model)),
     /// new settings that change what the front ends make of the scene: the model, and the scene's view of it
     SetView(fn(&mut Model)),
+    /// new settings published as the screen publishes an edit: under a new stamp (`Shared::stamp`)
+    Edit(fn(&mut Model)),
     /// CLEAR of the average (`Shared::avg_clear`)
     AvgClear,
     /// a request of the generator (`Shared::afg`): on, Hz, Vpp, V offset, wave, modulation
@@ -98,6 +100,9 @@ enum Switch {
     Prearm,
     /// the core trim, `cal.core_offset = tight` (`trim::core_offset_tight`)
     CoreTrim,
+    /// aimed batches read back to back, those of the live compression armed ahead too, `acq.flow = on`
+    /// (`plan::flow_on`)
+    Flow,
 }
 
 /// One case of the matrix: the model as the screen sets it, the frequency of the scene's sine, the trigger period of
@@ -115,7 +120,7 @@ struct Case {
     la: bool,
     /// the loop starts with the made-up calibration set in its folder (else with none)
     cal: bool,
-    /// the live compression on (`policy::compress::enabled`, a switch of the unit that is off by default)
+    /// the live compression on (`policy::compress::enabled`, on by default on the unit; a case sets it either way)
     compress: bool,
     /// the switches of system.conf on for this case (all others off, as by default)
     switches: &'static [Switch],
@@ -421,9 +426,10 @@ const CASES: &[Case] = &[
     },
     Case { name: "auto-ch1-1us-calibrated", model: |m| (ch(m, &[0]), tdiv(m, 1e-6)).0, cal: true, ..BASE },
     Case {
-        name: "auto-ch1-200us-compressed-then-stop-raw",
+        // 50 us/div: the slowest step of 1 ch, Auto depth, that compresses (`policy::compress::gains`)
+        name: "auto-ch1-50us-compressed-then-stop-raw",
         compress: true,
-        model: |m| (ch(m, &[0]), tdiv(m, 2e-4)).0,
+        model: |m| (ch(m, &[0]), tdiv(m, 5e-5), m.dots = Dots::Off).0,
         freq_hz: 1e3,
         square: true,
         period_us: Some(1_000),
@@ -445,9 +451,9 @@ const CASES: &[Case] = &[
         // the loop busy before the new settings and the STOP, so the batch armed ahead is complete when the disarm
         // polls: its poll waits on the wall clock (`seq::disarm`), and then its count of reads depends on the machine
         script: &[
-            (8, Act::Busy(10_000)),
+            (8, Act::Busy(40_000)),
             (8, Act::SetView(|m| tdiv(m, 2e-6))),
-            (16, Act::Busy(10_000)),
+            (16, Act::Busy(40_000)),
             (16, Act::Hold),
             (18, Act::StopView(1e-6, 0.0)),
         ],
@@ -523,11 +529,12 @@ const CASES: &[Case] = &[
         freq_hz: 1e3,
         square: true,
         period_us: Some(1_000),
-        passes: 70,
+        passes: 80,
+        // the frequency phase spans at least two whole 0.25 s gates of simulated time, also with the fine first-trigger poll
         script: &[
             (2, Act::Counter(Some(CounterWant { ch: 0, mode: 0, digits: 3, clear: 0 }))),
-            (25, Act::Counter(Some(CounterWant { ch: 0, mode: 2, digits: 3, clear: 0 }))),
-            (55, Act::Counter(None)),
+            (35, Act::Counter(Some(CounterWant { ch: 0, mode: 2, digits: 3, clear: 0 }))),
+            (65, Act::Counter(None)),
         ],
         ..BASE
     },
@@ -643,12 +650,16 @@ struct Seen {
 const MASK_TOL: f32 = 0.1;
 
 /// The mask test of `Act::Mask` for the case's model `m`: CH1, each of the `MASK_COLUMNS` columns over the screen
-/// the scene's signal at its time less `shift` s, +-`MASK_TOL`.
+/// the scene's signal at its time less `shift` s, +-`MASK_TOL`. The simulated unit records the trigger at `pre`, the
+/// table puts it `mask::SKEW` samples later as on the unit (hwmask.md, round 20): the bands follow the record.
 fn mask_want(case: &Case, m: &Model, (shift, clear): (f64, u64)) -> MaskWant {
+    use oos_hal::dho::{mask, seq};
     let volts = signal(case.freq_hz, case.square);
     let w = 10.0 * m.hw_time_per_div() as f64;
     let n = crate::board::MASK_COLUMNS;
-    let at = |j: usize| volts(0, m.delay as f64 - w / 2.0 + (j as f64 + 0.5) / n as f64 * w - shift) as f32;
+    let s = super::settings::settings(m, false);
+    let skew = mask::SKEW / seq::record_geometry(&s).unwrap().rate.max(1) as f64;
+    let at = |j: usize| volts(0, m.delay as f64 - w / 2.0 + (j as f64 + 0.5) / n as f64 * w - shift + skew) as f32;
     let lo = (0..n).map(|j| at(j) - MASK_TOL).collect();
     let hi = (0..n).map(|j| at(j) + MASK_TOL).collect();
     MaskWant { ch: 0, lo, hi, stop: false, clear }
@@ -1166,6 +1177,7 @@ impl Drop for Switches {
         crate::board::policy::compress::force(None);
         crate::deepmeas::force(None);
         super::plan::force_prearm(None);
+        super::plan::force_flow(None);
         super::trim::force_core_offset(None);
     }
 }
@@ -1183,8 +1195,9 @@ fn view_of(m: &Model) -> View {
 /// The deposit workers of the draw pipeline (drawpipe.rs) as the live run stands them in for the loop's thread
 /// (`pipe::stand_in`), on that thread and in the order the loop calls them: they accept batches once the screen
 /// published a view (`Act::Deposit`), keep the batches fed, and draw one frame of the oldest each time the loop helps
-/// while it waits (`Workers::help`): decoded with the batch's `decode`, and its `codes` checked to give the same frame.
-/// A batch drawn to its end gives its buffer back.
+/// while it waits (`Workers::help`), and the oldest batch to its end when the loop wants a buffer and none is back:
+/// decoded with the batch's `decode`, and its `codes` checked to give the same frame. A batch drawn to its end gives its
+/// buffer back.
 struct Deposit(std::sync::Mutex<Option<Drawn>>);
 
 /// What the stand-in holds and has done in a case.
@@ -1217,6 +1230,10 @@ impl crate::board::pipe::Workers for Deposit {
         self.with(|d| d.accepting)
     }
     fn take_buffer(&self) -> Option<Box<dyn std::any::Any + Send>> {
+        // the loop's thread no longer draws while the ring fills (#998): the workers, on threads of their own in the
+        // real pipe, have drawn the oldest batch by the time the loop wants a buffer for the next
+        let mut helper = crate::board::pipe::Helper::default();
+        while self.with(|d| d.back.is_empty() && !d.open.is_empty()) && self.help(&mut helper) {}
         self.with(|d| {
             let b = d.back.pop();
             d.returned += b.is_some() as usize;
@@ -1318,6 +1335,7 @@ fn run_case(case: &Case) -> Ran {
     let _switches = Switches;
     crate::board::policy::compress::force(Some(case.compress));
     super::plan::force_prearm(Some(case.switches.contains(&Switch::Prearm)));
+    super::plan::force_flow(Some(case.switches.contains(&Switch::Flow)));
     super::trim::force_core_offset(Some(case.switches.contains(&Switch::CoreTrim)));
     let want = super::settings(&m, false);
     let volts = signal(case.freq_hz, case.square);
@@ -1414,6 +1432,11 @@ fn run_case(case: &Case) -> Ran {
                     g.want = Some(super::settings(&m, false));
                     g.slow = super::slow_mode(&m);
                 }
+                Act::Edit(f) => {
+                    f(&mut m);
+                    g.want = Some(super::settings(&m, false));
+                    g.stamp += 1;
+                }
                 Act::SetView(f) => {
                     f(&mut m);
                     g.want = Some(super::settings(&m, false));
@@ -1451,7 +1474,7 @@ fn run_case(case: &Case) -> Ran {
         }
         // STOP: every view read again
         if let Some(f) = g.replay.take() {
-            replays.push(f);
+            replays.push(f.into_frame());
         }
         pass <= case.passes
     });
@@ -1728,3 +1751,58 @@ fn the_acquisition_loop_runs_the_matrix_on_the_simulated_unit() {
         }
     }
 }
+
+// Break it catches: frames of min/max pairs left unchecked again (`Edge::Unchecked` leaves frame 0 of a small batch
+// out), or a pair frame whose edge is far from the trigger point (issue #5) passing the check.
+#[test]
+fn the_edge_check_judges_min_max_pairs() {
+    use super::plan::{edge_check, frame0_left_out, Edge};
+    let s = oos_hal::dho::seq::Settings { level: 0.0, ..Default::default() };
+    // a step through 0 V as pairs: low before the pair that holds it, high after
+    let pairs = |edge: usize| {
+        // k 15: 15 samples a point
+        let mut f = Frame { pre: 500, envelope: true, dt: 15e-9, acq: (1e9, 0), ..Frame::default() };
+        f.ch[0] = (0..1000).map(|i| if i > edge || i == edge && i % 2 == 1 { 1.0 } else { -1.0 }).collect();
+        f
+    };
+    assert_eq!(edge_check(&pairs(500), &s), Edge::At);
+    assert_eq!(edge_check(&pairs(503), &s), Edge::At);
+    assert!(!frame0_left_out(2, true, Some(edge_check(&pairs(500), &s))), "a batch of two keeps frame 0");
+    assert_eq!(edge_check(&pairs(400), &s), Edge::Off);
+    // the frame of issue #5: its edge about 90 samples (6 to 7 points at k 15) before the trigger point is not at it
+    assert_eq!(edge_check(&pairs(493), &s), Edge::Off);
+}
+
+// PR #950's unit run (2026-12-08, 1 ch, 100 kHz square, Normal): with the live compression at 1 ms/div every second
+// record was left out under `filtered` (23 of 45 a second at 100 kpts, k 15; 46 of 46 raw). A batch of two there holds
+// the frame the FPGA kept across the arm and one more, and frame 0's edge check could not judge min/max pairs, so frame
+// 0 went every time. Break it catches: a compressed batch that leaves out a record at the trigger point which the same
+// view without compression keeps, at 100 kpts (frame 0 checked on the pairs) and 1 M (6.4 k points read, k 156: short
+// enough for the check, where every sample is not). Since 2026-12-08 the 100 kpts view reads every sample (6.25 MSa/s,
+// 12.5 MB/s: the raw read keeps pace, `policy::compress::gains`), so there it must leave none out raw.
+#[test]
+fn compressed_slow_batches_keep_every_record_at_the_trigger_point() {
+    let models: [fn(&mut Model); 2] = [
+        |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "100k"), m.trig_mode = TrigMode::Normal).0,
+        |m| (ch(m, &[0]), tdiv(m, 1e-3), depth(m, "1M"), m.trig_mode = TrigMode::Normal).0,
+    ];
+    for (name, model) in ["normal-ch1-1ms-100k", "normal-ch1-1ms-1m"].into_iter().zip(models) {
+        // frames read, frames left out, the numbers of those delivered, and how many of them are min/max pairs
+        let run = |compress: bool| {
+            let case =
+                Case { name, compress, model, freq_hz: 1e5, square: true, period_us: Some(1_000), passes: 20, ..BASE };
+            let ran = run_case(&case);
+            let g = lock(&ran.out);
+            let seqs: Vec<u64> = ran.frames.iter().map(|f| f.seq).collect();
+            (g.decoded, g.dropped, seqs, ran.frames.iter().filter(|f| f.envelope).count())
+        };
+        let (on, off) = (run(true), run(false));
+        let pairs = name.ends_with("1m");
+        assert!((on.3 > 0) == pairs && on.0 >= 20, "{}: {} frames read, {} of pairs", name, on.0, on.3);
+        assert_eq!(on.1, 0, "{}: {} of {} records left out with compression on: {:?}", name, on.1, on.0, on.2);
+        assert!(on.1 <= off.1, "{}: compression on left out {}, off {}", name, on.1, off.1);
+    }
+}
+
+mod flow;
+mod workers;

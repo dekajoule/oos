@@ -17,7 +17,10 @@ impl Scpi {
             if query {
                 return t(if ui.m.hist == Hist::Off { "0" } else { "1" });
             }
-            return self.set_arg(ui, arg, parse_bool(arg), |ui, on| {
+            // a switch on the row of `TYPE` (settings/histogram.rs): it starts over what the row's change does, as
+            // the menu's Histogram does
+            let row = &crate::settings::histogram::HIST[0];
+            return self.set_arg_by(ui, arg, parse_bool(arg), row.resets, |ui, on| {
                 if on && ui.m.hist == Hist::Off {
                     ui.m.hist = Hist::Vertical;
                 } else if !on {

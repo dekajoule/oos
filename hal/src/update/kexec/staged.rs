@@ -78,7 +78,7 @@ pub(in crate::update) fn write_candidate(
         return Err("rollback slot holds unknown data: nothing staged".into());
     }
     st.previous = None;
-    st.staged = Some(Entry { build: m.build.clone(), sha256: m.sha256, len: m.size });
+    st.staged = Some(Entry::of(m));
     st.slot_owned = true;
     st.event = format!("staging build {} in the rollback slot", crate::update::short(&m.build));
     // Persist ownership before the first write. Even a torn header is then safe to overwrite on retry.
@@ -151,7 +151,10 @@ pub struct Failed {
 /// which leaves recovery alone when it already holds the previous image. The card is opened (`open`) only when an
 /// install by kexec is pending. The caller reports a failure and counts the start all the same: the running OOS
 /// started from recovery, and a trial not counted is never rolled back by itself. A failed check is retried even
-/// after that count or confirmation: neither settles the pending kexec mark.
+/// after that count or confirmation: neither settles the pending kexec mark. A complete image keeps the boot selection
+/// from `oos-oneshot`. While the image is on trial, only the watcher's successful verdict in persist mode can arm that
+/// image through `arm_checked`. If rollback rewrites recovery, it selects stock before the write and can arm the
+/// previous image after verified read-back.
 pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
     let before = |why: String| Failed { pending: false, why };
     let _lock = lock(path).map_err(before)?;
@@ -159,6 +162,31 @@ pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Re
     let pending = st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build));
     let Some(cur) = pending else { return Ok(Report::default()) };
     settle(path, st, &cur, open).map_err(|why| Failed { pending: true, why })
+}
+
+/// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about an install that returned an error:
+/// `reconcile` decides from the card, not from the error text. A complete recovery
+/// stays, an incomplete write goes back to the previous build, nothing pending leaves the card alone. The pending mark
+/// is cleared (`kexec_clear`) only when that settled; when `reconcile` failed the mark stays, so the next OOS start
+/// tries again. `open` gives the card, opened only when an install is pending.
+pub fn settle_failed_install(
+    path: &Path,
+    short: &str,
+    error: &str,
+    open: impl FnOnce() -> Result<Card, String>,
+) -> String {
+    let (back, settled) = match reconcile(path, open) {
+        Ok(r) if r.lines.is_empty() => {
+            ("the next power-on starts the previous build (or stock in one-shot mode)".to_string(), true)
+        }
+        Ok(r) => (r.lines.join("; "), true),
+        Err(f) => (format!("settling it FAILED ({}): the next OOS start tries again", f.why), false),
+    };
+    let m = format!("Update {} ran when started by kexec, but its install failed: {}; {}", short, error, back);
+    if settled {
+        let _ = crate::update::kexec_clear(path, &m);
+    }
+    m
 }
 
 /// `reconcile` with the install `cur` pending: the card checked, recovery kept or rolled back, the mark cleared.

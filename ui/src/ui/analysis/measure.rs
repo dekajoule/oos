@@ -44,6 +44,7 @@ pub(in crate::ui) struct RefMeasureKey {
     pub(super) low: u64,
     pub(super) high: u64,
     epoch: u64,
+    acquisition: u64,
     revision: u64,
     pub(super) full: bool,
     pub(super) basic: bool,
@@ -53,6 +54,9 @@ pub(in crate::ui) struct RefMeasureKey {
     pub(super) data: bool,
     conditioning: (u8, bool, usize),
     capture: u64,
+    /// the settings stamp the samples were captured under (`Frame::stamp`), 0 without a frame: a record of settings
+    /// left since is measured under the new ones, and its value never stands in for theirs (`same_settings`)
+    stamp: u64,
     /// the samples are min/max pairs (`Ui::measurement_on_pairs`): part of the key, so a cached analysis is not taken
     /// across a change of it (high res switched while stopped)
     pub(super) pairs: bool,
@@ -273,9 +277,14 @@ impl Ui {
         (lo, hi)
     }
 
+    pub(in crate::ui) fn measurement_record<'a>(&'a self, rec: &'a Record) -> &'a Record {
+        self.stop.raw.as_ref().filter(|_| self.m.meas_full_record && self.history.pos.is_none()).unwrap_or(rec)
+    }
+
     /// Whether `measurement_channel_samples` gives min/max pairs: the screen record of peak detect, or one resampled from
     /// a frame of pairs (roll, scan, the live compression). High res averages them.
     pub(in crate::ui) fn measurement_on_pairs(&self, rec: &Record, c: usize) -> bool {
+        let rec = self.measurement_record(rec);
         if rec.input == crate::wave::SampleKind::HiRes {
             return false;
         }
@@ -288,10 +297,11 @@ impl Ui {
     /// The measurement gate is independent of replay routing, so live CH and R
     /// overlays use the same physical screen times at their own sample intervals.
     pub(in crate::ui) fn measurement_channel_samples<'a>(
-        &self,
+        &'a self,
         rec: &'a Record,
         c: usize,
     ) -> Option<(&'a [f32], f64, f64)> {
+        let rec = self.measurement_record(rec);
         let screen = rec.ch.get(c)?;
         let (samples, t0, dt) = if let Some(raw) = rec.raw.as_ref().filter(|raw| {
             rec.input != crate::wave::SampleKind::HiRes
@@ -331,6 +341,7 @@ impl Ui {
             low: self.m.meas_lpct.to_bits(),
             high: self.m.meas_hpct.to_bits(),
             epoch: self.workflow_epoch,
+            acquisition: self.m.hw_stamp,
             revision: if self.session_is_sim && self.m.sim_slot == slot { self.replay.sim_revision } else { 0 },
             full: self.m.meas_full_record,
             basic: false,
@@ -340,6 +351,7 @@ impl Ui {
             data: self.m.meas_data,
             conditioning: (0, false, 0),
             capture: 0,
+            stamp: 0,
             pairs: false,
         };
         Some((key, t0 + lo as f64 * r.dt))
@@ -404,7 +416,7 @@ impl Ui {
         if channel >= n_ch() || !self.m.ch[channel].on {
             return None;
         }
-        let record = self.last[0].as_ref()?;
+        let record = self.measurement_record(self.last[0].as_ref()?);
         let (samples, t0, dt) = self.measurement_channel_samples(record, channel)?;
         Some((
             RefMeasureKey {
@@ -418,6 +430,7 @@ impl Ui {
                 low: self.m.meas_lpct.to_bits(),
                 high: self.m.meas_hpct.to_bits(),
                 epoch: self.workflow_epoch,
+                acquisition: self.m.hw_stamp,
                 revision: record.raw.as_ref().map_or(self.counts.wfm_total, |raw| raw.frame.seq),
                 full: self.m.meas_full_record,
                 basic,
@@ -427,6 +440,7 @@ impl Ui {
                 data: self.m.meas_data,
                 conditioning: (self.m.ch[channel].coupling as u8, self.m.ch[channel].invert, self.m.ch[channel].bw),
                 capture: self.counts.wfm_total,
+                stamp: record.raw.as_ref().map_or(0, |raw| raw.frame.stamp),
                 pairs: self.measurement_on_pairs(record, channel),
             },
             t0,
@@ -437,7 +451,7 @@ impl Ui {
         if channel >= n_ch() || !self.m.ch[channel].on {
             return None;
         }
-        let record = self.last[0].as_ref()?;
+        let record = self.measurement_record(self.last[0].as_ref()?);
         let raw = record.raw.as_ref()?;
         let full = raw.frame.ch.get(channel)?;
         let (samples, _, _) = self.measurement_channel_samples(record, channel)?;
@@ -487,7 +501,7 @@ impl Ui {
                 return Some((analysis, t0));
             }
         }
-        let record = self.last[0].as_ref()?;
+        let record = self.measurement_record(self.last[0].as_ref()?);
         let (samples, _, dt) = self.measurement_channel_samples(record, channel)?;
         if large {
             self.azr.ch_measure_pending[channel].set(Some(key));
@@ -567,6 +581,10 @@ impl Ui {
     }
 
     pub(in crate::ui) fn measure_channel_sources(&mut self) {
+        let stamp = super::super::records::frame_stamp(self.last[0].as_ref().map(|r| self.measurement_record(r)));
+        // a value kept while the record's own is computing may be of a capture before: the stamp of the values then
+        // stays that of the last writer (`MeasBackground::stamp`), so a held pair record waits for a new raw one
+        let mut kept = false;
         for channel in 0..NCH {
             let full = self.channel_needs_full_analysis(channel);
             let mut analysis = self.channel_measurement(channel, full).map(|(analysis, _)| analysis);
@@ -580,6 +598,7 @@ impl Ui {
                     .filter(|cache| !cache.key.basic && cache.analysis.valid)
                     .map(|cache| Arc::clone(&cache.analysis));
                 if analysis.is_none() && self.measured.ch[channel].valid {
+                    kept = true;
                     continue;
                 }
             }
@@ -610,6 +629,9 @@ impl Ui {
                 *self.azr.ch_measure[channel].borrow_mut() = None;
                 self.azr.ch_measure_pending[channel].set(None);
             }
+        }
+        if !kept {
+            self.meas_bg.stamp = stamp;
         }
     }
 
@@ -682,12 +704,40 @@ impl Ui {
         index.and_then(|i| cache.readings.get(i).copied()).unwrap_or_else(|| self.meas_of(&cache.analysis, kind))
     }
 
+    /// The record the channels are measured on is a capture of the settings asked of the hardware now (ADR 0109): not
+    /// while the hardware runs and that record is of settings left since (the stamp of its frame's samples is not
+    /// `hw_stamp`, `Frame::capture_stamp`: a view read again in STOP has the stamp of the view, #1038), or of
+    /// settings the next step only publishes (`Source::hw_request_moved`, a SINGLE not yet armed). A pair record held
+    /// between raw ones (live compression, deep memory) shows the value of the last raw record: that record's stamp
+    /// (`MeasBackground::stamp`) must be `hw_stamp`. Off the hardware, in STOP (the record shown is the one measured),
+    /// in a record session, on a history record and for a record without a frame always.
+    pub(in crate::ui) fn measured_capture_current(&self) -> bool {
+        if !self.src.is_hw() || self.m.run != RunState::Run || self.record_mode() || self.history.pos.is_some() {
+            return true;
+        }
+        let Some(record) = self.last[0].as_ref() else { return true };
+        let Some(raw) = self.measurement_record(record).raw.as_ref() else { return true };
+        if raw.frame.capture_stamp() != self.m.hw_stamp || (self.m.trig_mode == TrigMode::Single && !self.single_armed)
+        {
+            return false;
+        }
+        // a pair record between raw ones keeps the value of the last raw record (`meas_unclipped`, `step_measure`):
+        // that record, not the pair record shown, must be of these settings
+        let shown = record.raw.as_ref().map(|r| &*r.frame);
+        if (crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown))
+            && self.meas_bg.stamp != Some(self.m.hw_stamp)
+        {
+            return false;
+        }
+        let candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
+        !self.src.hw_request_moved(candidate.as_ref().unwrap_or(&self.m))
+    }
+
     /// The scope runs and each record of the hardware replaces the one before; not in roll and scan.
     fn running_acquisition(&self) -> bool {
         let frame = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
         self.m.run == RunState::Run && frame.is_some_and(|f| !f.roll && !f.scan)
     }
-
     pub(in crate::ui) fn measurement_computing(&self, id: WaveId) -> bool {
         if let WaveId::Ch(channel) = id {
             return channel < NCH
@@ -835,5 +885,141 @@ impl Ui {
         }
         self.azr.measure_view = Some(key);
         self.measure_last();
+    }
+}
+
+#[cfg(test)]
+impl Ui {
+    /// Tests outside the screen: the newest record is a capture of CH1 alone, a square of `amplitude` volts peak with a
+    /// period of 40 samples at 1 ns, taken under the settings stamp `stamp`; its measurements are asked for.
+    pub(crate) fn meas_load_capture(&mut self, count: usize, amplitude: f32, stamp: u64) {
+        self.m.ch.iter_mut().enumerate().for_each(|(c, ch)| ch.on = c == 0);
+        let values: Vec<f32> = (0..count).map(|k| if k % 40 < 20 { -amplitude } else { amplitude }).collect();
+        let basic = crate::board::BasicStats::of(&values);
+        let frame = Arc::new(crate::board::Frame {
+            seq: self.counts.wfm_total + 1,
+            dt: 1e-9,
+            pre: count / 2,
+            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            basic: [basic, Default::default(), Default::default(), Default::default()],
+            stamp,
+            ..Default::default()
+        });
+        let span = count as f64 * 1e-9;
+        self.last[0] = Some(crate::wave::to_record(&frame, &self.m, 3600, span, -span / 2.0));
+        self.counts.wfm_total += 1;
+        self.measure_last();
+    }
+
+    /// Tests outside the screen: the step publishes the request of the model to the hardware (`Source::hw_hold`), and
+    /// moves the stamp when it changed.
+    pub(crate) fn meas_publish_request(&mut self) {
+        let mut m = self.m.clone();
+        self.src.hw_hold(&mut m, false, 0, false, false, |_| {});
+        self.m.hw_stamp = m.hw_stamp;
+    }
+
+    /// Tests outside the screen: the frame loop's polls of the background measurement (`measure_in_background`) until
+    /// no record waits for it and no job is out.
+    pub(crate) fn meas_settle_background(&mut self) {
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while self.meas_bg.want || self.meas_bg.worker.as_ref().is_some_and(|w| w.busy) {
+            assert!(std::time::Instant::now() < end, "the background measurement never answered");
+            self.meas_poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    /// Tests outside the screen: the sequence number of the frame shown and whether it is min/max pairs.
+    pub(crate) fn meas_shown_frame(&self) -> Option<(u64, bool)> {
+        self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| (r.frame.seq, r.frame.envelope))
+    }
+
+    /// Tests outside the screen: the frame loop's poll of the measurement worker once its job ended.
+    pub(crate) fn meas_settle(&mut self) {
+        if let Some(worker) = self.azr.ref_measure_worker.borrow_mut().as_mut().filter(|w| w.busy()) {
+            worker.wait_ready();
+        }
+        self.poll_reference_measurements();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::board::{Frame, HwShared};
+
+    #[test]
+    fn new_run_rejects_delayed_channel_measurement_with_identical_settings() {
+        let shared = HwShared::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        ui.m.run = RunState::Run;
+        ui.m.trig_mode = TrigMode::Auto;
+        ui.m.meas_full_record = true;
+        for (c, channel) in ui.m.ch.iter_mut().enumerate() {
+            channel.on = c == 0;
+        }
+        let source = WaveId::Ch(0);
+        ui.m.meas = vec![(Meas::Freq, source)];
+        let points = 300_000;
+        let (worker, release) = RefMeasureWorker::paused();
+        *ui.azr.ref_measure_worker.borrow_mut() = Some(worker);
+        let deliver = |ui: &mut Ui, seq, period| {
+            let samples = (0..points).map(|i| if i % period < period / 2 { -1.0 } else { 1.0 }).collect();
+            let mut board = shared.lock().unwrap();
+            let stamp = board.stamp;
+            board.queue.push_back(Frame {
+                seq,
+                stamp,
+                dt: 1e-9,
+                pre: points / 2,
+                fixed_ti: Some((points / 2) as f64),
+                ch: [samples, Vec::new(), Vec::new(), Vec::new()],
+                ..Default::default()
+            });
+            drop(board);
+            ui.step(0.0);
+            assert_eq!(ui.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.seq, seq);
+            assert!(ui.measurement_computing(source));
+        };
+        let finish = |ui: &mut Ui| {
+            release.send(()).unwrap();
+            ui.azr.ref_measure_worker.borrow_mut().as_mut().unwrap().wait_ready();
+            ui.poll_reference_measurements();
+        };
+
+        ui.step(0.0);
+        deliver(&mut ui, 1, 40);
+        let (want, previous_stamp) = {
+            let board = shared.lock().unwrap();
+            (board.want.clone(), board.stamp)
+        };
+        ui.key(key::RUNSTOP);
+        ui.step(0.0);
+        assert!(shared.lock().unwrap().hold);
+        ui.key(key::RUNSTOP);
+        ui.step(0.0);
+        let current_stamp = {
+            let board = shared.lock().unwrap();
+            assert!(!board.hold);
+            assert_eq!(board.want, want);
+            board.stamp
+        };
+        deliver(&mut ui, 2, 80);
+        let current = ui.azr.ch_measure_pending[0].get().unwrap();
+        assert!(ui.meas_at(source, Meas::Freq).is_nan());
+
+        // First release the previous RUN's 25 MHz result while the new record is waiting for its own analysis.
+        finish(&mut ui);
+        assert_eq!(ui.azr.ch_measure_pending[0].get(), Some(current), "old result cleared the current request");
+        let reading_while_pending = ui.meas_at(source, Meas::Freq);
+        finish(&mut ui);
+        assert!(ui.azr.ch_measure_pending[0].get().is_none());
+        let reading = ui.meas_at(source, Meas::Freq);
+        assert!((reading - 12.5e6).abs() < 1.0, "current result was not published: {reading}");
+        assert!(
+            reading_while_pending.is_nan(),
+            "previous RUN supplied {reading_while_pending} Hz (stamp {previous_stamp} before RUN, {current_stamp} after)"
+        );
     }
 }

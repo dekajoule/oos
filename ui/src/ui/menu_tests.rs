@@ -14,6 +14,15 @@ fn row_of(ui: &super::Ui, it: super::Item) -> super::Row {
     ui.dlg_layout().expect("menu open").rows.into_iter().find(|r| r.it == it).expect("row")
 }
 
+fn tap_center(rect: super::Rect, ui: &mut super::Ui) {
+    let (x, y) = mid(rect);
+    ui.tap(x, y);
+}
+
+fn tap_back(ui: &mut super::Ui) {
+    tap_center(ui.dlg_layout().unwrap().back.expect("menu has Back"), ui);
+}
+
 /// Layout: the plot fills the width and the height between the top bar and the cards (results as an overlay),
 /// touch targets of at least 40 px everywhere.
 #[test]
@@ -95,22 +104,18 @@ fn pickers_open_and_set_the_value() {
     ui.activate(Item::Open(MenuId::Trigger));
     let row = row_of(&ui, Item::TrigType);
     assert!(matches!(row.ctl, Ctl::Pick));
-    let (x, y) = mid(Ui::value_parts(row.ctrl).1);
-    ui.tap(x, y);
+    tap_center(Ui::value_parts(row.ctrl).1, &mut ui);
     assert_eq!(ui.menu, MenuId::Pick);
     assert_eq!(ui.items(MenuId::Pick).len(), TRIG_TYPES.len());
     let k = TRIG_TYPES.iter().position(|&t| t == TrigType::Runt).unwrap();
-    let (x, y) = mid(row_of(&ui, Item::PickOpt(k)).ctrl);
-    ui.tap(x, y);
+    tap_center(row_of(&ui, Item::PickOpt(k)).ctrl, &mut ui);
     assert_eq!(ui.m.trig_type, TrigType::Runt);
     assert_eq!((ui.menu, ui.parent), (MenuId::Trigger, Some(MenuId::Main)));
     assert!(ui.pick.is_none() && ui.menu_open);
     // the label opens it too; Back keeps the value
-    let (x, y) = mid(row_of(&ui, Item::TrigType).label);
-    ui.tap(x, y);
+    tap_center(row_of(&ui, Item::TrigType).label, &mut ui);
     assert_eq!(ui.menu, MenuId::Pick);
-    let (x, y) = mid(ui.dlg_layout().unwrap().back.unwrap());
-    ui.tap(x, y);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.m.trig_type), (MenuId::Trigger, TrigType::Runt));
     // Multi 2 steps the focused item, Multi 1 push opens the list
     ui.focus = 0;
@@ -126,17 +131,87 @@ fn pickers_open_and_set_the_value() {
     // math operation
     ui.toggle_menu(MenuId::Math);
     ui.select_option(Item::MathFam, "Filter");
-    let (x, y) = mid(Ui::value_parts(row_of(&ui, Item::MathOpI).ctrl).1);
-    ui.tap(x, y);
+    tap_center(Ui::value_parts(row_of(&ui, Item::MathOpI).ctrl).1, &mut ui);
     assert_eq!(ui.items(MenuId::Pick).len(), ui.options(Item::MathOpI).len());
     let fft = ui.options(Item::MathOpI).iter().position(|s| s == "FFT").unwrap();
-    let (x, y) = mid(row_of(&ui, Item::PickOpt(fft)).ctrl);
-    ui.tap(x, y);
+    tap_center(row_of(&ui, Item::PickOpt(fft)).ctrl, &mut ui);
     assert_eq!((ui.m.math, ui.menu), (MathOp::Fft, MenuId::Math));
     // tapping the menu's top-bar button while its picker is open closes the menu
     ui.open_picker(Item::FftWin);
     ui.toggle_menu(MenuId::Math);
     assert!(!ui.menu_open && ui.pick.is_none());
+}
+
+type PickerColors = (u32, u32);
+
+pub(super) const APPLIED: PickerColors = (super::ACCENT, super::ACCENT);
+pub(super) const FOCUSED: PickerColors = (super::BTN, super::ACCENT);
+pub(super) const IDLE: PickerColors = (super::BTN, super::BTN_BORDER);
+
+pub(super) fn picker_colors(ui: &super::Ui) -> Vec<PickerColors> {
+    let mut cv = super::Canvas::new(ui.scr.w, ui.scr.h);
+    ui.draw_menu(&mut cv);
+    ui.dlg_layout()
+        .unwrap()
+        .rows
+        .iter()
+        .map(|row| {
+            let r = row.ctrl;
+            let at = |dy| cv.px[((r.y + dy) * cv.w + r.x + 8) as usize];
+            (at(8), at(0)) // fill and border, clear of the label
+        })
+        .collect()
+}
+
+#[test]
+fn allowed_picker_marks_the_full_saved_value_independently_of_focus() {
+    use super::*;
+    let open = |ui: &mut Ui| {
+        tap_center(Ui::value_parts(row_of(ui, Item::RemAllow).ctrl).1, ui);
+        assert_eq!(ui.menu, MenuId::Pick);
+    };
+    let lan = crate::netacl::lans(&[("192.0.2.1".parse().unwrap(), "255.255.255.0".parse().unwrap())]);
+    // Inject IPv6 options for the collision. Production LAN discovery supplies IPv4 prefixes.
+    for (saved, lans, same_label) in [
+        ("2001:db8:1234:5678::/64", vec!["2001:db8:1234:5679::/64".into()], true),
+        ("192.0.2.0/24 198.51.100.0/24", lan, false),
+    ] {
+        let mut ui = crate::ui::testkit::demo_ui();
+        let offered = lans[0].clone();
+        ui.remote.lans = lans;
+        ui.open_menu(MenuId::Remote);
+        ui.sys.set_net_allow(Some(""));
+        open(&mut ui);
+        assert_eq!(picker_colors(&ui), [FOCUSED, IDLE], "empty saved list");
+        tap_back(&mut ui);
+
+        ui.sys.set_net_allow(Some(saved));
+        open(&mut ui);
+        let options = ui.options(Item::RemAllow);
+        assert_ne!(options[0], saved, "saved label is shortened");
+        assert_eq!(options[0] == options[1], same_label);
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE, IDLE], "saved list {saved}");
+        ui.key(key::MULTI1_CW);
+        assert_eq!(picker_colors(&ui), [APPLIED, FOCUSED, IDLE]);
+        tap_back(&mut ui);
+        assert_eq!(ui.sys.net_allow(), saved);
+        open(&mut ui);
+        assert_eq!(ui.focus, 0);
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE, IDLE]);
+
+        tap_center(row_of(&ui, Item::PickOpt(2)).ctrl, &mut ui);
+        assert_eq!(ui.wlan.osk.as_ref().unwrap().text, saved);
+        assert!(ui.osk_hid_key(crate::hid::KEY_ESC, false));
+        assert_eq!(ui.sys.net_allow(), saved);
+        open(&mut ui);
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE, IDLE]);
+
+        ui.key(key::MULTI1_CW);
+        ui.key(key::MULTI1_CW + 2);
+        assert_eq!(ui.sys.net_allow(), offered);
+        open(&mut ui);
+        assert_eq!(picker_colors(&ui), [APPLIED, IDLE]);
+    }
 }
 
 /// Every option of every item with a picker or segmented buttons can be selected and reads back as chosen.
@@ -482,6 +557,164 @@ fn a_long_press_of_a_channel_key_switches_ac_dc() {
     assert!(ui.menu_open && ui.menu == MenuId::Channel(0) && ui.m.ch[0].coupling == Coupling::Ac);
 }
 
+/// History navigation repeats only while held, using the UI clock.
+#[test]
+fn input_history_key_repeat() {
+    use super::*;
+    let mut ui = crate::ui::testkit::demo_ui();
+    ui.m.segments = 12;
+    for _ in 0..20 {
+        ui.step(0.033);
+    }
+    ui.key(key::NAV_PLAY);
+    let last = ui.history.pos.unwrap();
+    assert_eq!(last, 11);
+    ui.panel_key(key::NAV_BACK);
+    assert_eq!(ui.history.pos, Some(last - 1));
+    ui.now += LONG_PRESS / 2.0;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 1));
+    ui.panel_key(0);
+    ui.now += LONG_PRESS;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 1));
+
+    ui.panel_key(key::NAV_BACK);
+    assert_eq!(ui.history.pos, Some(last - 2));
+    ui.now += LONG_PRESS + 0.001;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 3));
+    ui.now += 0.1;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 3));
+    ui.now += 0.2;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 4));
+    ui.now += 0.31;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 5));
+    ui.now += 0.11;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 6), "faster after a longer hold");
+    ui.panel_key(0);
+    ui.now += 1.0;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 6), "release stops repetition");
+    ui.panel_key(key::NAV_BACK);
+    for _ in 0..40 {
+        ui.now += 0.11;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(0));
+    ui.panel_key(0);
+    ui.panel_key(key::NAV_FWD);
+    assert_eq!(ui.history.pos, Some(1));
+    for _ in 0..100 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(last));
+    ui.panel_key(0);
+    ui.panel_key(key::NAV_BACK);
+    ui.panel_key(0);
+    ui.now += 2.0;
+    ui.ch_hold_poll();
+    assert_eq!(ui.history.pos, Some(last - 1));
+}
+
+/// A held history key stops repeating for good when the scope runs, the power menu opens, another key is pressed or
+/// the first record is reached, even when the cause is gone again while the key is still held.
+#[test]
+fn a_held_history_key_stops_for_good() {
+    use super::*;
+    let mut ui = crate::ui::testkit::demo_ui();
+    ui.m.segments = 12;
+    for _ in 0..20 {
+        ui.step(0.033);
+    }
+    ui.key(key::NAV_PLAY);
+    let last = ui.history.pos.unwrap();
+    // held for 2 s with the cause gone again after 0.1 s: no step after the one at the press
+    let held_through = |ui: &mut Ui, cause: fn(&mut Ui), undo: fn(&mut Ui)| {
+        let at = ui.history.pos.unwrap();
+        ui.panel_key(key::NAV_BACK);
+        assert_eq!(ui.history.pos, Some(at - 1));
+        ui.now += 0.1;
+        cause(ui);
+        ui.ch_hold_poll();
+        undo(ui);
+        for _ in 0..20 {
+            ui.now += 0.1;
+            ui.ch_hold_poll();
+        }
+        assert_eq!(ui.history.pos, Some(at - 1));
+        ui.panel_key(0);
+    };
+    held_through(&mut ui, |u| u.m.run = RunState::Run, |u| u.m.run = RunState::Stop);
+    held_through(&mut ui, |u| u.power.open = true, |u| u.power.open = false);
+    held_through(&mut ui, |u| u.panel_key(key::CH1), |u| u.panel_key(0));
+    assert_eq!(ui.history.pos, Some(last - 3));
+    // at the first record: a step by `key` afterwards is not followed by the held key
+    ui.panel_key(key::NAV_BACK);
+    for _ in 0..100 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(0));
+    ui.key(key::NAV_FWD);
+    for _ in 0..20 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+    }
+    assert_eq!(ui.history.pos, Some(1), "the repeat ended at the first record");
+}
+
+/// Hardware segments: a held history key asks the thread for one segment after the other, after the same delay, and
+/// asks for none past either end.
+#[test]
+fn a_held_history_key_steps_through_hardware_segments() {
+    use super::*;
+    use crate::board::SegPhase;
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x as f64 - 1e-7).abs() < 1e-10).unwrap();
+    (ui.m.segments, ui.m.seg_hw, ui.m.seg_ivl) = (5, true, 1e-3);
+    ui.m.run = RunState::Run;
+    ui.step(0.02);
+    {
+        let mut g = shared.lock().unwrap();
+        (g.seg.done_run, g.seg.phase, g.seg.total, g.seg.recorded, g.seg.read) = (1, SegPhase::Done, 5, 5, 5);
+        g.seg.times = (0..5).map(|k| Some(k as f64 * 10e-6)).collect();
+    }
+    ui.step(0.02);
+    assert_eq!(ui.m.run, RunState::Stop);
+    let want = || shared.lock().unwrap().seg.want.take();
+    ui.panel_key(key::NAV_BACK);
+    assert_eq!((ui.seg.pos, want()), (Some(3), Some(3)));
+    ui.now += LONG_PRESS / 2.0;
+    ui.ch_hold_poll();
+    assert_eq!(want(), None, "no repeat before the delay");
+    ui.now += LONG_PRESS / 2.0 + 0.001;
+    ui.ch_hold_poll();
+    assert_eq!((ui.seg.pos, want()), (Some(2), Some(2)));
+    let mut asked = Vec::new();
+    for _ in 0..30 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+        asked.extend(want());
+    }
+    assert_eq!((ui.seg.pos, asked), (Some(0), vec![1, 0]), "the first segment is asked for once");
+    ui.panel_key(0);
+    ui.panel_key(key::NAV_FWD);
+    let mut asked: Vec<u32> = want().into_iter().collect();
+    for _ in 0..30 {
+        ui.now += 0.1;
+        ui.ch_hold_poll();
+        asked.extend(want());
+    }
+    assert_eq!((ui.seg.pos, asked), (Some(4), vec![1, 2, 3, 4]), "the last segment is asked for once");
+}
+
 /// Every front-panel key function is in the start menu, and every menu is reachable by its key and by touch.
 #[test]
 fn start_menu_and_keys_reach_everything() {
@@ -602,22 +835,18 @@ fn start_menu_and_keys_reach_everything() {
 fn nested_menu_back_restores_each_parent_and_its_focus_after_a_picker() {
     use super::*;
     let mut ui = crate::ui::testkit::demo_ui();
-    let back = |ui: &mut Ui| {
-        let (x, y) = mid(ui.dlg_layout().unwrap().back.expect("nested menu has Back"));
-        ui.tap(x, y);
-    };
     ui.open_menu(MenuId::MeasAdd);
     ui.focus = 2;
     ui.activate(Item::Open(MenuId::Measure));
     ui.focus = 5;
     ui.open_picker(Item::MeasSrc);
-    back(&mut ui);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.focus), (MenuId::Measure, 5));
     ui.focus = 7;
     ui.activate(Item::Open(MenuId::MeasPair));
-    back(&mut ui);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.focus), (MenuId::Measure, 7));
-    back(&mut ui);
+    tap_back(&mut ui);
     assert_eq!((ui.menu, ui.focus), (MenuId::MeasAdd, 2));
     assert!(ui.parent.is_none() && ui.menu_history.is_empty());
     ui.activate(Item::Open(MenuId::Measure));

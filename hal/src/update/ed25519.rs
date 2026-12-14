@@ -1,422 +1,59 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-//! Ed25519 signatures (RFC 8032), no dependencies. Written for clarity, not speed or constant time: OOS only
-//! verifies update packages on the unit (a public operation), and signing runs on the developer's machine.
+//! Ed25519 signatures (RFC 8032) through the crate `ed25519-dalek` (ADR 0105). OOS only verifies update packages on
+//! the unit (a public operation); signing runs on the developer's machine.
 //!
-//! Field GF(2^255 - 19) in five 51-bit limbs, points in extended coordinates (X:Y:Z:T) on -x^2 + y^2 = 1 + d x^2 y^2,
-//! the complete addition law for doubling too. d, sqrt(-1) and the base point are computed once from their
-//! definitions (d = -121665/121666, sqrt(-1) = 2^((p-1)/4), B = the point with y = 4/5 and even x), so no long
-//! constant is typed in. Scalars mod L by plain shift-and-subtract. The tests check the RFC 8032 vectors.
+//! `verify` takes a signature only when all of these hold: the key is the canonical encoding of a curve point
+//! (RFC 8032 5.1.3: y below p, no sign bit on x = 0), the key and R are not of small order, S is below the group
+//! order L, R is a canonical encoding, and [S]B = R + [k]A without the cofactor. The tests below hold each.
 
-use super::hash::Sha512;
-use std::sync::OnceLock;
-
-const MASK: u64 = (1 << 51) - 1;
-
-#[derive(Clone, Copy, Debug)]
-struct Fe([u64; 5]);
-
-impl Fe {
-    const ZERO: Fe = Fe([0; 5]);
-    const ONE: Fe = Fe([1, 0, 0, 0, 0]);
-
-    fn small(v: u64) -> Fe {
-        Fe([v, 0, 0, 0, 0])
-    }
-
-    /// Low 255 bits of 32 little-endian bytes (the top bit is ignored).
-    fn from_bytes(b: &[u8; 32]) -> Fe {
-        let mut w = [0u64; 4];
-        for (i, x) in w.iter_mut().enumerate() {
-            let mut q = [0u8; 8];
-            q.copy_from_slice(&b[8 * i..8 * i + 8]);
-            *x = u64::from_le_bytes(q);
-        }
-        Fe([
-            w[0] & MASK,
-            ((w[0] >> 51) | (w[1] << 13)) & MASK,
-            ((w[1] >> 38) | (w[2] << 26)) & MASK,
-            ((w[2] >> 25) | (w[3] << 39)) & MASK,
-            (w[3] >> 12) & MASK,
-        ])
-    }
-
-    /// Limbs back below 2^51 (plus a small carry into limb 0).
-    fn carry(mut h: [u64; 5]) -> Fe {
-        for i in 0..4 {
-            h[i + 1] += h[i] >> 51;
-            h[i] &= MASK;
-        }
-        h[0] += 19 * (h[4] >> 51);
-        h[4] &= MASK;
-        h[1] += h[0] >> 51;
-        h[0] &= MASK;
-        Fe(h)
-    }
-
-    /// Canonical 32-byte encoding (fully reduced mod p).
-    fn to_bytes(self) -> [u8; 32] {
-        let mut h = Fe::carry(self.0).0;
-        // q = 1 exactly when h >= p
-        let mut q = (h[0] + 19) >> 51;
-        for x in &h[1..] {
-            q = (x + q) >> 51;
-        }
-        h[0] += 19 * q;
-        for i in 0..4 {
-            h[i + 1] += h[i] >> 51;
-            h[i] &= MASK;
-        }
-        h[4] &= MASK;
-        let w = [
-            h[0] | (h[1] << 51),
-            (h[1] >> 13) | (h[2] << 38),
-            (h[2] >> 26) | (h[3] << 25),
-            (h[3] >> 39) | (h[4] << 12),
-        ];
-        let mut out = [0u8; 32];
-        for (i, x) in w.iter().enumerate() {
-            out[8 * i..8 * i + 8].copy_from_slice(&x.to_le_bytes());
-        }
-        out
-    }
-
-    fn add(&self, b: &Fe) -> Fe {
-        let mut h = [0u64; 5];
-        for i in 0..5 {
-            h[i] = self.0[i] + b.0[i];
-        }
-        Fe::carry(h)
-    }
-
-    fn sub(&self, b: &Fe) -> Fe {
-        // + 4p so every limb stays positive (inputs are carried: limbs < 2^52)
-        const P4: [u64; 5] = [4 * ((1 << 51) - 19), 4 * MASK, 4 * MASK, 4 * MASK, 4 * MASK];
-        let mut h = [0u64; 5];
-        for i in 0..5 {
-            h[i] = self.0[i] + P4[i] - b.0[i];
-        }
-        Fe::carry(h)
-    }
-
-    fn neg(&self) -> Fe {
-        Fe::ZERO.sub(self)
-    }
-
-    fn mul(&self, b: &Fe) -> Fe {
-        let a = self.0.map(|x| x as u128);
-        let b = b.0.map(|x| x as u128);
-        let b19 = b.map(|x| 19 * x);
-        let r = [
-            a[0] * b[0] + a[1] * b19[4] + a[2] * b19[3] + a[3] * b19[2] + a[4] * b19[1],
-            a[0] * b[1] + a[1] * b[0] + a[2] * b19[4] + a[3] * b19[3] + a[4] * b19[2],
-            a[0] * b[2] + a[1] * b[1] + a[2] * b[0] + a[3] * b19[4] + a[4] * b19[3],
-            a[0] * b[3] + a[1] * b[2] + a[2] * b[1] + a[3] * b[0] + a[4] * b19[4],
-            a[0] * b[4] + a[1] * b[3] + a[2] * b[2] + a[3] * b[1] + a[4] * b[0],
-        ];
-        let mut h = [0u64; 5];
-        let mut c: u128 = 0;
-        for i in 0..5 {
-            let v = r[i] + c;
-            h[i] = (v as u64) & MASK;
-            c = v >> 51;
-        }
-        h[0] += 19 * (c as u64);
-        Fe::carry(h)
-    }
-
-    fn sq(&self) -> Fe {
-        self.mul(self)
-    }
-
-    /// self^e, e as 32 little-endian bytes.
-    fn pow(&self, e: &[u8; 32]) -> Fe {
-        let mut r = Fe::ONE;
-        for i in (0..256).rev() {
-            r = r.sq();
-            if (e[i / 8] >> (i % 8)) & 1 == 1 {
-                r = r.mul(self);
-            }
-        }
-        r
-    }
-
-    fn invert(&self) -> Fe {
-        // p - 2 = 2^255 - 21
-        let mut e = [0xffu8; 32];
-        e[0] = 0xeb;
-        e[31] = 0x7f;
-        self.pow(&e)
-    }
-
-    fn eq(&self, b: &Fe) -> bool {
-        self.to_bytes() == b.to_bytes()
-    }
-
-    fn is_odd(&self) -> bool {
-        self.to_bytes()[0] & 1 == 1
-    }
-}
-
-#[derive(Clone, Copy, Debug)]
-struct Point {
-    x: Fe,
-    y: Fe,
-    z: Fe,
-    t: Fe,
-}
-
-struct Consts {
-    d: Fe,
-    d2: Fe,
-    sqrt_m1: Fe,
-    base: Point,
-}
-
-fn consts() -> &'static Consts {
-    static C: OnceLock<Consts> = OnceLock::new();
-    C.get_or_init(|| {
-        let d = Fe::small(121665).neg().mul(&Fe::small(121666).invert());
-        // (p - 1) / 4 = 2^253 - 5
-        let mut e = [0xffu8; 32];
-        e[0] = 0xfb;
-        e[31] = 0x1f;
-        let sqrt_m1 = Fe::small(2).pow(&e);
-        let mut c = Consts { d, d2: d.add(&d), sqrt_m1, base: Point::IDENTITY };
-        // B: y = 4/5, x even -> encoding 0x58 0x66 .. 0x66
-        let mut b = [0x66u8; 32];
-        b[0] = 0x58;
-        c.base = Point::decode_with(&b, &c).expect("Ed25519 base point");
-        c
-    })
-}
-
-impl Point {
-    const IDENTITY: Point = Point { x: Fe::ZERO, y: Fe::ONE, z: Fe::ONE, t: Fe::ZERO };
-
-    fn add(&self, q: &Point) -> Point {
-        let c = consts();
-        let a = self.y.sub(&self.x).mul(&q.y.sub(&q.x));
-        let b = self.y.add(&self.x).mul(&q.y.add(&q.x));
-        let cc = self.t.mul(&c.d2).mul(&q.t);
-        let d = self.z.add(&self.z).mul(&q.z);
-        let (e, f, g, h) = (b.sub(&a), d.sub(&cc), d.add(&cc), b.add(&a));
-        Point { x: e.mul(&f), y: g.mul(&h), z: f.mul(&g), t: e.mul(&h) }
-    }
-
-    fn neg(&self) -> Point {
-        Point { x: self.x.neg(), y: self.y, z: self.z, t: self.t.neg() }
-    }
-
-    /// [k]P, k as 32 little-endian bytes (variable time).
-    fn mul(&self, k: &[u8; 32]) -> Point {
-        let mut r = Point::IDENTITY;
-        for i in (0..256).rev() {
-            r = r.add(&r);
-            if (k[i / 8] >> (i % 8)) & 1 == 1 {
-                r = r.add(self);
-            }
-        }
-        r
-    }
-
-    fn encode(&self) -> [u8; 32] {
-        let zi = self.z.invert();
-        let x = self.x.mul(&zi);
-        let mut out = self.y.mul(&zi).to_bytes();
-        if x.is_odd() {
-            out[31] |= 0x80;
-        }
-        out
-    }
-
-    fn decode(b: &[u8; 32]) -> Option<Point> {
-        Point::decode_with(b, consts())
-    }
-
-    /// RFC 8032 5.1.3 (non-canonical y refused).
-    fn decode_with(b: &[u8; 32], c: &Consts) -> Option<Point> {
-        let sign = b[31] >> 7 == 1;
-        let y = Fe::from_bytes(b);
-        let mut canon = *b;
-        canon[31] &= 0x7f;
-        if y.to_bytes() != canon {
-            return None;
-        }
-        let yy = y.sq();
-        let u = yy.sub(&Fe::ONE);
-        let v = c.d.mul(&yy).add(&Fe::ONE);
-        // x = u v^3 (u v^7)^((p-5)/8), (p - 5) / 8 = 2^252 - 3
-        let mut e = [0xffu8; 32];
-        e[0] = 0xfd;
-        e[31] = 0x0f;
-        let v3 = v.sq().mul(&v);
-        let v7 = v3.sq().mul(&v);
-        let mut x = u.mul(&v3).mul(&u.mul(&v7).pow(&e));
-        let vxx = v.mul(&x.sq());
-        if vxx.eq(&u) {
-        } else if vxx.eq(&u.neg()) {
-            x = x.mul(&c.sqrt_m1);
-        } else {
-            return None;
-        }
-        let zero = x.eq(&Fe::ZERO);
-        if zero && sign {
-            return None;
-        }
-        if x.is_odd() != sign {
-            x = x.neg();
-        }
-        Some(Point { x, y, z: Fe::ONE, t: x.mul(&y) })
-    }
-}
-
-/// Group order L = 2^252 + 27742317777372353535851937790883648493, little-endian 64-bit words.
-const L: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000];
-
-fn ge(a: &[u64; 4], b: &[u64; 4]) -> bool {
-    for i in (0..4).rev() {
-        if a[i] != b[i] {
-            return a[i] > b[i];
-        }
-    }
-    true
-}
-
-fn sub_l(a: &mut [u64; 4]) {
-    let mut borrow = 0u64;
-    for i in 0..4 {
-        let (v, b1) = a[i].overflowing_sub(L[i]);
-        let (v, b2) = v.overflowing_sub(borrow);
-        a[i] = v;
-        borrow = (b1 | b2) as u64;
-    }
-}
-
-/// A little-endian number of up to 512 bits mod L.
-fn reduce(w: &[u64; 8]) -> [u8; 32] {
-    let mut r = [0u64; 4];
-    for i in (0..512).rev() {
-        // r < L < 2^253, so 2r + 1 fits in 4 words
-        for j in (1..4).rev() {
-            r[j] = (r[j] << 1) | (r[j - 1] >> 63);
-        }
-        r[0] = (r[0] << 1) | ((w[i / 64] >> (i % 64)) & 1);
-        if ge(&r, &L) {
-            sub_l(&mut r);
-        }
-    }
-    let mut out = [0u8; 32];
-    for (i, x) in r.iter().enumerate() {
-        out[8 * i..8 * i + 8].copy_from_slice(&x.to_le_bytes());
-    }
-    out
-}
-
-fn words<const N: usize>(b: &[u8]) -> [u64; N] {
-    let mut w = [0u64; N];
-    for (i, x) in w.iter_mut().enumerate() {
-        let mut q = [0u8; 8];
-        q.copy_from_slice(&b[8 * i..8 * i + 8]);
-        *x = u64::from_le_bytes(q);
-    }
-    w
-}
-
-fn reduce64(h: &[u8; 64]) -> [u8; 32] {
-    reduce(&words::<8>(h))
-}
-
-/// (r + k a) mod L.
-fn mul_add(k: &[u8; 32], a: &[u8; 32], r: &[u8; 32]) -> [u8; 32] {
-    let (k, a, r) = (words::<4>(k), words::<4>(a), words::<4>(r));
-    let mut p = [0u128; 9];
-    for i in 0..4 {
-        let mut c: u128 = 0;
-        for j in 0..4 {
-            let v = p[i + j] + (k[i] as u128) * (a[j] as u128) + c;
-            p[i + j] = v & (u64::MAX as u128);
-            c = v >> 64;
-        }
-        p[i + 4] += c;
-    }
-    let mut c: u128 = 0;
-    for i in 0..8 {
-        let v = p[i] + if i < 4 { r[i] as u128 } else { 0 } + c;
-        p[i] = v & (u64::MAX as u128);
-        c = v >> 64;
-    }
-    debug_assert_eq!(c, 0);
-    let w: [u64; 8] = std::array::from_fn(|i| p[i] as u64);
-    reduce(&w)
-}
-
-fn hash(parts: &[&[u8]]) -> [u8; 64] {
-    let mut h = Sha512::new();
-    for p in parts {
-        h.update(p);
-    }
-    h.finish()
-}
-
-fn expand(seed: &[u8; 32]) -> ([u8; 32], [u8; 32]) {
-    let h = hash(&[seed]);
-    let mut a = [0u8; 32];
-    a.copy_from_slice(&h[..32]);
-    a[0] &= 248;
-    a[31] &= 127;
-    a[31] |= 64;
-    let mut prefix = [0u8; 32];
-    prefix.copy_from_slice(&h[32..]);
-    (a, prefix)
-}
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 /// Public key of a 32-byte secret seed.
 pub fn public_key(seed: &[u8; 32]) -> [u8; 32] {
-    consts().base.mul(&expand(seed).0).encode()
+    SigningKey::from_bytes(seed).verifying_key().to_bytes()
 }
 
 /// Signature of `msg` with the secret seed.
 pub fn sign(seed: &[u8; 32], msg: &[u8]) -> [u8; 64] {
-    let (a, prefix) = expand(seed);
-    let b = &consts().base;
-    let pk = b.mul(&a).encode();
-    let r = reduce64(&hash(&[&prefix, msg]));
-    let rr = b.mul(&r).encode();
-    let k = reduce64(&hash(&[&rr, &pk, msg]));
-    let s = mul_add(&k, &a, &r);
-    let mut sig = [0u8; 64];
-    sig[..32].copy_from_slice(&rr);
-    sig[32..].copy_from_slice(&s);
-    sig
+    SigningKey::from_bytes(seed).sign(msg).to_bytes()
 }
 
-/// True when `sig` is a valid signature of `msg` under the public key `pk` ([S]B = R + [k]A, S < L).
+/// The key of 32 bytes, when they are the canonical encoding of a curve point. `VerifyingKey::from_bytes` also takes
+/// a y of p or more (reduced), and x = 0 with the sign bit set; the encoding of the decoded point is compared.
+fn key(pk: &[u8; 32]) -> Option<VerifyingKey> {
+    VerifyingKey::from_bytes(pk).ok().filter(|k| k.to_edwards().compress().to_bytes() == *pk)
+}
+
+/// True when `sig` is a valid signature of `msg` under the public key `pk` (`verify_strict`, see the module).
 pub fn verify(pk: &[u8; 32], msg: &[u8], sig: &[u8; 64]) -> bool {
-    let Some(a) = Point::decode(pk) else { return false };
-    let mut rr = [0u8; 32];
-    rr.copy_from_slice(&sig[..32]);
-    let mut s = [0u8; 32];
-    s.copy_from_slice(&sig[32..]);
-    if ge(&words::<4>(&s), &L) {
-        return false;
-    }
-    let k = reduce64(&hash(&[&rr, pk, msg]));
-    let check = consts().base.mul(&s).add(&a.neg().mul(&k));
-    check.encode() == rr
+    key(pk).is_some_and(|k| k.verify_strict(msg, &Signature::from_bytes(sig)).is_ok())
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::hash::{hex, unhex};
     use super::*;
+    use curve25519_dalek::{constants::ED25519_BASEPOINT_POINT, traits::Identity, EdwardsPoint, Scalar};
+
+    /// Group order L = 2^252 + 27742317777372353535851937790883648493, little-endian 64-bit words.
+    const L: [u64; 4] = [0x5812631a5cf5d3ed, 0x14def9dea2f79cd6, 0, 0x1000000000000000];
 
     fn arr<const N: usize>(s: &str) -> [u8; N] {
         unhex(s).unwrap().try_into().unwrap()
     }
 
-    // RFC 8032 7.1, TEST 1..3 and TEST SHA(abc)
+    /// The signature with S replaced by the 256-bit number `s` (little-endian words).
+    fn with_s(sig: &[u8; 64], s: [u64; 4]) -> [u8; 64] {
+        let mut out = *sig;
+        for (c, w) in out[32..].chunks_mut(8).zip(s) {
+            c.copy_from_slice(&w.to_le_bytes());
+        }
+        out
+    }
+
+    // RFC 8032 7.1, TEST 1..3 and TEST SHA(abc); TEST 1024 is `RFC8032_1024`
     const VECTORS: [(&str, &str, &str, &str); 4] = [
         (
             "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
@@ -444,9 +81,40 @@ mod tests {
         ),
     ];
 
+    /// RFC 8032 7.1, TEST 1024: secret key, public key, the message of 1023 bytes, signature.
+    const RFC8032_1024: [&str; 4] = [
+        "f5e5767cf153319517630f226876b86c8160cc583bc013744c6bf255f5cc0ee5",
+        "278117fc144c72340f67d0f2316e8386ceffbf2b2428c9c51fef7c597f1d426e",
+        concat!(
+            "08b8b2b733424243760fe426a4b54908632110a66c2f6591eabd3345e3e4eb98fa6e264bf09efe12ee50f8f54e9f77b1e355f6c5",
+            "0544e23fb1433ddf73be84d879de7c0046dc4996d9e773f4bc9efe5738829adb26c81b37c93a1b270b20329d658675fc6ea534e0",
+            "810a4432826bf58c941efb65d57a338bbd2e26640f89ffbc1a858efcb8550ee3a5e1998bd177e93a7363c344fe6b199ee5d02e82",
+            "d522c4feba15452f80288a821a579116ec6dad2b3b310da903401aa62100ab5d1a36553e06203b33890cc9b832f79ef80560ccb9",
+            "a39ce767967ed628c6ad573cb116dbefefd75499da96bd68a8a97b928a8bbc103b6621fcde2beca1231d206be6cd9ec7aff6f6c9",
+            "4fcd7204ed3455c68c83f4a41da4af2b74ef5c53f1d8ac70bdcb7ed185ce81bd84359d44254d95629e9855a94a7c1958d1f8ada5",
+            "d0532ed8a5aa3fb2d17ba70eb6248e594e1a2297acbbb39d502f1a8c6eb6f1ce22b3de1a1f40cc24554119a831a9aad6079cad88",
+            "425de6bde1a9187ebb6092cf67bf2b13fd65f27088d78b7e883c8759d2c4f5c65adb7553878ad575f9fad878e80a0c9ba63bcbcc",
+            "2732e69485bbc9c90bfbd62481d9089beccf80cfe2df16a2cf65bd92dd597b0707e0917af48bbb75fed413d238f5555a7a569d80",
+            "c3414a8d0859dc65a46128bab27af87a71314f318c782b23ebfe808b82b0ce26401d2e22f04d83d1255dc51addd3b75a2b1ae078",
+            "4504df543af8969be3ea7082ff7fc9888c144da2af58429ec96031dbcad3dad9af0dcbaaaf268cb8fcffead94f3c7ca495e056a9",
+            "b47acdb751fb73e666c6c655ade8297297d07ad1ba5e43f1bca32301651339e22904cc8c42f58c30c04aafdb038dda0847dd988d",
+            "cda6f3bfd15c4b4c4525004aa06eeff8ca61783aacec57fb3d1f92b0fe2fd1a85f6724517b65e614ad6808d6f6ee34dff7310fdc",
+            "82aebfd904b01e1dc54b2927094b2db68d6f903b68401adebf5a7e08d78ff4ef5d63653a65040cf9bfd4aca7984a74d371459867",
+            "80fc0b16ac451649de6188a7dbdf191f64b5fc5e2ab47b57f7f7276cd419c17a3ca8e1b939ae49e488acba6b965610b5480109c8",
+            "b17b80e1b7b750dfc7598d5d5011fd2dcc5600a32ef5b52a1ecc820e308aa342721aac0943bf6686b64b2579376504ccc493d97e",
+            "6aed3fb0f9cd71a43dd497f01f17c0e2cb3797aa2a2f256656168e6c496afc5fb93246f6b1116398a346f1a641f3b041e989f791",
+            "4f90cc2c7fff357876e506b50d334ba77c225bc307ba537152f3f1610e4eafe595f6d9d90d11faa933a15ef1369546868a7f3a45",
+            "a96768d40fd9d03412c091c6315cf4fde7cb68606937380db2eaaa707b4c4185c32eddcdd306705e4dc1ffc872eeee475a64dfac",
+            "86aba41c0618983f8741c5ef68d3a101e8a3b8cac60c905c15fc910840b94c00a0b9d0",
+        ),
+        "0aab4c900501b3e24d7cdf4663326a3a87df5e4843b2cbdb67cbf6e460fec350\
+         aa5371b1508f9f4528ecea23c436d94b5e8fcd4f681e30a6ac00a9704a188a03",
+    ];
+
     #[test]
     fn rfc8032_vectors() {
-        for (sk, pk, msg, sig) in VECTORS {
+        let [sk, pk, msg, sig] = RFC8032_1024;
+        for (sk, pk, msg, sig) in VECTORS.into_iter().chain([(sk, pk, msg, sig)]) {
             let sk: [u8; 32] = arr(sk);
             let pk: [u8; 32] = arr(pk);
             let msg = unhex(msg).unwrap();
@@ -455,6 +123,7 @@ mod tests {
             assert_eq!(hex(&sign(&sk, &msg)), hex(&sig));
             assert!(verify(&pk, &msg, &sig));
         }
+        assert_eq!(unhex(RFC8032_1024[2]).unwrap().len(), 1023);
     }
 
     #[test]
@@ -476,19 +145,6 @@ mod tests {
         // another key
         let other = public_key(&[7; 32]);
         assert!(!verify(&other, &msg, &sig));
-        // S + L (malleability) refused
-        let mut s = words::<4>(&sig[32..]);
-        let mut c = 0u128;
-        for i in 0..4 {
-            let v = s[i] as u128 + L[i] as u128 + c;
-            s[i] = v as u64;
-            c = v >> 64;
-        }
-        let mut s3 = sig;
-        for i in 0..4 {
-            s3[32 + 8 * i..40 + 8 * i].copy_from_slice(&s[i].to_le_bytes());
-        }
-        assert!(!verify(&pk, &msg, &s3));
         // a key that is not a curve point
         let mut bad = pk;
         bad[0] ^= 1;
@@ -497,11 +153,106 @@ mod tests {
 
     #[test]
     fn order_of_the_base_point_is_l() {
-        let mut l = [0u8; 32];
-        for i in 0..4 {
-            l[8 * i..8 * i + 8].copy_from_slice(&L[i].to_le_bytes());
+        let mut p = EdwardsPoint::identity();
+        let mut base = ED25519_BASEPOINT_POINT;
+        for word in L {
+            for bit in 0..64 {
+                if word & (1 << bit) != 0 {
+                    p += base;
+                }
+                base += base;
+            }
         }
-        let p = consts().base.mul(&l);
-        assert_eq!(p.encode(), Point::IDENTITY.encode());
+        assert_eq!(p, EdwardsPoint::identity());
+    }
+
+    /// S at or above L is refused (as before): S + L (the malleable twin of a valid signature), L itself, 2^256 - 1.
+    #[test]
+    fn non_canonical_s_is_refused() {
+        let (_, pk, msg, sig) = VECTORS[1];
+        let (pk, msg, sig): ([u8; 32], _, [u8; 64]) = (arr(pk), unhex(msg).unwrap(), arr(sig));
+        assert!(verify(&pk, &msg, &sig));
+        let mut s = [0u64; 4];
+        let mut c = 0u128;
+        for (i, (x, l)) in sig[32..].chunks(8).zip(L).enumerate() {
+            let v = u64::from_le_bytes(x.try_into().unwrap()) as u128 + l as u128 + c;
+            (s[i], c) = (v as u64, v >> 64);
+        }
+        for s in [s, L, [u64::MAX; 4]] {
+            assert!(!verify(&pk, &msg, &with_s(&sig, s)), "S = {:x?}", s);
+        }
+    }
+
+    /// Signatures of the wrong form: all zero, all ones, R not a curve point, R not canonical (y = p + 1 for y = 1).
+    #[test]
+    fn malformed_signatures_are_refused() {
+        let (_, pk, msg, sig) = VECTORS[0];
+        let (pk, msg, sig): ([u8; 32], _, [u8; 64]) = (arr(pk), unhex(msg).unwrap(), arr(sig));
+        let mut not_canonical = [0xffu8; 32];
+        (not_canonical[0], not_canonical[31]) = (0xee, 0x7f);
+        for r in [[0; 32], [0xff; 32], not_canonical] {
+            let mut bad = sig;
+            bad[..32].copy_from_slice(&r);
+            assert!(!verify(&pk, &msg, &bad), "R = {}", hex(&r));
+        }
+        assert!(!verify(&pk, &msg, &[0; 64]));
+        assert!(!verify(&pk, &msg, &[0xff; 64]));
+    }
+
+    /// Keys that are not the canonical encoding of a point are refused, as before: y = p + v (v < 19, the only y
+    /// with a second encoding) with either sign, and x = 0 with the sign bit (y = 1 and y = p - 1). The crate alone
+    /// takes some of them.
+    #[test]
+    fn non_canonical_keys_are_refused() {
+        let mut taken_by_the_crate = 0;
+        for v in 0..19u8 {
+            for sign in [0, 0x80] {
+                let mut pk = [0xffu8; 32];
+                (pk[0], pk[31]) = (0xed + v, 0x7f | sign);
+                taken_by_the_crate += VerifyingKey::from_bytes(&pk).is_ok() as u32;
+                assert!(key(&pk).is_none(), "y = p + {v}, sign {sign:#x}");
+            }
+        }
+        assert!(taken_by_the_crate > 0, "the comparison in `key` has something to refuse");
+        let mut one = [0u8; 32];
+        (one[0], one[31]) = (1, 0x80);
+        let mut minus_one = [0xffu8; 32];
+        (minus_one[0], minus_one[31]) = (0xec, 0xff);
+        for pk in [one, minus_one] {
+            assert!(VerifyingKey::from_bytes(&pk).is_ok() && key(&pk).is_none(), "x = 0 with sign: {}", hex(&pk));
+        }
+    }
+
+    /// New with the crate: a key or an R of small order is refused. The code before took both (checked against it):
+    /// with the identity as key, R = identity and S = 0 verify for any message; and a signature of a real key with
+    /// R = identity and S = k a, made with the secret scalar a.
+    #[test]
+    fn small_order_keys_and_r_are_refused() {
+        let msg = b"OOS update package";
+        let identity = EdwardsPoint::identity().compress().to_bytes();
+        let mut forged = [0; 64];
+        forged[..32].copy_from_slice(&identity);
+        assert!(!verify(&identity, msg, &forged));
+        assert!(!verify(&identity, b"another message", &forged));
+        // every point of order 1, 2, 4 and 8 (the torsion of the curve) as key
+        let mut t = curve25519_dalek::constants::EIGHT_TORSION;
+        t.sort_by_key(|p| p.compress().to_bytes());
+        for p in t {
+            let k = p.compress().to_bytes();
+            assert!(key(&k).is_some() && !verify(&k, msg, &forged), "small order key {}", hex(&k));
+        }
+        // R = identity under a real key: [S]B = R + [k]A holds for S = k a
+        let (sk, pk, _, _) = VECTORS[0];
+        let (sk, pk): ([u8; 32], [u8; 32]) = (arr(sk), arr(pk));
+        let a = SigningKey::from_bytes(&sk).to_scalar();
+        let mut h = sha2::Sha512::default();
+        for part in [&identity[..], &pk, msg] {
+            sha2::Digest::update(&mut h, part);
+        }
+        let k = Scalar::from_bytes_mod_order_wide(&sha2::Digest::finalize(h).into());
+        let mut sig = forged;
+        sig[32..].copy_from_slice((k * a).as_bytes());
+        assert_eq!(ED25519_BASEPOINT_POINT * (k * a), key(&pk).unwrap().to_edwards() * k, "[S]B = R + [k]A");
+        assert!(!verify(&pk, msg, &sig));
     }
 }

@@ -29,3 +29,10 @@ menu System
 set Quick key = Clear
 frames 2
 shot $S/d5-picker-quick-set.ppm
+# the FFT in Vrms: a linear scale from 0 Vrms on the bottom line, the axis in Vrms
+menu Math
+set Category = Filter
+set Operation = FFT
+set Unit = Vrms
+frames 10
+shot $S/d6-picker-fft-vrms.ppm

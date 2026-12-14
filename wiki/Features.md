@@ -42,7 +42,7 @@ in the README. How to use it: the guides listed on [[Home]].
 - Data logger: measurements as CSV at an interval from 1 s to 1 h, to the stick or the card
 - 8 math channels, also on each other, with free formulas (`sqrt(CH1^2+CH2^2)`): add, subtract, multiply, divide,
   integrate, differentiate, abs, sqrt, log, ln, exp, Ax+B, low/high/band-pass and band-stop filters, FFT with a
-  centre and span
+  centre and span, in dBV or Vrms, its grid labelled in Hz and its unit
 - Reference waveforms with scale, offset, colour, name and CSV export and import, mask test
 
 **Protocol decoders (29)**
@@ -85,7 +85,7 @@ in the README. How to use it: the guides listed on [[Home]].
 - Sine, square, ramp, pulse, noise, DC, arbitrary wave (also captured from a channel), AM, FM, PM
 
 **Remote control**
-- Web remote, SCPI over TCP, VXI-11, HiSLIP (on a computer), LXI identification, MCP for AI
+- Web remote, SCPI over TCP, VXI-11, HiSLIP (on the scope when switched on), LXI identification, MCP for AI
   assistants, SSH, mDNS and DNS-SD: every interface with its port is on [[Remote Control]], the commands on
   [[SCPI and VXI-11]]
 - None of them slows the scope down; all of them run over Ethernet and over WLAN with a TP-Link Archer TX10UB Nano, a TP-Link Archer T2U Nano or an RTL8188EU stick
@@ -95,7 +95,8 @@ in the README. How to use it: the guides listed on [[Home]].
 - Self-calibration into own files (`/oos/cal`); factory files are never changed
 - System > Overclock (with `adc.overclock = on`): the sample clock in steps from 1.25 to 2 GHz, for tests only, from the
   next power-on
-- Saves setups, CSV, binary waveforms and PNG, also to a USB stick; System info page with model, temperatures and limits
+- Saves setups, CSV, binary waveforms and PNG, also to a USB stick; System info page with model, temperatures, limits, the
+  SD card's bus timing and the cores and caches the board declares for the drawing pipeline
 - System > Date and time: the clock from an NTP server (off by default), time zones with daylight saving time, or set by
   hand; once the clock is set, file names carry the local date and time
 - System > Network > 10 Mbit retry: an Ethernet link that comes up at 10 Mbit/s gets one more autonegotiation

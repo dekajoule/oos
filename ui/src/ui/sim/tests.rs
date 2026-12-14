@@ -543,6 +543,58 @@ fn drive_until(u: &mut Ui, done: impl Fn(&Ui) -> bool) {
 }
 
 #[test]
+fn sim_measurement_busy_covers_held_catalog_statistics() {
+    use crate::json::{parse, J};
+    use oos_remote::http::{Body, Site};
+
+    let mut u = ui();
+    assert!(u.sim_preset_set("USB 2.0 HS"));
+    u.m.sim_ssc = false;
+    u.m.meas.clear();
+    u.m.meas2.clear();
+    let source = WaveId::Ref(u.m.sim_slot);
+    u.m.cat = vec![(crate::measures::power::RIPPLE, source, source, source, source)];
+    u.m.meas_full_record = true;
+    u.sim_play_set(true).unwrap();
+    u.wait_sim_generation();
+    assert_eq!(u.replay.captures, 1);
+    assert_eq!(u.results.rows[0].n, 0, "the capture's catalog statistics are held");
+
+    let cv = Canvas::new(W, H);
+    let mut scpi = crate::scpi::Scpi::open(0);
+    let mut state = |u: &mut Ui| {
+        let Some(("application/json", Body::Now(body), false)) =
+            crate::site::Ctx::new(u, &cv, &mut scpi).answer("/ui-state", false, &[])
+        else {
+            panic!("expected a JSON response from /ui-state");
+        };
+        parse(std::str::from_utf8(&body).unwrap()).unwrap()
+    };
+    let held = state(&mut u);
+    assert_eq!(held.get("mode").and_then(J::str), Some("sim"));
+    assert_eq!(held.get("measurementBusy"), Some(&J::Bool(true)));
+
+    // Reach the next generation deadline without polling the catalog result.
+    u.now = u.replay.sim_next;
+    let attempt = u.replay.sim_attempt;
+    u.sim_tick(0.0);
+    assert_eq!(u.replay.sim_attempt, attempt, "held statistics prevent scheduling the next record");
+
+    // Only the catalog worker advances here. The timeout guards a lost result.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while u.results.rows[0].n == 0 {
+        assert!(std::time::Instant::now() < deadline, "SIM catalog statistics never completed");
+        u.poll_catalog_measurements();
+        std::thread::yield_now();
+    }
+    assert_eq!(u.results.rows[0].n, 1);
+    assert_eq!(state(&mut u).get("measurementBusy"), Some(&J::Bool(false)));
+    u.sim_tick(0.0);
+    assert_eq!(u.replay.sim_attempt, attempt + 1);
+    u.wait_sim_generation();
+}
+
+#[test]
 fn actual_default_ssc_accepts_fresh_large_captures_and_honors_stop_single_wait_force() {
     let mut u = ui();
     assert_eq!(u.sim_lane().name, "PCIe 4.0");

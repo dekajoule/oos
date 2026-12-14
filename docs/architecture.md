@@ -81,7 +81,8 @@ SD card (stock layout, boot.md)
  ├─ backup     copy of the stock boot image (fallback), rollback slot, /oos data partition (update.md)
  └─ rigol      stock data incl. /rigol/data/cal_*.hex; OOS mounts it read only (oos-mount-rigol)
 
-initramfs /etc/rcS:  oos-oneshot (KRNL back, next power-on = stock) + start count -> oos-board early (FPGA BOOT command) ->
+initramfs /etc/rcS:  oos-oneshot (KRNL back, next power-on = stock) + start count ->
+                     with boot.watchdog = on: panic restart + oos-watchdog (kicker) -> oos-board early (FPGA BOOT command) ->
                      network in the background -> SSH (when on: password or key) -> oos-board drivers (touch edt-ft5x06, beeper pwm-gpio) ->
                      oos-ui (start-up screen) -> in the background oos-mount-stock (read only) +
                      oos-board bring-up (oos-fpgad cold-boot --execute --power-on) (order and status: boot.md)
@@ -119,7 +120,7 @@ flowchart TB
         modelc["Model and settings table<br/>what the user has set, its ladders and number formats, one row per setting"]
     end
     subgraph sysP["oos-system (ui/system/), a crate of the workspace ui/"]
-        sys["System services<br/>mDNS, SNTP, SSH, USBTMC, net.allow, clock, system.conf, thread placement"]
+        sys["System services<br/>mDNS, SNTP, SSH, USBTMC, net.allow, reply budget, clock, system.conf, thread placement"]
     end
     subgraph fpgadP["oos-fpgad (fpgad/)"]
         cli["Command line<br/>plan, run, cold-boot, status"]
@@ -154,9 +155,10 @@ Drawn from: `ui/src/main.rs`, `ui/system/src/lib.rs`, `ui/remote/src/lib.rs`, `u
 `ui/src/measures/mod.rs`, `fpgad/src/main.rs`, `hal/src/dho/`. `oos-ui` also offers the control FIFO
 `/tmp/oos-ui.ctl`, and takes its signal from one of four sources: Demo, Replay, Live or Hw (below).
 
-Rule for all crates: no vendor code is in the tree. Only dependency of the four crates: `libc` (ADR 0013,
-[fork/deps.md](fork/deps.md)). `ui/` is a Cargo workspace: a layer of `oos-ui` that names nothing above it leaves it
-as a crate of its own below `ui/`, with one lock file and one target folder for all of them
+Rule for all crates: no vendor code is in the tree. Dependencies of the four crates: `libc`, and for the update's
+signature check and inflate the crates of `tools/crates.txt` (ADR 0013, ADR 0105, [fork/deps.md](fork/deps.md)).
+`ui/` is a Cargo workspace: a layer of `oos-ui` that names nothing above it leaves it as a crate of its own below
+`ui/`, with one lock file and one target folder for all of them
 ([ADR 0064](adr/code/0064-a-layer-of-oos-ui-without-crossings-becomes-a-crate-of-its-own.md)). The first is
 `oos-system` (`ui/system/`): the system services, on `libc` and `oos-hal`; the second `oos-remote`
 (`ui/remote/`): VXI-11, HiSLIP, the web server and their announcement, generic over the program they hand to the
@@ -234,16 +236,23 @@ Threads:
 
 | Thread | Job |
 |---|---|
-| main | input events -> model, acquisition step of the active source, analysis (dsp), render, page flip; reads the web, SCPI, VXI-11 and HiSLIP connections without waiting (`net::read_now`) and writes their answers as the sockets take them (`net::Outbox`, #192): nothing in the loop may block on the network. Once a second it also reads the name servers of IPv6 router advertisements from a netlink socket without waiting (`ui/system/src/rdnss.rs`, `net.ipv6 = on`). The wait for the next frame also ends when one of the SCPI, VXI-11 or HiSLIP sockets has input (`Inputs::poll`), so a command is answered at once, not after the frame. When a step starts is the frame clock's (`pacing.rs`): with `pacing.clock = flip` in system.conf (the default; verified on the unit, DHO924S 2026-11-25) at every third vblank of the panel, which the display's DRM file reports as sequence events (`drm::Display::ask_vblank`, also in the wait); a step due while the panel's last flip is in work is held and starts once it is done (the GPU helper's last frame is waited for inside the step, after the new frame's layers, so the two overlap). Without a vblank event for 50 ms, with `pacing.clock = timer` and while a monitor is on HDMI: a step 1/30 s after the last one began, as before |
+| main | input events -> model, acquisition step of the active source, analysis (dsp), render, page flip (a scan-out buffer is charged before a picture is made in it and released once the flip after it completed, `scanout.rs`; with every buffer in use the picture holds); reads the web, SCPI, VXI-11 and HiSLIP connections without waiting (`net::read_now`) and writes their answers as the sockets take them (`net::Outbox`, #192): nothing in the loop may block on the network. Once a second it also reads the name servers of IPv6 router advertisements from a netlink socket without waiting (`ui/system/src/rdnss.rs`, `net.ipv6 = on`). The wait for the next frame also ends when one of the SCPI, VXI-11 or HiSLIP sockets has input (`Inputs::poll`), so a command is answered at once, not after the frame. When a step starts is the frame clock's (`pacing.rs`): with `pacing.clock = flip` in system.conf (the default; verified on the unit, DHO924S 2026-11-25) at every third vblank of the panel, which the display's DRM file reports as sequence events (`drm::Display::ask_vblank`, also in the wait); a step due while the panel's last flip is in work is held and starts once it is done (the GPU helper's last frame is waited for inside the step, after the new frame's layers, so the two overlap). The helper's start does not hold the loop: the CPU draws until the helper answers, the loop looks for the answer once a frame (`gpu::Starting::poll`, not in the wait, so a ready answer cannot end every wait at once) and ends a helper that is silent after 10 s; not yet verified on hardware. Without a vblank event for 50 ms, with `pacing.clock = timer` and while a monitor is on HDMI: a step 1/30 s after the last one began, as before |
 | input | front-panel UART (keys, knobs, LED frames), touch, and USB or Bluetooth mice and keyboards (evdev, taken for oos-ui alone; `hid.rs` says what an event means, `ui/src/ui/pointer.rs` acts on it) |
-| hw (`--hw`) | the board's acquisition thread (`Board::spawn`; on the DHO800/DHO900 `board/dho/hw.rs`: `hal::dho::seq` plan/execute in a loop); hands frames over through `board::HwShared`. It runs at `SCHED_FIFO` 1 (`placement::realtime`, `perf.fifo = off` turns it off; the threads it starts run at normal priority), and while it acquires the A72 and GPU clocks have a floor (`clockfloor`, `perf.clocks = off`); both verified on the unit (DHO924S, 2026-11-25) |
+| hw (`--hw`) | the board's acquisition thread (`Board::spawn`; on the DHO800/DHO900 `board/dho/hw.rs`: `hal::dho::seq` plan/execute in a loop); hands frames over through `board::HwShared`. It runs at `SCHED_FIFO` 1 (`placement::realtime`, `perf.fifo = off` turns it off; the threads it starts run at normal priority), and while it acquires the A72 and GPU clocks have a floor (`clockfloor`, `perf.clocks = off`); both verified on the unit (DHO924S, 2026-11-25). Placement is on by default (`placement::place`, ADR 0111; verified on the unit, DHO924S, 2026-12-08): the frame loop and the GPU helper on the first big core (cpu4), this thread on the second (cpu5), the xdma interrupts on the little cores (`oos-irq-place`). `perf.place = off` goes back to the old shared-big-core placement, not to unrestricted affinity: `main.rs` and `start_gpu` still call `placement::pin_to_big_cores`, so the frame loop and this thread share both big cores and the GPU helper goes to every core. A `/tmp/oos-clockfloor` receipt holds the previous minima for restoration after a process restart; restart recovery is not yet verified on hardware |
 | live (`--fpga-live`) | experimental, DHO800/DHO900: repeats the verified read-out (no arming) |
 | scpi, http, hislip, announce | SCPI on 5555, web remote on 8080 (polled by the main thread), HiSLIP on 4880 (a computer), mDNS announcement on 5353 |
-| web-png, web-send | the web remote's PNG of the screen (`shots.rs`; made only of a changed screen, at most 20 a second and half a core) and the large answers (`net::send_in_background`); SCHED_IDLE on the slow cores (A53), so the frame loop and the acquisition never wait for them |
+| web-png, web-send | the web remote's PNG of the screen (`shots.rs`; made only of a changed screen, at most 20 a second and half a core) and the large answers (`net::send_in_background`); SCHED_IDLE on the slow cores (A53), so the frame loop and the acquisition never wait for them. On the scope the MCP tool `screenshot` reserves one of `net::MAX_SENDERS` panel capture slots (`shots::panel`, none free: `panel capture busy`) and queues a reader. The frame loop takes the queued readers at the next panel submission, GPU or CPU, and that submission owns them until it completes with one shared copy of its pixels or is dropped (GPU off, GPU failure), which cancels them. The sender waits for those pixels at most 5 s (`Request::wait`); after a cancel or that timeout it answers `panel capture unavailable`. The slot stays taken until the sender has made its answer; a submission that still holds an abandoned reader skips it. The frame loop never waits for the sender. Not yet verified on hardware |
 | control FIFO | `/tmp/oos-ui.ctl` text commands (`cmd`), used by remote tests |
 | bt | System > Network > Bluetooth's client of bluetoothd (`ui/src/ui/bt.rs` over `hal::bluez`): the state every 2 s, scan, pair, connect, forget, and the pairing agent's answers; started with the first look at the page, so the frame loop never waits on the radio |
-| analysis (opt-in) | not yet verified on hardware; enabled by `analysis.background = on` in `/oos/system.conf`. The live spectrum on the unit (`ui/src/ui/analysis/background.rs`, started next to `measure`): the FFTs of the newest record and the optional distortion, one job out and one record waiting, at most one result a frame and half of one core (`docs/reference-analysis.md`, live spectrum cadence); the frame loop folds the result into the trace and shows it. Slower cores (`placement::to_little_cores`) |
+| analysis (opt-in) | not yet verified on hardware; enabled by `analysis.background = on` in `/oos/system.conf`. The live spectrum on the unit (`ui/src/ui/analysis/background.rs`, started next to `measure`): the FFTs of the newest record and the optional distortion, one job out and one record waiting, at most one result a frame and half of one core (`docs/reference-analysis.md`, live spectrum cadence); the frame loop folds the result into the trace and shows it; the live power rows use the same thread and job slot (`ui/src/ui/analysis/update.rs`). Slower cores (`placement::to_little_cores`) |
+| bandwidth | Analysers > Bandwidth and `:BANDwidth:ITEM?` (`ui/src/ui/bwtest_fold.rs`, a `Worker`, started with the first fold): measures a whole record through the cancellable entry point `oos_dsp::bandwidth::measure`, one job out. The page sends its record at most every 0.5 s (also after a result without an edge); its newest record waits with its samples and goes out when the thread is free, also when no record follows (STOP, end of Single), and a newer record takes its place. A query of a record longer than 65536 samples asks for its fold and waits for it parked like `*OPC?` (`QueryFence`, ADR 0109, at most 3 s, on the record it asked about; at most 8 folds asked and 8 finished ones are kept); its fold goes first: the page's fold of another record stops and goes out again after it, unless a query waits for that fold too, and the page then shows a query's fold of its source and settings. The job holds the hardware frame's or the ref slot's `Arc` (only a screen record is copied) and a stop flag the entry point reads at least once per 4096 sample visits; a job whose key is no longer current is stopped. In STOP, acquisition setting changes leave a whole retained raw channel capture eligible with its original samples and timing. A matching fold keeps its key across those changes. Min/max pairs and drawing windows cannot stand in for that capture. Changing bins or hint requires a new fold. Retention ends on RUN, clearing the capture, an ineligible replay (roll or scan time base, logic analyser on or segmented recording), or showing a history record. Bandwidth then measures the record shown. A result is keyed by source, `hw_stamp`, the samples by identity (held weakly), bins and hint, kept among the last 8 and read only for the same key; the page shows its own, marked `updating` while a newer record's fold is out or waits. On the frame loop the facts measure at most 65536 samples within 192 checkpoints (`docs/scpi.md`). Host-tested only |
 | ntp | SNTP exchange and clock step when Time from NTP is on (`ui/system/src/sntp.rs`, the page in `ui/src/ui/time.rs`; `network.md`) |
+| bootcard-log | once at the start, on the scope only: runs `dmesg` and keeps the newest lines of SD cards added and removed for System info and `:SYSTem:CARD?` (`ui/system/src/bootcard.rs`, [boot.md](boot.md#the-boot-cards-bus-timing)); ends with that read. After a failed one it is started again when the page or the query asks, at most once every 10 s; it moves itself to the slower cores (A53) first, since the frame loop or the SCPI thread that starts it again keeps the A72 |
+
+A thread of `Worker` or `Service` (`ui/src/ui/worker.rs`, `ui/src/ui/service.rs`), the measurement thread, the live
+picture's encoder, the Bode generator, the USB gadget's job and the held save of the control FIFO hold a
+`shutdown::Running` while they run: the end of oos-ui asks them to stop and waits for them within its deadline, and
+names the ones it leaves running ([closing oos-ui](boot.md#closing-oos-ui)). A new long-lived thread does the same.
 
 The device loop also polls the process memory (RSS) policy in `ui/system/src/memory.rs` before acquisition. High RSS
 requests STOP; only continued growth above the hard limit during STOP can cause a clean exit. A durable RUN latch
@@ -255,6 +264,11 @@ Sources (`wave::Source`): `Demo` (dsp generators, triggers checked by the softwa
 selected type, the software trigger finds the point again in the data). Only `Demo` gives a trigger type starting
 values when it is chosen, values that trigger on its signals; with every other source a new type keeps what the user
 set (width, pattern, levels), and the lower level of Slope, Runt and Window stays at or below the upper one.
+
+The DHO acquisition lifecycle, request identity and retained-capture policies are described in
+[acquisition-start.md](protocols/acquisition-start.md#retained-slots-and-stop-confirmation), including their
+verification limits. `hw::plan::Armed` owns the programmed write range and retained ring slot; `Ui::stop.raw` owns
+the accepted capture separately from view windows.
 
 ### Layers inside oos-ui
 
@@ -406,7 +420,7 @@ declared, a recipe in [CONTRIBUTING.md](../CONTRIBUTING.md#adding-something) and
 | what a setup or a file stores | the crate `oos-store`, `ui/store/src/`; what it asks of `oos-ui`: `ui/src/store/modules.rs` | `ui/src/store/settings_snapshot.rs` with `ui/tests/golden/settings.txt` |
 | signal processing | `dsp/src/`, on slices of `f32` (a kernel: of codes, ADR 0083), no hardware | the tests in `dsp/tests/`, `tools/layers.py` |
 | what the UI asks of the hardware | the trait `Board` in `ui/src/board/mod.rs`, for this board `ui/src/board/dho/` | `tools/layers.py` |
-| a remote transport | its file in `ui/remote/src/`, the crate `oos-remote` (`vxi11.rs`, `hislip.rs`, `http.rs`, `announce.rs`; ADR 0064); what the screen answers on the web: `ui/src/site.rs`; a transport only frames messages for the interpreter (ADR 0022) | the tests in its file; its switch under Remote services (ADR 0025) |
+| a remote transport | its file in `ui/remote/src/`, the crate `oos-remote` (`vxi11.rs`, `hislip.rs`, `http.rs`, `announce.rs`; ADR 0064); what the screen answers on the web: `ui/src/site.rs`; a transport only frames messages for the interpreter (ADR 0022); its replies hold their room in `oos_system::replies` (ADR 0107), an interpreter's answer per command through `room.rs` | the tests in its file; its switch under Remote services (ADR 0025) |
 | a network or system service (mDNS, SNTP, SSH, `net.allow`, the clock, `system.conf`) | its module in `ui/system/src/`, the crate `oos-system`, which names nothing of `oos-ui` (ADR 0064) | the tests in its file, `cargo test --workspace` in `ui/`; its switch under Remote services (ADR 0025) |
 | the start, the image, an update | `boot/`, `kernel/`, `rootfs/`, `hal/src/update/` | the simulations of `tools/check.sh` (`sim`), a run on a unit |
 | a host tool, a check | `tools/`, with its line in `tools/README.md` | `tools/tests/`, the layers of `tools/check.sh` |
@@ -464,10 +478,36 @@ it is outside `Ui::step` and its `POLLS` list. Card replacement uses the existin
 by the RAM copy. Failed publication stays dirty and retries with bounded backoff. Ordinary promotion never
 waits for storage in the frame loop.
 
-Clean quit and the power key flush the current setup, close worker admission and join the writer before storage
-closes. These deliberate exits wait for storage completion, without a timeout that could allow a write after
-`data_close`. A stalled write therefore delays shutdown. If the MCU does not cut power, `power` reopens storage
-before a new persistence worker is started. A failed close leaves it writable, and RAM-only storage needs no reopen.
-Only a failed reopen of mounted storage keeps writes disabled; a toast explains that changes cannot be saved.
-This policy is host-tested with injected time and event-controlled
-writes, not yet verified on hardware.
+Clean quit and the power key flush the current setup, close worker admission and join the writer before storage closes.
+The power key drains the other storage owners first (the WLAN save, self-calibration, oos-usb's stick), for at most 5 s
+of real time ([closing the card](boot.md#closing-the-card)), and refuses new writes from the tap on: from then the
+worker promotes nothing, and the flush waits for it only until the same 5 s after the tap. A write not finished by then
+is left behind, reported in `/oos/oos-close.report` and marked unclean, so `oos-data-close` does not reopen the card.
+The end of oos-ui (quit, SIGTERM, the memory exit) waits for it until 1.5 s at most, within the one deadline of its
+close ([closing oos-ui](boot.md#closing-oos-ui)); a job not finished by then writes nothing more. If the worker is
+unavailable, the diagnostic beginning with `oos-ui: startup flush:` goes to stderr when the skipped setup differs from
+the saved copy and is at most 64 KiB. If the MCU does not cut power, `power` reopens storage before a new persistence
+worker is started. A failed close leaves it writable, and RAM-only storage needs no reopen; after a close that was not
+clean, or one that failed, the new worker writes nothing until the next start. Only a failed reopen of mounted storage
+keeps writes disabled. A toast explains that changes cannot be saved. This policy is host-tested with injected time and
+event-controlled writes, not yet verified on hardware.
+
+`oos-ui --safe` starts with the default setup: neither `/tmp/oos-ui.setup` nor the card's copy is restored, and the
+toast "Safe start: defaults" says so (it may pass while the start-up screen shows; the line on stderr is the record).
+The RAM copy is removed, so a later restart without `--safe` in the same boot does not load it again; when it cannot
+be removed, it is emptied instead (an empty setup restores the defaults), and stderr says which happened. When `/oos`
+is mounted read-write by `/proc/mounts`, the card's copy is renamed to `oos-ui.setup.bad`; earlier ones move on to
+`.bad.1` and `.bad.2`, and the oldest is dropped, so at most three are kept. Once that rename is done the copy counts
+as set aside, also when the directory sync after it fails (stderr says so). The defaults then take the card's place
+as any setup does: after the stability window, or earlier when a clean quit or the power key flushes them. The window
+guards against promoting a setup that crashes oos-ui while it runs; the crashing setup is already kept as `.bad`, and
+the defaults are safe to write. The trial check and the renames run under the update lock, taken without waiting, so
+no install can begin a trial between them. Without `/oos`, with `/oos` read-only, while another holds the update lock
+(an install, a rollback, the start-up watcher) or it cannot be taken, while the update state names an image on trial
+(or cannot be read: the start-up watcher judges a trial), or when moving the older copies on or renaming it fails, the
+card's copy is not renamed (older `.bad` copies may have moved on already), and the rest of the process keeps setups
+in RAM only, so the card's copy stays as it was. When the card may be written but holds no copy (a later safe start
+of the same crash series, after the first set it aside), there is nothing to keep, and the defaults reach the card
+after the window as usual. The system settings (`/oos/system.conf`) and the RUN latch of [memory.md](memory.md) are
+read as on every start. This is host-tested with temporary directories, injected mount tables, a held update lock
+and an injected sync failure, not yet verified on hardware.

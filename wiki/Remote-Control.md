@@ -8,11 +8,12 @@
 | Web remote | 8080 | live screen, keys, knobs, touch in the browser; saves screenshots and CSV to your computer |
 | SCPI over TCP | 5555 | [[SCPI and VXI-11]]: the DHO800/DHO900 subset and OOS extensions; RAW reads retained native CH memory, and references retain their own native timing |
 | VXI-11 | 111, 9009 | on the scope, where port 111 is free: VISA `TCPIP::<ip>::INSTR` |
-| HiSLIP | 4880 | on a computer only: the same SCPI interpreter, `TCPIP::<ip>::hislip0::INSTR` |
+| HiSLIP | 4880 | the same SCPI interpreter, `TCPIP::<ip>::hislip0::INSTR`; on the scope off by default (**System > Network > Remote services > HiSLIP**, not yet tried on a scope), on a computer always on |
 | LXI identification | 8080 | `/lxi/identification` |
 | MCP | 8080 | `POST /mcp`: tools `scpi` and `screenshot` for AI assistants |
+| Problem report | 8080 | `GET /report.tar`: the [problem report](https://github.com/dekajoule/oos/blob/main/docs/report.md) with serial numbers, addresses, names and keys taken out, only from the Allowed networks; `:SYSTem:REPort?` gives its JSON |
 | SSH | 22 | root shell with the scope's own password or a trusted key, off by default ([below](#ssh)) |
-| mDNS, DNS-SD | 5353 (UDP) | the scope by name, `http://dho924s-123456.local:8080`, and its services for browsing ([below](#ethernet)): the web remote (`_http._tcp`, path `/`), LXI discovery (`_lxi._tcp`, path `/lxi/identification`), the SCPI socket and VXI-11; on a computer (`--serve`) HiSLIP instead of VXI-11 |
+| mDNS, DNS-SD | 5353 (UDP) | the scope by name, `http://dho924s-123456.local:8080`, and its services for browsing ([below](#ethernet)): the web remote (`_http._tcp`, path `/`), LXI discovery (`_lxi._tcp`, path `/lxi/identification`), the SCPI socket and VXI-11, and HiSLIP while its switch is on; on a computer (`--serve`) HiSLIP instead of VXI-11 |
 
 **A program for the desktop:** [oos-desktop](https://github.com/dekajoule/oos-desktop) shows and controls the scope
 from Windows, macOS or Linux: the live waveforms, Run/Stop, the settings, cursors, measurements, screenshots and
@@ -42,7 +43,9 @@ own screen does not slow down for it. Pause stops the pictures, and a tab in the
 **From 0.1.6** the web remote, SCPI and VXI-11 no longer slow the scope down: on a DHO924S its screen stays at 30 frames a second with two browsers open (0.1.5: 16 with one), and the browser gets about 13 new pictures a second over Ethernet instead of 4 to 5. A script that keeps an SCPI connection open costs no frames either.
 
 **From 0.1.7** **System > Network > Remote services** switches the web remote, SCPI and VXI-11 on or off, each on its
-own. **From 0.1.8** the live picture can be a JPEG made by the scope's video encoder (the button JPEG next
+own. **From 0.2.4** HiSLIP has a switch there too, off by default: switch it on for VISA programs that want a
+`hislip0` resource. On a computer the page shows HiSLIP with its actual port while it listens, or off while the port
+is unavailable; VXI-11 is off, and those two switches change nothing. **From 0.1.8** the live picture can be a JPEG made by the scope's video encoder (the button JPEG next
 to PNG): about 75 KB a picture against 115 KB, at under a third of the processor time of a PNG; text is a little less
 sharp, and screenshots stay PNG.
 
@@ -54,15 +57,31 @@ link-local addresses (a cable straight to a computer) and the [USB cable](#usb-c
 wherever its prefix is routed. To let in every address that can reach the scope, enter `0.0.0.0/0 ::/0`. Details:
 [docs/network.md](https://github.com/dekajoule/oos/blob/main/docs/network.md) 6.
 
-**From 0.1.15** the BMP picture, the screenshot of the MCP tool `screenshot` and the update page are made off the
-frame loop as well. While two large answers are being sent at once, the next one gets "busy, try again" (503); the
-page asks again by itself, a script of your own should too.
+In the Allowed picker, the fill shows the saved list and the border follows focus. An empty list leaves no row filled.
+
+**From 0.1.15** the BMP picture, the MCP screenshot and the update page use background senders. When both senders are
+busy, the next answer that needs one gets `busy, try again` (HTTP 503). The web page retries on its own.
+
+On a scope, the MCP tool `screenshot` takes its PNG from the next panel frame submitted after the request is
+accepted. It works with GPU and CPU drawing. Earlier submissions and separate HDMI pictures cannot answer it.
+The scope accepts up to two screenshot requests at once. If both capture slots are occupied, the tool returns
+`panel capture busy`. If the renderer changes, the capture is lost, or the sender waits five seconds without pixels,
+the tool returns `panel capture unavailable`. Both are JSON-RPC errors (`-32000`) carried in HTTP 200. A script can
+make a fresh call after either error or after HTTP 503. This scope behaviour is not yet verified on hardware.
+
+**From 0.2.4** the web remote answers every request it does not take: a request head over 16 KiB gets 431, more than
+eight requests at once (six from one client address) get 503, and an answer the scope has no memory for just now gets
+503 too; one larger than 64 MiB (a `/wave.bin` of a very long record) gets 409: use Storage on the scope for it.
 
 ## Ethernet
 
 Tap the network box at the top right: it shows the addresses of Ethernet and WLAN and the address of the web remote. The box itself shows only its name and a green dot (or a dash without a link) by default, so a picture of the screen does not pass the address on; **System > Network > Show address** shows the address in the box.
 
-**From 0.1.12 the scope has a name:** `http://dho924s-123456.local:8080` (model and serial number) reaches it on any computer that speaks mDNS (macOS, Linux with Avahi, Windows 10 and later), also when it only has a link-local address on a cable straight to the computer. Computers that browse find the web remote, SCPI and VXI-11 (DNS-SD). **System > Network > Remote services** switches mDNS off and changes the Name, which is also the host name the scope sends to DHCP, so a router lists it. When another device has the name already, the scope takes `<name>-2`.
+**From 0.1.12 the scope has a name:** `http://dho924s-123456.local:8080` (model and serial number) reaches it on any computer that speaks mDNS (macOS, Linux with Avahi, Windows 10 and later), also when it only has a link-local address on a cable straight to the computer. Computers that browse find the web remote, SCPI and VXI-11 (DNS-SD), and HiSLIP while it is on. **System > Network > Remote services** switches mDNS off and changes the Name, which is also the host name the scope sends to DHCP, so a router lists it. When another device has the name already, the scope takes `<name>-2`.
+
+The Name picker marks the chosen name, including the default when no custom name is set, even if the picker
+label is shortened. With mDNS on, the Name row adds `.local` and shows the announced name after a conflict
+(for example, `<name>-2.local`). The choice in the picker stays the same.
 
 The scope takes an address by DHCP. Without a DHCP answer it takes a link-local address, 169.254.x.y (from 0.1.9; before, 192.168.177.64), and without a cable none at all. **System > Network** shows the speed of the link. From 0.1.6, a link that comes up at 10 Mbit/s gets one more negotiation by itself (**10 Mbit retry**, on by default). If your scope still ends at 10 Mbit/s after a cold start, please report it with `/tmp/oos-ui.log`.
 
@@ -78,7 +97,7 @@ carry the MAC, and the services listen on IPv6 too. Details:
 Put a TP-Link Archer TX10UB Nano (RTL8851BU, 2.4 and 5 GHz), a TP-Link Archer T2U Nano (RTL8811AU, 2.4 and 5 GHz)
 or an RTL8188EU stick into the front USB port, then **System > Network > Find WLAN networks**, tap a network and enter
 the password on the on-screen keyboard ([[First Steps]] has how to correct inside it). It joins by itself from then on:
-open, WPA and WPA2 personal networks. Everything open on Ethernet is then open on that network too. Details:
+open, WPA, WPA2 and WPA3 personal networks. Everything open on Ethernet is then open on that network too. Details:
 [docs/wlan.md](https://github.com/dekajoule/oos/blob/main/docs/wlan.md). On the DHO924S of the author the scope has
 joined a home network with a password and worked over it for days.
 

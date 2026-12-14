@@ -155,23 +155,74 @@ System > Network > Remote services has a switch for each service, next to where 
 | Web remote | 8080 | live picture, keys and touch, downloads, LXI identification, MCP, **the update page** |
 | SCPI | 5555 (TCP) | the SCPI commands |
 | VXI-11 | 111 (portmapper, TCP and UDP) and 9009 | SCPI through VISA (LXI instruments) |
+| HiSLIP | 4880 (TCP) | SCPI through VISA, `TCPIP::<name>.local::hislip0::INSTR`; **off by default** |
 | SSH | 22 | a root shell with the scope's own password or a trusted key (section 7); **SSH settings** next to it |
 | USB network | the rear USB port | a network link to the computer on the cable: the services above at the scope's address on it ([usb-device.md](usb-device.md)); **USB address** next to it |
 
 Every route of the web remote, with what it answers and its mark, is in [http.md](http.md).
 
-Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, and USB
-network is off until it has run on more units (ADR 0010). A service
+The replies of the remote services hold their memory in one account of oos-ui (`oos_system::replies`,
+[ADR 0107](adr/code/0107-the-remote-transports-share-one-reply-budget-per-link-and-in-all.md)): at most 64 MiB and
+320 KiB per client (a web connection, an SCPI connection, a VXI-11 connection with the links it made, a HiSLIP session
+with both its channels; the 320 KiB hold what a transport puts around the longest answer, up to HiSLIP's headers on
+messages of 4 KiB) and about 145 MiB for all clients together, apart from the memory of the acquisition
+([memory.md](memory.md)). A reply holds its room at its length, from when it is made until its last byte is written
+or its client is given up; the protocol's own small answers around it (an RPC reply header, a HiSLIP control message)
+take none, so a call that hands an answer out or clears it always runs. The web remote refuses a reply that does not
+fit now as busy (503), one larger than a client may hold at all as too large (409). SCPI, VXI-11 and HiSLIP wait
+instead: a program whose answer has no room now waits, as behind a `*OPC?`, and goes on once the clients that hold
+long replies have taken them; the programs that wait get the room oldest first. Its answers so far stay; a short
+answer (up to 64 KiB, such as `*ESR?`) is kept while it waits, a long one (a waveform, a picture) is made again then,
+from the state at that time, so no long answer is held outside the account (`ui/remote/src/room.rs`). What the client
+sends meanwhile waits behind it; a VXI-11 device_read finds nothing yet (error 15). A program that holds room for
+answers it has made and finds no room for the next one for 2 s (the time a client that takes no reply is given) gives
+up: it answers what it has, the short answer it kept included, and queues -363; so two programs that each hold part
+of the account and wait for the rest do not wait for each other for good. A program with several long answers behind
+a slow reader (`:WAVeform:DATA?` of two channels in one message) can therefore end so. One that holds no room (a
+single long answer) keeps nobody from room and waits as long as it takes: the replies ahead of it are written, or
+given up by their own limits. A program whose client closes its side while it waits is dropped with its room at
+once. An answer larger than a client
+may hold ends its program with -363 ([scpi.md](scpi.md#errors-and-compatibility-limits)). Every service has it from
+0.2.4 on.
+
+Each of these services takes at most 8 connections at once, and 6 of them from one client (an IPv4 address, an IPv6
+/64), so two places stay for the others. A HiSLIP session takes two of them, its synchronous and its asynchronous
+channel: that is 4 sessions, 3 from one client. The web remote answers one more with 503 ([http.md](http.md)); SCPI
+and VXI-11 close it at once; HiSLIP sends FatalError 4 ("maximum number of clients exceeded") and closes it. VXI-11
+keeps at most 16 links, 12 of one client: create_link answers more with error 9 ("out of resources"). Each refusal is
+logged in one log of the process (`net::log_refusal_of`), its line naming the service: at most one line a second per
+service and status, with the number left out since. Each service takes at most 32 new connections from its listener in
+one pass of the frame loop, the refused ones among them (`net::MAX_ACCEPTS`); a flood beyond that waits in the
+kernel's backlog for the next passes, so one pass stays short for the screen and the clients held.
+
+Web remote, SCPI and VXI-11 are on by default, SSH is off unless the image or the user switches it on, HiSLIP is off
+until it has run on a unit ([ADR 0102](adr/system/0102-hislip-on-the-scope-is-a-switch-of-its-own-off-by-default.md)),
+and USB network is off until it has run on more units (ADR 0010). A service
 switched off closes its port at once, with the connections on it. Switching off the web remote also takes away the
 update page: an update then comes from a USB stick. SSH is the only shell on the network: `rcS` starts it at power-on
-(`/bin/oos-ssh`, which reads `remote.ssh` from `/oos/system.conf`), and oos-ui starts or stops it when its switch
-changes. There is no telnet (ADR 0054): an image of this version starts no `telnetd`, nothing listens on port 23,
+(`/bin/oos-ssh`, which reads `remote.ssh` from the system settings, section 6), and oos-ui starts or stops it when its
+switch changes. There is no telnet (ADR 0054): an image of this version starts no `telnetd`, nothing listens on port 23,
 and the image's busybox has no `telnetd` (ADR 0078); a `remote.telnet` line that an earlier version wrote is read
 without a complaint and left out when the file is written again. The serial console (UART2) keeps its shell without a login.
 
 The last row: **Allowed**, the addresses that may reach the scope (`net.allow`, section 6), and **Firewall** beside it,
 which shows the state in force: `on`, `on: this network` (no list), `applying` while a change is being put in force,
 `failed: see the log` when the firewall or SSH could not follow it.
+
+HiSLIP (`remote.hislip`) is a switch of its own, independent of SCPI and VXI-11: switched on, the scope listens on
+TCP 4880, announces `_hislip._tcp` and names the `hislip0` resource in its LXI identification; switched off (the
+default, and every value but `on`, `true` or `1`, also over an image default of `on`), the port closes with its
+connections and sessions and both entries go. A port still held at the start (the oos-ui before, ending) is tried again
+once a second while the switch is on, as for the web remote and SCPI. The firewall has no port rule for it, as for the
+other services: a switch that is off is a closed port.
+A computer (`--serve`, or oos-ui without the scope) always serves HiSLIP, on 4880 or `--hislip-port`, and no VXI-11
+([ADR 0024](adr/system/0024-vxi11-on-the-scope-hislip-on-a-computer-own-discovery.md)); its Remote services page
+shows both rows as they listen there (HiSLIP with its port, or off while the port is held; VXI-11 off), and the two
+switches change nothing but say why. The switch is tested on the host; HiSLIP on a scope is not yet verified on
+hardware. When the synchronous connection finishes closing, the server releases its session and closes the paired
+asynchronous connection in the same pass. If the client closes only its write side, accepted replies drain in order
+before the synchronous connection closes. Closing the asynchronous connection first leaves the synchronous connection
+usable.
 
 ### 4.1 The scope by name: mDNS and DNS-SD
 
@@ -190,10 +241,14 @@ router from the next lease (the next start, or the next WLAN connection). Withou
 rcS uses `oos`. An SD card moved to another scope keeps its name: choose the one from model and serial in the picker.
 
 **What it answers.** oos-ui has its own responder (`ui/system/src/mdns.rs`, RFC 6762 and RFC 6763), in a thread of its
-own that sleeps in `poll` between packets; there is no avahi on the image. It listens on UDP port 5353 at 224.0.0.251
-and, with `net.ipv6 = on` (section 8), at ff02::fb, on every interface that is up, has an address and takes
+own that uses `poll` to wait for packets, timers, settings changes or shutdown while on, and blocks on the control
+channel while off. There is no avahi on the image. It listens on UDP port 5353 at 224.0.0.251 and, with
+`net.ipv6 = on` (section 8), at ff02::fb, on every interface that is up, has an address and takes
 multicast (eth0, wlan0), and looks at the interfaces every 2 s: a cable plugged in later, DHCP after the link-local
-address, a WLAN stick.
+address, a WLAN stick. With each packet it reads the interface it came in on and whether it was sent to the group or
+to the scope itself: on Linux (the scope) and macOS from one IP_PKTINFO message, on FreeBSD, DragonFly, OpenBSD and
+NetBSD (oos-ui on such a computer) from IP_RECVDSTADDR and IP_RECVIF, which those systems send instead
+(`ui/system/src/mdns/net.rs`).
 
 | name | type | data |
 |---|---|---|
@@ -242,13 +297,18 @@ over IPv4 as well. With mDNS the web remote is at `http://<name>.local:8080` (th
 rebinding guard takes `.local` host names); the unit's name is `dho924s-<last six digits of the serial>`.
 
 **Verified on the host only** (macOS): the packets, compression, probing, conflicts, the answers (unit tests), and the
-responder on en0 with mDNSResponder (`dns-sd -G` and `-B` found the test name and its services). **Not verified on
-hardware:** the responder on the scope, the host name in the DHCP request.
+responder on en0 with mDNSResponder (`dns-sd -G` and `-B` found the test name and its services), and both forms of
+reading a packet's interface and destination against the macOS kernel, which sends both (unit tests in
+`mdns/net.rs`). FreeBSD and NetBSD: built only (`cargo check`), not run. **Not verified on hardware:** the responder
+on the scope, the host name in the DHCP request.
 
 ## 5. `/oos/system.conf`
 
 `key = value` lines, written by oos-ui when a setting changes (one step, then a sync: the scope is switched off at the
-mains). Without `/oos` the file is `/tmp/oos-system.conf` and is lost at power-off. A value that does not parse keeps
+mains). Without `/oos` (no data partition, or one `oos-mount-data` left unmounted because `e2fsck` failed, e.g. after
+a power cut during a write) the file is `/tmp/oos-system.conf` and is lost at power-off; the scripts of the image read
+that file then (`oos-conf`, section 6), so SSH and the firewall follow what is set on the screen. A start without
+`/oos` begins with the image defaults: `/tmp` is empty at power-on. A value that does not parse keeps
 its default and is named in `/tmp/oos-ui.log`; lines of other keys stay in the file. In the lists `features.off` and
 `decoders.off` a word that starts with `#` is no id: it is left out and named in the log, the other words stand
 (written out after its space it would start a comment).
@@ -266,6 +326,7 @@ net.show_addr = off           # System > Network > Show address: the LAN and WLA
 remote.web = on
 remote.scpi = on
 remote.vxi11 = on
+remote.hislip = off           # HiSLIP on TCP 4880 (section 4); off by default
 remote.ssh = off
 ssh.password = on
 remote.mdns = on              # mDNS and DNS-SD (4.1)
@@ -278,14 +339,18 @@ usb.net = off                 # the rear USB port as a network link (usb-device.
 
 Three keys of the system settings that rcS reads before the network comes up (`oos-conf`). Each one is looked up in
 `/etc/oos/system.conf` first (the defaults of an image built for one unit: `OOS_UNIT`, docs/models.md 4.2), then in
-`/oos/system.conf`; the last line wins, also one with an empty value. oos-ui keeps these lines when it writes the file.
+the file oos-ui writes: `/oos/system.conf` when the data partition is mounted (`/oos/setups` is a directory, the test
+of the scripts and of oos-ui), else the settings in RAM, `/tmp/oos-system.conf` (section 5). The last line wins, also
+one with an empty value. oos-ui keeps these lines when it writes the file. Every script of the image reads the system
+settings through `oos-conf`; the update reads `update.releases_only` by the same rule, but keeps `/oos/system.conf`
+without the data partition too, so that the switch fails closed ([update.md](update.md#release-statement)).
 Without `/etc/oos/system.conf` and without the keys everything is as before. The same image default applies to the keys
 of section 5 (oos-ui and rcS read it first), so a unit image can ship `remote.ssh = on`: SSH at power-on without a
 setting on the scope.
 
 | Key | Default | What |
 |---|---|---|
-| `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI and VXI-11 only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
+| `net.allow` | (none): this network only | address prefixes, `192.0.2.0/24 fd00::/8`, and the word `onlink6` for the IPv6 prefixes on the link (section 8). Firewall: inbound only from them; oos-ui: `POST /update`, `/mcp`, SCPI, VXI-11 and HiSLIP only from them. Without a list the firewall lets in link-local and the IPv4 and IPv6 prefixes on the link; `0.0.0.0/0 ::/0` lets in every address |
 | `net.ipv6` | `off` | `on`: stable IPv6 addresses, the services and mDNS on IPv6 too; any other value: no IPv6 on any interface but `lo` (section 8) |
 | `eth.mac` | `cid` | `cid`: from the card's CID as before; `vendor`: the LAN MAC in vendor.bin, as the stock system uses it; or an address `02:00:00:00:00:01` |
 
@@ -323,7 +388,7 @@ The link-local fallback address (169.254.x.y) is reachable without a list; with 
 **oos-ui** reads `net.allow` at the start; its servers share that list with Allowed, which sets it after a change
 (`netacl::Shared`). They apply it a second time per connection: `POST /update` and `/mcp` answer 403 to others as soon
 as the request head is in (the body is not read; each request is checked, so a change counts from the next one), SCPI,
-VXI-11 and HiSLIP (on a computer) close the connection. After a change they also close the connections they hold from
+VXI-11 and HiSLIP close the connection. After a change they also close the connections they hold from
 an address the new list leaves out. The page, the live picture, `/cmd`, the downloads and `POST /waveform` (a
 reference upload, nothing written to storage) stay open to the firewall's prefixes. Loopback is always allowed, and so
 is the computer on the USB cable. Without a list oos-ui's own check admits this network only, as the firewall, so the
@@ -365,7 +430,8 @@ network loaded, `onlink4` and `onlink6` holding exactly the unit's networks, on-
 ones not, the web remote and SCPI answering from the LAN, `watch` following a route added and removed, and the
 unit's explicit list giving the ruleset it gave before. Not verified on hardware otherwise. Verified on the host:
 the ruleset loads into a Linux kernel with the
-static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the address lists of oos-ui and its check
+static `nft` (arm64 container), `oos-conf` and `oos-mac` under busybox, the files `oos-conf` reads with and without
+the data partition (`tools/tests/test_oos_conf.py`), the address lists of oos-ui and its check
 without a list against a list of interfaces given by the test (`netacl` tests),
 the Allowed row: shown, refused, written and read back (`ui::remote::tests`, `sysconf::tests`); a change followed by
 the web server and SCPI without a restart, an SCPI connection from outside the new list closed (`http::tests`,
@@ -384,6 +450,8 @@ zlib, installed as `/bin/sftp-server`, the path Dropbear is built with). Version
 after the firewall, in the background, and oos-ui restarts or stops it when a setting changes. Log: `/tmp/oos-ssh.log`.
 
 **When it listens.** Only with `remote.ssh = on`, a non-empty `net.allow` (section 6) and the firewall table loaded.
+The keys are read through `oos-conf` (section 6): without the data partition from the settings in RAM, so the switch
+and Allowed set on the screen count there too, until power-off (verified on the host only, not yet on hardware).
 Without `net.allow`, or when `nft` refused the ruleset, port 22 stays closed (state `off: needs net.allow`,
 `off: firewall not loaded`), so SSH never opens to a network that was not named. Remote services > Allowed sets the
 list (section 6) and SSH follows it at once when its switch is on: a list set starts the listener after the firewall
@@ -509,7 +577,7 @@ its place before new ones are taken. There is no
 DHCPv6 and no static IPv6 address: a network that hands out addresses only by DHCPv6 leaves the scope with its
 link-local address.
 
-**Services.** The web remote (8080), SCPI (5555) and VXI-11 (111, 9009) listen on `[::]`, which takes IPv4 too
+**Services.** The web remote (8080), SCPI (5555), VXI-11 (111, 9009) and HiSLIP (4880, when on) listen on `[::]`, which takes IPv4 too
 (`net6.rs`; an IPv4 peer appears as `::ffff:a.b.c.d`, which `net.allow` maps back). Dropbear (22) listens on both
 too (`oos-ssh`). mDNS publishes an AAAA record for each IPv6 address of the interface asked on, link-local included, and
 answers questions over IPv6. Without `net.ipv6 = on` it has no IPv6 socket and no AAAA record. The web

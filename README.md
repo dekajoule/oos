@@ -33,8 +33,10 @@ OOS builds on the work of these projects. Thank you to everyone behind them:
 - **[wpa_supplicant](https://w1.fi/wpa_supplicant/)** by Jouni Malinen and contributors, for WLAN.
 - **[linux-firmware](https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git)** and Realtek, for the
   firmware of the WLAN stick.
-- **[Rust](https://www.rust-lang.org)** and the **[libc](https://github.com/rust-lang/libc)** crate, the only dependency
-  of the OOS code on the scope.
+- **[Rust](https://www.rust-lang.org)** and the **[libc](https://github.com/rust-lang/libc)** crate; for the update's
+  signature check and unpacking **[ed25519-dalek](https://github.com/dalek-cryptography/curve25519-dalek)**,
+  **[sha2](https://github.com/RustCrypto/hashes)** and **[miniz_oxide](https://github.com/Frommi/miniz_oxide)**
+  ([tools/crates.txt](tools/crates.txt)).
 - **[Roboto](https://github.com/googlefonts/roboto-classic)**, the typeface of the screen.
 
 Sources and licences of the kernel parts are listed in [kernel/README.md](kernel/README.md).
@@ -80,7 +82,7 @@ Installing OOS means that you accept in particular the following risks:
   the mains and all probes before you open it, and close it again before you connect mains. Only open it if you know
   how to do this safely.
 - **Network security.** Apart from SSH (password or key, [docs/network.md](docs/network.md) 7), the only shell on the
-  network, OOS has no authentication: SCPI, VXI-11, HiSLIP (on a computer), the web remote and MCP are open to everyone
+  network, OOS has no authentication: SCPI, VXI-11, HiSLIP (on the scope when switched on), the web remote and MCP are open to everyone
   who can reach the scope. The community signing key is public, so anyone on the network can also install an update.
   This holds for WLAN as well. **Connect the scope to a trusted bench network only, never directly to the internet.**
 - **Experimental settings.** System > Overclock (with `adc.overclock = on`) and `/oos/limits.conf` can change the sample
@@ -253,9 +255,9 @@ OOS is free software under the GNU General Public License, version 2 or (at your
 Third-party parts keep their own licences. [THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md) lists every one of
 them with its version, its licence, where its licence text is and which source files go with a release: the Linux
 kernel and the XDMA driver, BusyBox, glibc and GCC's runtime, Mesa, libdrm and zlib (the GPU helper,
-[gpu/README.md](gpu/README.md)), e2fsck, kexec, wpa_supplicant with libnl, nftables with libmnl and libnftnl, Dropbear,
-OpenSSH's `sftp-server`, musl, the Rust standard library, the Roboto font, the wireless regulatory database and the
-RTL8188EU firmware. An image built from this tree carries the licence texts and that list under `/etc/licenses`.
+[gpu/README.md](gpu/README.md)), e2fsck and mke2fs, kexec, wpa_supplicant with libnl, nftables with libmnl and libnftnl,
+Dropbear, OpenSSH's `sftp-server`, musl, the Rust standard library, the Roboto font, the wireless regulatory database
+and the RTL8188EU firmware. An image built from this tree carries the licence texts and that list under `/etc/licenses`.
 
 Every release carries the source archives of the binaries in its image next to the image. If you pass on an OOS
 image, the GPL requires you to provide the corresponding source as well: pass those archives and this tree at the

@@ -1,0 +1,17 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Match kexec::receive: one install word and distinct known flags.
+awk -F '[[:space:]]+' '
+	{
+		for (i = 1; i <= NF; i++) {
+			if ($i !~ /^oos\.kexec=/) continue
+			words++
+			n = split($i, parts, ",")
+			if (parts[1] != "oos.kexec=install") bad = 1
+			for (j = 2; j <= n; j++)
+				if (parts[j] !~ /^(downgrade|force|staged)$/ || seen[parts[j]]++) bad = 1
+		}
+	}
+	END { exit !(words == 1 && !bad) }
+' "${OOS_PROC:-/proc}/cmdline"

@@ -27,14 +27,19 @@ The keys on 2026-11-15, as read by the code (`crate::sysconf::flag` and `setting
 | `acq.pipeline = frames` | the Standard draw path, the way back (ADR 0029) | Batch on by default since it was verified on the unit 2026-11-16 (until then `acq.pipeline = batch`, off by default) |
 | `acq.prearm = off` | no arming of the next batch before the current one is decoded | arming ahead on by default since it was verified on the unit 2026-11-27 (the whole device test with it on, no failed disarm; until then `acq.prearm = on`, off by default) |
 | `acq.compress = on` | min/max pairs from the FPGA instead of every sample, 1 us/div and slower | off by default |
+| `acq.play_window = on` | a compressed batch plays only the screen and its margins around the trigger point (`docs/protocols/record-play.md` 3.4) | off by default; not yet verified on hardware (added 2026-12-08) |
+| `acq.read_lead = on` | the read-out of a long batch starts after frames 0 and 1, which are left out unseen anyway (`docs/protocols/acquisition-start.md`, "Frames 0 and 1 of a batch") | off by default; a play of several frames from a frame other than 0 in a live batch is not yet verified on hardware (added 2026-12-10) |
+| `acq.flow = on` | where the lock is on and the read bounds a batch (not the workers' grant, not its plan), batches read back to back, each armed right after the read before (the live compression's too), aimed at the step their own read makes (ADR 0121) | off by default (added 2026-12-11) |
+| `acq.frame0 = drop` | the way back from the default: frames 0 and 1 of every long batch left out unseen, also once the settings stand, where by default they are checked in batches of up to 128 frames (`acq.frame0 = steady`: in every batch; `docs/protocols/acquisition-start.md`, "Frames 0 and 1 of a batch") | the checks once the settings stand are on by default since they were verified on the unit 2026-12-10 (ADR 0118; added 2026-12-10 as `acq.frame0 = steady`, off by default) |
 | `acq.interp = fast` | the fast interpolation of sparse frames | off by default |
 | `perf.place = on` | the threads and the DMA interrupts on fixed cores | off by default |
-| `analysis.background = on` | the live spectrum measured on a background thread | off by default |
+| `analysis.background = on` | the live spectrum and the live power rows measured on a background thread | off by default (the power rows added 2026-12-10) |
 | `perf.fifo = off` | the acquisition thread at normal priority instead of `SCHED_FIFO` 1 | on by default since it was verified on the unit 2026-11-25 (one thread at FIFO, the hw thread) |
 | `perf.clocks = off` | no A72 and GPU clock floors while the acquisition runs | on by default since it was verified on the unit 2026-11-25 (1416 MHz and 600 MHz in RUN, back at STOP, 39 °C) |
 | `trig.serial_hw = on` | the UART protocol trigger in the FPGA's receiver | off by default |
-| `autoset.levels = unit` | auto set-up levels from the FPGA's measurement unit | off by default; failed on the unit 2026-11-15 |
+| `autoset.levels = unit` | auto set-up levels from the FPGA's measurement unit | off by default; failed on the unit 2026-11-15; ignored since 2026-12-06 (every auto set-up uses the records, a stored `unit` is noted once in the log), removed after a same-input comparison on a unit |
 | `adc.overclock = on` | System > Overclock: an ADC clock above 1.25 GHz from the next start | off by default; every step boots, but records at the full rate lose samples (unit 2026-11-16; added 2026-11-17) |
+| `xdma.msi = on` | DMA completion by MSI instead of polling in a cold start of `oos-fpgad` (`docs/protocols/fpga-boot.md`) | off by default; verified on a DHO804 only, the DHO924S cold-start check is pending (added 2026-12-08) |
 | `pacing.clock = timer` | the frame loop on its 30 Hz timer instead of every third vblank of the panel (`ui/src/pacing.rs`) | flip on by default since it was verified on the unit 2026-11-25 (panel 97.4 Hz, 32.5 pictures/s, no fallback); `timer` is the way back |
 | `trig.hw_status = off` | trigger status read from the FPGA | on by default since it was verified on the unit 2026-11-13 |
 | `meas.deep_raw = off` | mean-type measurements from raw deep reads | on by default since it was verified on the unit 2026-11-15 |

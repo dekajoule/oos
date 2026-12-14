@@ -45,7 +45,8 @@ DHO924S" below).
   frames,n`, then `sw_drops,acquired,used,records`. `off,enabled,active,...` without a hardware reading.
 
 The value and column mapping is `mask::Map`, shared with the mask test; sweep it with the mask first
-(`hwmask.md` "Sweep of the mapping"). `:SYSTem:DEBug:MASK:MAP` changes it for both.
+(`hwmask.md` "Sweep of the mapping"). `:SYSTem:DEBug:MASK:MAP` changes it for both. Its `skew` moves only the mask
+table; the zone table keeps the trigger at `pre`.
 
 ## Rate
 
@@ -88,8 +89,8 @@ At 200 µs/div with 100k and Auto depth the unit stopped the acquisition: every 
 (0x4080 bit30 not set)". The acquisition thread now counts arms that find no acquisition while the mask or zone unit
 runs. After two in a row it drops the unit for the current settings (time base, depth, channel set, `mask.map`) and
 publishes the reason in `Shared::unit_blocked`. The UI then runs the software test and filter and shows a toast once.
-`:SYSTem:DEBug:MASK?` reports `blocked=1`. Changing any of those settings tries the hardware again. The cause of the
-stall is open.
+`:SYSTem:DEBug:MASK?` reports `blocked=1`. Changing any of those settings tries the hardware again, and a first block
+lapses after 5 s for one more try (`hwmask.md` "Stall guard"). The cause of the stall is open.
 
 ## On-unit procedure
 

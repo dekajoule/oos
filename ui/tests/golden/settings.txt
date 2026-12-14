@@ -52,6 +52,18 @@ scpi :ACQuire:MDEPth "7" -> query: 5.000000E+05; errors: -224,"Illegal parameter
 scpi :ACQuire:MDEPth "AUTO" -> query: 5.000000E+05; errors: none
 scpi :ACQuire:MDEPth "x" -> query: 5.000000E+05; errors: -224,"Illegal parameter value" x
 scpi :ACQuire:MDEPth default -> query: 5.000000E+05; errors: none
+scpi :ACQuire:MDEPth:AUTO "" -> query: EXT; errors: -224,"Illegal parameter value"
+scpi :ACQuire:MDEPth:AUTO "-1" -> query: EXT; errors: -224,"Illegal parameter value" -1
+scpi :ACQuire:MDEPth:AUTO "1M" -> query: EXT; errors: -224,"Illegal parameter value" 1M
+scpi :ACQuire:MDEPth:AUTO "1e9" -> query: EXT; errors: -224,"Illegal parameter value" 1e9
+scpi :ACQuire:MDEPth:AUTO "AUTO" -> query: EXT; errors: -224,"Illegal parameter value" AUTO
+scpi :ACQuire:MDEPth:AUTO "EXT" -> query: EXT; errors: none
+scpi :ACQuire:MDEPth:AUTO "EXTended" -> query: EXT; errors: none
+scpi :ACQuire:MDEPth:AUTO "SCR" -> query: SCR; errors: none
+scpi :ACQuire:MDEPth:AUTO "SCReen" -> query: SCR; errors: none
+scpi :ACQuire:MDEPth:AUTO "screen" -> query: SCR; errors: none
+scpi :ACQuire:MDEPth:AUTO "x" -> query: EXT; errors: -224,"Illegal parameter value" x
+scpi :ACQuire:MDEPth:AUTO default -> query: EXT; errors: none
 scpi :ACQuire:SEGMents "" -> query: 0; errors: -224,"Illegal parameter value"
 scpi :ACQuire:SEGMents "-1" -> query: 0; errors: -224,"Illegal parameter value" -1
 scpi :ACQuire:SEGMents "0" -> query: 0; errors: none
@@ -824,13 +836,13 @@ scpi :DISPlay:RULers "ON" -> query: 1; errors: none
 scpi :DISPlay:RULers "on" -> query: 1; errors: none
 scpi :DISPlay:RULers "x" -> query: 1; errors: -224,"Illegal parameter value" x
 scpi :DISPlay:RULers default -> query: 1; errors: none
-scpi :DISPlay:TYPE "" -> query: DOTS; errors: -224,"Illegal parameter value"
-scpi :DISPlay:TYPE "-1" -> query: DOTS; errors: -224,"Illegal parameter value" -1
-scpi :DISPlay:TYPE "1e9" -> query: DOTS; errors: -224,"Illegal parameter value" 1e9
+scpi :DISPlay:TYPE "" -> query: AUTO; errors: -224,"Illegal parameter value"
+scpi :DISPlay:TYPE "-1" -> query: AUTO; errors: -224,"Illegal parameter value" -1
+scpi :DISPlay:TYPE "1e9" -> query: AUTO; errors: -224,"Illegal parameter value" 1e9
 scpi :DISPlay:TYPE "DOTS" -> query: DOTS; errors: none
 scpi :DISPlay:TYPE "VECTors" -> query: VECT; errors: none
-scpi :DISPlay:TYPE "x" -> query: DOTS; errors: -224,"Illegal parameter value" x
-scpi :DISPlay:TYPE default -> query: DOTS; errors: none
+scpi :DISPlay:TYPE "x" -> query: AUTO; errors: -224,"Illegal parameter value" x
+scpi :DISPlay:TYPE default -> query: AUTO; errors: none
 scpi :DISPlay:VIEW "" -> query: 1; errors: -224,"Illegal parameter value"
 scpi :DISPlay:VIEW "-1" -> query: 1; errors: -224,"Illegal parameter value" -1
 scpi :DISPlay:VIEW "0" -> query: 1; errors: -224,"Illegal parameter value" 0
@@ -1067,6 +1079,14 @@ scpi :MATH1:FFT:SOURce "CHAN2" -> query: CHAN2; errors: none
 scpi :MATH1:FFT:SOURce "R1" -> query: CHAN1; errors: -230,"Math reference source is empty"
 scpi :MATH1:FFT:SOURce "x" -> query: CHAN1; errors: -224,"Illegal parameter value" x
 scpi :MATH1:FFT:SOURce default -> query: CHAN1; errors: none
+scpi :MATH1:FFT:UNIT "" -> query: DB; errors: -224,"Illegal parameter value"
+scpi :MATH1:FFT:UNIT "-1" -> query: DB; errors: -224,"Illegal parameter value" -1
+scpi :MATH1:FFT:UNIT "1e9" -> query: DB; errors: -224,"Illegal parameter value" 1e9
+scpi :MATH1:FFT:UNIT "DB" -> query: DB; errors: none
+scpi :MATH1:FFT:UNIT "VRMS" -> query: VRMS; errors: none
+scpi :MATH1:FFT:UNIT "dbv" -> query: DB; errors: -224,"Illegal parameter value" dbv
+scpi :MATH1:FFT:UNIT "x" -> query: DB; errors: -224,"Illegal parameter value" x
+scpi :MATH1:FFT:UNIT default -> query: DB; errors: none
 scpi :MATH1:FFT:WINDow "" -> query: HANN; errors: -224,"Illegal parameter value"
 scpi :MATH1:FFT:WINDow "-1" -> query: HANN; errors: -224,"Illegal parameter value" -1
 scpi :MATH1:FFT:WINDow "1e9" -> query: HANN; errors: -224,"Illegal parameter value" 1e9
@@ -1884,6 +1904,15 @@ setup active "3" -> 3
 setup active "4" -> 0; error: line 2: active: 4 out of range (< 4)
 setup active "x" -> 0; error: line 2: active: not an index: x
 setup active default -> 0
+setup auto_depth "" -> Extended; error: "line 2: auto_depth: unknown value: "
+setup auto_depth "-1" -> Extended; error: line 2: auto_depth: unknown value: -1
+setup auto_depth "1e9" -> Extended; error: line 2: auto_depth: unknown value: 1e9
+setup auto_depth "Extended" -> Extended
+setup auto_depth "Full" -> Extended; error: line 2: auto_depth: unknown value: Full
+setup auto_depth "Screen" -> Screen
+setup auto_depth "screen" -> Extended; error: line 2: auto_depth: unknown value: screen
+setup auto_depth "x" -> Extended; error: line 2: auto_depth: unknown value: x
+setup auto_depth default -> Extended
 setup auto_nrej "" -> false; error: "line 2: auto_nrej: not a boolean: "
 setup auto_nrej "-1" -> false; error: line 2: auto_nrej: not a boolean: -1
 setup auto_nrej "0" -> false
@@ -3523,21 +3552,21 @@ setup deskew_ref11 "1e-9" -> (absent); error: line 2: deskew_ref11: invalid desk
 setup deskew_ref11 "1e9" -> (absent); error: line 2: deskew_ref11: invalid deskew source
 setup deskew_ref11 "x" -> (absent); error: line 2: deskew_ref11: invalid deskew source
 setup deskew_ref11 default -> (absent)
-setup dots "" -> true; error: "line 2: dots: not a boolean: "
-setup dots "-1" -> true; error: line 2: dots: not a boolean: -1
+setup dots "" -> auto; error: "line 2: dots: not a boolean: "
+setup dots "-1" -> auto; error: line 2: dots: not a boolean: -1
 setup dots "0" -> false
 setup dots "1" -> true
-setup dots "1e9" -> true; error: line 2: dots: not a boolean: 1e9
+setup dots "1e9" -> auto; error: line 2: dots: not a boolean: 1e9
 setup dots "AUTO" -> auto
-setup dots "TRUE" -> true; error: line 2: dots: not a boolean: TRUE
+setup dots "TRUE" -> auto; error: line 2: dots: not a boolean: TRUE
 setup dots "auto" -> auto
 setup dots "false" -> false
 setup dots "off" -> false
 setup dots "on" -> true
 setup dots "true" -> true
-setup dots "x" -> true; error: line 2: dots: not a boolean: x
-setup dots "yes" -> true; error: line 2: dots: not a boolean: yes
-setup dots default -> true
+setup dots "x" -> auto; error: line 2: dots: not a boolean: x
+setup dots "yes" -> auto; error: line 2: dots: not a boolean: yes
+setup dots default -> auto
 setup dpt "" -> 1 2 3 Off 4 10 Both; error: line 2: dpt: dpt: want 7 values
 setup dpt "-1 2 3 Off 4 10 Both" -> 1 2 3 Off 4 10 Both; error: line 2: dpt: not a source: -1
 setup dpt "-1" -> 1 2 3 Off 4 10 Both; error: line 2: dpt: dpt: want 7 values
@@ -3682,6 +3711,14 @@ setup fft_span "NaN" -> 0
 setup fft_span "inf" -> 625000000; also: fft_center = 312500000
 setup fft_span "x" -> 0; error: line 2: fft_span: invalid float literal
 setup fft_span default -> 0
+setup fft_unit "" -> dBV; error: "line 2: fft_unit: unknown value: "
+setup fft_unit "-1" -> dBV; error: line 2: fft_unit: unknown value: -1
+setup fft_unit "1e9" -> dBV; error: line 2: fft_unit: unknown value: 1e9
+setup fft_unit "Vrms" -> Vrms
+setup fft_unit "dBV" -> dBV
+setup fft_unit "dbv" -> dBV; error: line 2: fft_unit: unknown value: dbv
+setup fft_unit "x" -> dBV; error: line 2: fft_unit: unknown value: x
+setup fft_unit default -> dBV
 setup fft_win "" -> Hann; error: "line 2: fft_win: unknown value: "
 setup fft_win "-1" -> Hann; error: line 2: fft_win: unknown value: -1
 setup fft_win "1e9" -> Hann; error: line 2: fft_win: unknown value: 1e9
@@ -4139,6 +4176,13 @@ setup m2.span "NaN" -> 0
 setup m2.span "inf" -> 625000000; also: m2.center = 312500000
 setup m2.span "x" -> 0; error: line 2: m2.span: invalid float literal
 setup m2.span default -> 0
+setup m2.unit "" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit "-1" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit "1e9" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit "Vrms" -> Vrms
+setup m2.unit "dBV" -> dBV
+setup m2.unit "x" -> dBV; error: line 2: m2.unit: unit: dBV or Vrms
+setup m2.unit default -> dBV
 setup m2.win "" -> Hann; error: "line 2: m2.win: unknown value: "
 setup m2.win "-1" -> Hann; error: line 2: m2.win: unknown value: -1
 setup m2.win "1e9" -> Hann; error: line 2: m2.win: unknown value: 1e9
@@ -4424,12 +4468,12 @@ setup math_scale "57" -> 3; error: line 2: math_scale: 57 out of range (< 57)
 setup math_scale "x" -> 3; error: line 2: math_scale: not an index: x
 setup math_scale default -> 3
 setup math_sel "" -> 0; error: "line 2: math_sel: not an index: "
-setup math_sel "+1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.win (absent)
+setup math_sel "+1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.unit = dBV, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.unit (absent), m2.win (absent)
 setup math_sel "-1" -> 0; error: line 2: math_sel: not an index: -1
 setup math_sel "0" -> 0
-setup math_sel "1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.win (absent)
+setup math_sel "1" -> 1; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.unit = dBV, m1.lin = 1 0, m2.a (absent), m2.b (absent), m2.bw (absent), m2.center (absent), m2.fc (absent), m2.lin (absent), m2.offset (absent), m2.op (absent), m2.scale (absent), m2.span (absent), m2.unit (absent), m2.win (absent)
 setup math_sel "1e9" -> 0; error: line 2: math_sel: not an index: 1e9
-setup math_sel "7" -> 7; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.lin = 1 0, m8.a (absent), m8.b (absent), m8.bw (absent), m8.center (absent), m8.fc (absent), m8.lin (absent), m8.offset (absent), m8.op (absent), m8.scale (absent), m8.span (absent), m8.win (absent)
+setup math_sel "7" -> 7; also: m1.op = Off, m1.a = 0, m1.b = 1, m1.scale = 3, m1.fc = 10000, m1.bw = 2000, m1.offset = 0, m1.win = Hann, m1.center = 0, m1.span = 0, m1.unit = dBV, m1.lin = 1 0, m8.a (absent), m8.b (absent), m8.bw (absent), m8.center (absent), m8.fc (absent), m8.lin (absent), m8.offset (absent), m8.op (absent), m8.scale (absent), m8.span (absent), m8.unit (absent), m8.win (absent)
 setup math_sel "8" -> 0; error: line 2: math_sel: 8 out of range (< 8)
 setup math_sel "x" -> 0; error: line 2: math_sel: not an index: x
 setup math_sel default -> 0

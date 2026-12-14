@@ -39,6 +39,8 @@ AREAS = {
     "trigger": (r"^normal_and_single", r"^edge_trigger", r"^trigger_types", r"^runt_trigger$", r"^holdoff",
                 r"^either_slope", r"^invert_and_the_trigger$", r"^protocol_trigger", r"^hidden_trigger",
                 r"^delay_trigger", r"^single_takes", r"^la_trigger", r"^la_pattern", r"^rf_trigger"),
+    # the FPGA's mask unit against the software mask test (it skips itself where `mask.hw` is off)
+    "mask": (r"^hardware_mask_",),
     "roll": (r"^roll_", r"^time_axis_at_every", r"^la_has_no_gaps", r"^la_in_scan_mode$", r"^la_time_axis"),
     "generator": (r"^generator_", r"^bode_of_the_cable$", r"^uart_from_the_generator"),
     "la": (r"^la_",),
@@ -64,7 +66,7 @@ RULES = (
     (r"^(boot|kernel|rootfs|hal/src/update)/|Cargo\.(toml|lock)$|^rustfmt\.toml$", ALL),
     (r"^hal/src/dho/roll", ("roll", "acq", "registers")),
     (r"^hal/src/dho/la", ("la", "registers")),
-    (r"^hal/src/dho/(tpu|trig|mask|zone|auxout)", ("trigger", "registers")),
+    (r"^hal/src/dho/(tpu|trig|mask|zone|auxout)", ("trigger", "mask", "registers")),
     (r"^hal/src/dho/(afe|adc|cal|levels|lmx|pll|relay|vga|offset)", ("frontend", "acq", "deep", "registers")),
     (r"^hal/src/dho/(afg|gen)", ("generator", "registers")),
     (r"^hal/src/dho/boot/", ALL),
@@ -72,13 +74,14 @@ RULES = (
     (r"^hal/", ("acq", "deep", "registers")),
     (r"^fpgad/", ("registers",)),
     # the board runs every acquisition: what it sets up and what it reads back
-    (r"^ui/src/board/", ("acq", "deep", "roll", "trigger", "frontend", "registers")),
+    (r"^ui/src/board/", ("acq", "deep", "roll", "trigger", "frontend", "mask", "registers")),
     # the measurement code: nearly every test of a1 reads its answer through a measurement (#118 was found by the
     # time axis test, through FREQ)
     (r"^dsp/src/measure\.rs$|^ui/src/ui/analysis/\w+\.rs$"
      r"|^ui/src/(framestats|ui/(analysis|measure_own|measure_pairs|records|acquire|tools|facts))\.rs$",
      ("measure", "acq", "deep", "roll", "frontend", "generator", "trigger")),
     (r"^ui/src/deepmeas\.rs$", ("deep", "acq", "measure")),
+    (r"^ui/src/(ui/hwmask|scpi/mask)\.rs$|^dsp/src/mask\.rs$", ("mask", "screen", "remote")),
     (r"^ui/src/(scpi|vxi|hislip|http|mcp|net|mdns|announce|ssh|web)", ("remote",)),
     (r"^ui/src/(store|compress|logger)", ("store",)),
     (r"^ui/src/(measures|meas)", ("measure",)),

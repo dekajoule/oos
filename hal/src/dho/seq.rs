@@ -15,18 +15,18 @@ mod frame;
 mod samples;
 mod settings;
 pub use exec::{
-    acquire_batch, acquire_batch_idle, acquire_batch_on, acquire_batch_until, acquire_la, disarm, execute_bus,
-    execute_bus_on, execute_bus_until, execute_on, prearm, raw_settings, read_raw_again, DMA_TIMEOUT, NEW_SETTINGS,
+    acquire_batch, acquire_batch_idle, acquire_batch_on, acquire_batch_planned, acquire_batch_until, acquire_la,
+    disarm, execute_bus, execute_bus_on, execute_bus_until, execute_on, prearm, raw_settings, read_raw_again, Fill,
+    DMA_TIMEOUT, NEW_SETTINGS,
 };
 #[cfg(target_os = "linux")]
 pub use exec::{execute, execute_into_until, execute_until};
 pub use frame::{
-    compress_k, compress_word, compressed_len, frame_bytes, frame_stride, frames, read_len, record_frames, unpad,
-    unpad_in, window, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS,
+    compress_k, compress_word, compressed_len, crop_ok, frame_bytes, frame_stride, frames, read_len, record_frames,
+    unpad, unpad_in, unread_lead, window, CropRefused, COMPRESS_K_MAX, STAMP_BYTES, STAMP_WORDS, UNREAD_LEAD,
+    UNREAD_OVER,
 };
-pub use samples::{
-    code_map, decode_volts, decode_volts_into, deinterleave, lane_volts_into, volt, volt_code, volts, CodeMap,
-};
+pub use samples::{code_map, decode_volts, decode_volts_into, deinterleave, volt, volts, CodeMap};
 pub use settings::{Chan, Couple, HwMask, HwZone, Segments, Settings, Trig, HOLDOFF_MIN};
 
 #[derive(Clone, Debug)]
@@ -47,6 +47,13 @@ pub enum Step {
     Read {
         frames: usize,
         frame: usize,
+    },
+    /// `frames` frames of `frame` bytes each, `stride` bytes apart in the stream: the smallest raw play sends more than
+    /// the window holds (record-play.md 7.1); the read takes it all and keeps the first `frame` bytes of each
+    ReadPadded {
+        frames: usize,
+        frame: usize,
+        stride: usize,
     },
     Sleep {
         us: u32,
@@ -78,16 +85,40 @@ pub struct State {
     /// qualification (None = off)
     pub zone_tabs: [Option<Vec<zone::Column>>; 2],
     pub zone_run: Option<(u32, u32, u32, u64)>,
+    /// `Clock::now_us` when `prearm` finished arming the next batch; taken by the `acquire_batch` that reads it, so its
+    /// first-trigger wait can poll finely around the earliest completion (cleared by `disarm`)
+    pub armed_at_us: Option<u64>,
+}
+
+/// The centred record of `s` before delay, LA and hardware average: at the rate of `Settings::sample_rate` when it
+/// has one (`hz::at_rate`), else at the rate the time base and the depth choose (`hz::prep`).
+pub fn record_geometry(s: &Settings) -> Result<hz::Params, String> {
+    horizontal(s, 0)
+}
+
+fn horizontal(s: &Settings, offset_fs: i128) -> Result<hz::Params, String> {
+    match s.sample_rate {
+        Some(rate) => hz::at_rate(s.mask, rate.get(), s.depth, offset_fs)
+            .ok_or_else(|| format!("no record of {} points at {rate} Sa/s", s.depth)),
+        None => Ok(hz::prep(s.mask, tdiv_fs(s.tdiv), s.depth, offset_fs)),
+    }
+}
+
+/// The record of `s` as `State::configure` places it, before LA and hardware average: `record_geometry` moved by the
+/// delay, held to half the record (its trigger point `pre` moves with it). With the LA on the record stays centred: its
+/// rate rule comes after this one and is not worked out for it.
+pub fn placed_geometry(s: &Settings) -> Result<hz::Params, String> {
+    let p = horizontal(s, 0)?;
+    if s.delay == 0.0 || s.la.is_some() {
+        return Ok(p);
+    }
+    let half = p.dot_fs as i128 * p.memsel as i128 / 2;
+    horizontal(s, time_fs(s.delay).clamp(-half, half))
 }
 
 /// The record parameters of `s` (delay, LA, hardware average), with their notes in `st`.
 fn record_params(s: &Settings, st: &mut Vec<Step>) -> Result<hz::Params, String> {
-    let mut p = hz::prep(s.mask, tdiv_fs(s.tdiv), s.depth, 0);
-    // with the LA on the record stays centred: its rate rule comes after this one and is not worked out for it
-    if s.delay != 0.0 && s.la.is_none() {
-        let half = p.dot_fs as i128 * p.memsel as i128 / 2;
-        p = hz::prep(s.mask, tdiv_fs(s.tdiv), s.depth, time_fs(s.delay).clamp(-half, half));
-    }
+    let mut p = placed_geometry(s)?;
     if let Some(l) = &s.la {
         p = la::prep(p, l.analog_shown);
     }
@@ -128,6 +159,7 @@ impl State {
             s1190: 0,
             zone_tabs: [None, None],
             zone_run: None,
+            armed_at_us: None,
         }
     }
 
@@ -604,13 +636,16 @@ impl State {
         st
     }
 
-    /// Read-out of the `count` frames a batch recorded, all of them in every mode: pass-through, window, stop sequence,
-    /// type-4 play, one read. In average mode too, as the stock system does: the FPGA's averaging sits on the play
-    /// side (assumed: the next frame waits for the play-out of the one before), so a frame that is not played does not
-    /// reach the average (B1, unit 2026-11-13: reading the newest frame alone left the noise near 0.5 mV at any
-    /// count). The caller shows the newest.
+    /// Read-out of the `count` frames a batch recorded, all of them in every mode except for the first `unread_lead`
+    /// ones that the caller leaves out unseen (`Settings::lead_unread`): pass-through, window, stop sequence, type-4
+    /// play, one read. In average mode too, as the stock system does: the FPGA's averaging sits on the play side
+    /// (assumed: the next frame waits for the play-out of the one before), so a frame that is not played does not reach
+    /// the average (B1, unit 2026-11-13: reading the newest frame alone left the noise near 0.5 mV at any count). The
+    /// caller shows the newest.
     pub fn read_steps(&mut self, s: &Settings, p: &hz::Params, count: u32) -> Vec<Step> {
-        self.read_steps_at(s, p, 0, count)
+        // the frames the caller leaves out unseen are not played: the read starts after them (`unread_lead`)
+        let lead = unread_lead(s, count);
+        self.read_steps_at(s, p, lead, count - lead)
     }
 
     /// Frame `frame` of the last batch read again, with the window and compression of `s` (STOP: another part of the
@@ -665,7 +700,11 @@ impl State {
         }
         st.extend(ro.into_iter().map(Step::Wr));
         st.push(Step::Peek(&[0x4034, 0x4080]));
-        st.push(Step::Read { frames: nf as usize, frame: frame_bytes(s, p) });
+        let (frames, frame) = (nf as usize, frame_bytes(s, p));
+        st.push(match frame::min_play_stride(s, p) {
+            Some(stride) => Step::ReadPadded { frames, frame, stride },
+            None => Step::Read { frames, frame },
+        });
         st
     }
 }

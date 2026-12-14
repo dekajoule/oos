@@ -410,6 +410,62 @@ no edge of the set direction within half a screen but one of the other direction
 that frame in Normal and Single, where every frame was triggered (`drawpipe::Trigger::wrong`); at `pre` it would show
 the mirrored slope. In Auto only such an edge at `pre` counts, as a frame of the timeout has no edge of its own; a
 frame without any edge is drawn as before.
+
+With AC or LF-reject coupling (2.5) the comparators decide on the filtered signal, which the samples do not hold. The
+software level (the set level around the frame mean, `wave::sw_trig_level`) only comes close to it, so a crossing of it
+far from `pre` is not the one the hardware fired on. The fast path then searches only the near window
+(`oos_dsp::edges::near::near_span`: 16 screen columns plus 64 samples on each side, which covers the error of the
+decimation the refinement is for) and keeps `pre` without an edge there; the workers read the frame mean from about 4096
+of the read-out words instead of decoding the frame. A frame counts as triggered on the other slope only when the near
+window holds a crossing of the other direction (without hysteresis: the comparators of a slow slope arm outside it) and
+the half screen then shows the case above. Measured on a DHO804 in the fork yottabytesolutions/oos (2026-11-14, a ripple
+at 20 mV/div, AC trigger, Normal, 5 to 50 us/div): before, the wide search found no edge for 95 % of the frames and
+moved 4 % by 0.66 div on average to a crossing of noise, and 9 to 37 % of the frames were dropped behind the busy
+workers; after, a frame cost 0.29 to 0.31 of the time, none were dropped and none moved beyond the near window. Not yet
+verified on a unit with this code. DC and HF reject keep the search up to half a screen.
+
+The record path (`wave::to_record`, also the record read again in STOP) and the sparse path of short time bases
+(`sparse::draw`) take the same rule (`wave::edge_near`, `EdgeSeek::near`): with AC or LF-reject coupling only the near
+window, and `pre` without an edge there. Before, they searched up to half a screen, so a frame whose only crossing of
+the software level lay far from `pre` moved there (on the host from sample 704 to 903.4 of a frame of 1408), and STOP
+kept that origin for every view of the record. The near window is one for all of them: its columns are the screen's over
+the panel's width of 1024 columns (`wave::near_col`), whatever each smooths to (the workers to a column of the map they
+draw into, the record path to one of its 3600 points) and whatever the size of that map (zoom, split windows, a map
+wider than 1024 columns, whose workers decode the near window alone as on the panel). Counted
+in the record's points it was narrower (608 samples instead of about 2000 on a frame at 10 us/div), so a crossing
+between the two was drawn and not recorded, and STOP moved the trace to the record's origin. The raw screen window of a
+deep record (`deepmeas::deep_raw_frame`, the samples read for the measurements, millions of them) takes the near window
+alone as well and keeps `pre` without an edge there, whatever the coupling: its picture comes from the record's pair
+frames, and the wide search over the window without an edge near `pre` (a flat source in Auto) cost about 160 ms of the
+UI thread per read on a DHO804 in the fork. Such a window counts as triggered, with DC coupling too. Tested on the host
+only (`sparse::tests`, `wave::record::tests`, `ui::stop_tests`, `drawpipe::tests::near`); not yet verified on a unit
+with this code.
+
+An edge trigger on a frame read at the full rate takes the near window alone too, whatever the coupling
+(`board::Frame::full_rate`, set by `hw::decode` when the rate per channel times the interleave factor is the ADC clock:
+no decimation, also with the live compression, whose min/max pairs then hold every sample). Without decimation the
+hardware point is on the edge it fired on: the share of frames with `pre` off the rising edge was about 0 % at 5 us/div
+(1.25 GSa/s) against 30 to 97 % at 50 us/div to 1 ms/div (the single-sample tests above, verified on the unit), and with
+noise reject and with a 10 us holdoff the point stayed on the edge at the full rate (a 1 kHz probe compensation signal
+at 5 us/div and a supply rail at 200 ns/div, measured on a unit in the fork yottabytesolutions/oos, 2026-11-14; not yet
+verified on our unit). A crossing of the level farther away is then not the one the hardware fired on, and the wide
+search only cost time (0.5 to 0.7 ms a frame at 5 us/div in the fork). One rule decides it for the fast path and the
+record path (`wave::trig_near_only`): AC or LF-reject coupling, the raw window of a deep record, an edge trigger on a
+full-rate frame, or an edge trigger on a cropped frame of the live compression (`compress::cropped`,
+[compress.md](../fork/compress.md) "Played window"), whose crop holds the screen and this window and no more: an edge
+farther away would move the screen past the crop (host test
+`hw::crop_tests::a_cropped_frame_takes_its_edge_in_the_near_window`: 17 of 1000 columns dark at 1 ch 10 us/div with the
+wide search; not yet verified on hardware). Other trigger types keep the wide search, as they fire at the end of their
+condition. The near window is 16 screen columns plus 64 samples on each side: about 80 samples (64 ns) where a column
+holds one sample, 96 at 200 ns/div, 16 columns at longer time bases. A full-rate frame without an edge there keeps
+`pre`; it counts as triggered in Normal and Single, where every frame was triggered, and not in Auto, where it may be a
+frame of the timeout. A frame of the other slope is told apart as with the coupling. A slow edge whose comparators arm
+and fire within the near window is still found where it crosses the level (host test: crossing 300 samples after `pre`);
+one slower than that is drawn at `pre` instead of at its crossing. With the compression the same holds on its min/max
+pairs, at their timing (`pre` over k): a compressed full-rate frame whose only crossing lies outside the near window
+keeps `pre` on both paths in Normal and Single, and counts as not triggered in Auto (host test, k 4 and 16). Whether
+slow, noisy edges at the full rate are kept that way on a unit is not yet verified on hardware.
+
 `OOS_FRAME_HEADER=1` makes oos-ui read the header and
 log it per frame with the edge offsets to `/tmp/oos-hdr.log`; `:SYSTem:STATe?` ends with the fast-path counts
 `edges <at pre> <other direction nearest> <further away> <none> off <sum> <max>`.

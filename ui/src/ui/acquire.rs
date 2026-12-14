@@ -40,14 +40,17 @@ pub(crate) struct FastPath {
     /// (the point is off); none found. And the offsets of the last kind in samples: sum, largest (`stat`, trigger.md 8)
     pub edges: [u64; 4],
     pub off: (f64, f64),
-    /// frames the fast path takes in one screen (`fast_max`), its time in the last screens (ms, smoothed) and that of
-    /// its two phases (placing, drawing; `:SYSTem:STATe?`)
+    /// frames that fit into the fast path's time budget at the pace of the last screens (`fast_take_next`, a
+    /// presentation service input, not a limit on what it takes), its time in the last screens (ms, smoothed) and that
+    /// of its two phases (placing, drawing; `:SYSTem:STATe?`)
     pub take: f32,
     pub t: f32,
     pub t_ab: (f32, f32),
     /// of the drawing: adding the collected frames to the maps (ms), frames a call (smoothed)
     pub t_fold: f32,
     pub n: f32,
+    /// the merge's wait for a batch due in the step (ms, smoothed; `Pipe::await_due`), a part of `FrameTimes::step`
+    pub wait: f32,
     /// the collected differences per channel (`fastdraw::diff_span`), zero between screens
     acc: [Vec<u16>; NCH],
 }
@@ -62,6 +65,7 @@ impl Default for FastPath {
             t_ab: (0.0, 0.0),
             t_fold: 0.0,
             n: 0.0,
+            wait: 0.0,
             acc: Default::default(),
         }
     }
@@ -80,6 +84,17 @@ pub struct Counts {
     pub wfm_rate: f32,
     /// every waveform acquired since the start (Clear resets it)
     pub wfm_total: u64,
+    /// frames this screen counted used (`pipe::Counters::used`): those it drew or folded and the deposit workers'
+    /// frames it merged; never a frame read again (`Frame::reread`) nor its copy of a record the workers draw
+    /// (`Frame::drawn`)
+    pub used: u64,
+    /// what the picture of the last step showed (`:SYSTem:PIPeline:PICTures?`); None before the first step
+    pub picture: Option<crate::stages::Picture>,
+    /// the records the last step's picture added to `:SYSTem:PIPeline:PICTures?`: a new picture under minimum
+    /// persistence, the records it grades with (`Grade::frames`); None for every other step
+    pub picture_records: Option<u32>,
+    /// that picture was on time (`stages::on_time`): its step's merge took no batch after the step it was meant for
+    pub picture_on_time: bool,
     /// the waveform rate under the run state in the top bar (capture_rate.rs)
     pub capture: super::capture_rate::CaptureRate,
 }
@@ -160,6 +175,9 @@ pub(super) struct Seen {
     pub avg: (HeldView, u32),
     /// the native records in the software average's native record since it started (`fold_native`)
     pub avg_native: u32,
+    /// the last step took live records (`step_live`): the first stopped step after it commits the whole batches of
+    /// the view it stopped at (`commit_stopped`)
+    pub live: bool,
 }
 
 /// The view a running picture was drawn at: time per division, delay, zoom on, zoom scale and zoom delay, and for each
@@ -204,6 +222,7 @@ impl Default for Seen {
             drawn: HeldView::none(),
             avg: (HeldView::none(), 0),
             avg_native: 0,
+            live: false,
         }
     }
 }
@@ -214,7 +233,6 @@ impl Default for Seen {
 pub(super) struct Stop {
     #[cfg(any(target_os = "linux", test))]
     pub memory_run: bool,
-    #[cfg(any(target_os = "linux", test))]
     pub memory_hold: bool,
     /// the request number of the final frame, counted at every RUN (`OperationToken::Stop`)
     pub final_req: u64,
@@ -223,9 +241,8 @@ pub(super) struct Stop {
     /// the software trigger of the record shown at the stop (s from the hardware trigger point), kept for the
     /// records read again
     pub ti_off: Option<f64>,
-    /// the raw record shown at the stop (the final frame of a deep or live-compressed record), and the min/max pair
-    /// record the thread read again for the view when that came as pairs. The pairs are drawn; the raw record stays
-    /// `last[0]`, the record measured and read out
+    /// The accepted capture, kept for RAW export, full-record measurements and RUN without a new trigger.
+    /// A far raw view may replace `last[0]` for screen measurements; an envelope view is drawn from `pic`.
     pub raw: Option<Record>,
     pub pic: Option<Record>,
 }
@@ -236,11 +253,13 @@ type Poll = fn(&mut Ui);
 /// What the frame loop takes on each frame from the services and the hardware probes, after the clock has moved, in
 /// this order (the order of the calls the list replaced). A new `*_poll` goes here, or into `POLLED_ELSEWHERE` with
 /// the place it is called from; `every_poll_is_in_polls` names one that is in neither.
-const POLLS: [(&str, Poll); 14] = [
+const POLLS: [(&str, Poll); 17] = [
     ("update_poll", Ui::update_poll),
+    ("close_poll", Ui::close_poll),
     ("wlan_poll", Ui::wlan_poll),
     ("ntp_poll", Ui::ntp_poll),
     ("ssh_poll", Ui::ssh_poll),
+    ("report_poll", Ui::report_poll),
     ("allow_poll", Ui::allow_poll),
     ("usb_poll", Ui::usb_poll),
     ("bt_poll", Ui::bt_poll),
@@ -251,6 +270,7 @@ const POLLS: [(&str, Poll); 14] = [
     ("zone_hw_poll", Ui::zone_hw_poll),
     ("la_probe_poll", Ui::la_probe_poll),
     ("analysis_poll", Ui::analysis_poll),
+    ("bw_poll", Ui::bw_poll),
 ];
 
 /// The polls that are called from elsewhere on purpose, and why. The list only gets shorter (ADR 0061).
@@ -278,15 +298,67 @@ const POLLED_ELSEWHERE: [(&str, &str); 7] = [
 /// once done) and the newest raw deep record.
 struct StepTake {
     got: usize,
+    /// of `got`, the frames read once more from a record already acquired (`Frame::reread`): no use of their own
+    reread: usize,
     /// of `got`, the frames folded into the Average and not drawn (`step_average_frames`): they count as acquired, not
     /// in the picture's grading
     folded: usize,
+    /// of `folded`, the frames that are also in `reread`
+    folded_reread: usize,
     ta: f32,
     td: f32,
     renew: Renew,
     deep_raw: bool,
     raw_rec: Option<Record>,
+    /// a live-compression pair frame was shown before this step or came in it: the compression runs, and a raw frame
+    /// is its batch's raw read (compress.rs)
+    live_pairs: bool,
+    /// the deposit workers held a batch they had not handed on when the step looked (`Pipe::busy`, before the merge)
+    late: bool,
+    /// records the screen took for its readers only, not in `got`: the deposit workers draw them with their batch and
+    /// their merge brings them (`Frame::drawn`)
+    tapped: usize,
+    /// of `tapped`, the records the screen drew as the stand-in for their batch (`Ui::step_commit`): the step's merge
+    /// brought no batch while the workers still drew theirs, under minimum persistence, on a picture of one map
+    /// (`StepTake::stands_in`). Counted by the batch, not here
+    stood_in: usize,
+    /// nanoseconds from feeding the oldest batch the step merged to the merge (`Merged::oldest`)
+    latency: Option<u64>,
+    /// the earliest step a batch the step merged was meant for (`Merged::target`)
+    target: Option<u64>,
 }
+
+impl StepTake {
+    /// What the step's picture shows (`stages::Picture::of`): `fresh` when a newly acquired frame was drawn, not only
+    /// folded into the Average or read again, or a record stood in for its batch; `late` when the workers still held
+    /// a batch, or when newly acquired frames were only folded and wait for the next record to show in the picture.
+    fn picture(&self) -> (bool, bool) {
+        let drawn = self.got - self.folded;
+        let fresh = drawn > self.reread - self.folded_reread || self.stood_in > 0;
+        (fresh, self.late || (!fresh && self.folded > self.folded_reread))
+    }
+
+    /// The step took a record, drawn by the screen or by the workers.
+    fn took(&self) -> bool {
+        self.got + self.tapped > 0
+    }
+
+    /// Whether a record the workers draw stands in for its batch (`Ui::step_commit`): the step's merge brought no batch
+    /// while the workers still draw theirs (`late`; nor in its wait for a batch due, `Pipe::await_due`), nothing
+    /// renewed the picture yet this step, the picture is replaced by the next record (`minimum` persistence), the screen draws
+    /// records from their frames (`frames`: the fast path, not the Average), and the picture has at most
+    /// `STAND_IN_MAPS` maps (`maps`: the channels shown, twice with the zoom).
+    fn stands_in(&self, minimum: bool, frames: bool, maps: usize) -> bool {
+        self.late && self.renew == Renew::Clear && minimum && frames && maps <= STAND_IN_MAPS
+    }
+}
+
+/// The maps a stand-in may redraw (`StepTake::stands_in`): one, a channel alone without the zoom. A stand-in clears and
+/// redraws every map of the picture on the frame loop at the start of the step, and the merge a step later replaces
+/// them all again; per channel shown. With four channels at 1 us/div that cost a quarter of the records a second on
+/// the unit (DHO924S, 2026-12-08: 3,413 Dots / 2,891 Auto against 4,525 / 3,598 without the stand-in), with one channel
+/// it brought the late steps of the gate views and of 1 ch 1 us below 1 % (from up to 17 %).
+const STAND_IN_MAPS: usize = 1;
 
 impl Ui {
     /// RSS containment also holds an empty source: it must not request its initial record while stopped.
@@ -340,18 +412,41 @@ impl Ui {
         self.step_refresh(dt_wall);
         let live = self.m.n_on() > 0 || self.m.la_on();
         // a source started in STOP (replay) still shows its first record, unless the screen was cleared
-        if !self.record_mode()
+        let (session, mut drew) = (self.record_mode(), (false, false, None, None));
+        if !session
             && live
             && (self.m.run == RunState::Run
                 || self.stop.final_until.is_some()
                 || (self.last[0].is_none() && !self.cleared))
         {
-            self.step_live(dt_wall, persist, hw_seg);
-        } else if !self.record_mode() {
-            // stopped: the whole stored record for the view shown (read again by the thread, `stop_replay`), then
-            // redraw the stored record with the current scale/offset
+            drew = self.step_live(dt_wall, persist, hw_seg);
+            self.seen.live = true;
+        } else if session {
+            // a record session: no live step before it counts for a later stopped one. Nothing merges while it runs,
+            // also with RUN on: the drawers get no view (no batch is admitted to them), and what they still hand on is
+            // left out each step, so nothing waits in the set for the screen (review of #952)
+            self.seen.live = false;
+            if let Some(p) = crate::drawpipe::pipe() {
+                p.set_view(None, 0, 0);
+                p.discard(true, true);
+            }
+        } else {
+            // stopped: what the thread queues or the drawers hand on after the STOP is never shown (RUN starts from new
+            // frames): left out at once, so nothing stays in flight at rest (ADR 0088 decision 7); the whole batches of
+            // the view stopped at are committed first
+            self.src.hw_stopped();
+            if let Some(p) = crate::drawpipe::pipe() {
+                if std::mem::take(&mut self.seen.live) {
+                    self.commit_stopped(p);
+                }
+                p.discard(true, true);
+            }
+            // the whole stored record for the view shown (read again by the thread, `stop_replay`), then redraw the
+            // stored record with the current scale/offset
             self.step_stopped_redraw();
         }
+        // what this step's picture shows and the records it holds (`:SYSTem:PIPeline:PICTures?`, ADR 0088 decision 7)
+        self.count_picture(session, live && self.last[0].is_some(), persist, drew);
         if self.seen.view != self.m.view {
             self.seen.view = self.m.view;
             if self.m.view != AView::Scope {
@@ -362,6 +457,9 @@ impl Ui {
         // the final frame was taken (or did not come in time): stopped
         if self.stop.final_until.is_some_and(|t| final_done || self.now > t) {
             self.stop.final_until = None;
+            if !final_done {
+                self.toast("STOP was not confirmed by acquisition");
+            }
             // only an answered request is a STOP in place: after the time limit a `*OPC?` waiting for it is cancelled
             // (-410), not told `1` about a record the thread did not confirm
             if self.m.run == RunState::Stop && final_done {
@@ -407,7 +505,6 @@ impl Ui {
             }
             self.seen.level = (self.m.trig_level, self.m.trig_level2);
         }
-        self.src.publish_afg(&self.m);
         // SINGLE armed: from here on only what comes after the press counts
         let single = self.m.trig_mode == TrigMode::Single && self.m.run == RunState::Run;
         if single && !self.single_armed {
@@ -457,15 +554,22 @@ impl Ui {
             // the final-frame request of the next STOP, counted here so that a `*OPC?` taken with the STOP, before
             // this step sees it, waits for it (`OperationToken::Stop`)
             self.stop.final_req += 1;
-        }
-        if running && !self.seen.running && self.m.segments > 0 {
-            self.seg.n = 0;
-            self.history.recs.clear();
+            // Starting acquisition leaves playback, even if segmented recording was switched off. A record shown from
+            // it keeps no raw frame: STOP before a record of this run has nothing of its own to read again.
+            if self.history.pos.is_some() || self.seg.pos.is_some() {
+                if let Some(shown) = self.last[0].as_mut() {
+                    shown.raw = None;
+                }
+            }
             self.history.pos = None;
-            if hw_seg {
-                self.seg.run += 1;
-                (self.seg.pos, self.seg.view) = (None, None);
-                self.seg.times.clear();
+            (self.seg.pos, self.seg.view) = (None, None);
+            self.seg.times.clear();
+            if self.m.segments > 0 {
+                self.seg.n = 0;
+                self.history.recs.clear();
+                if hw_seg {
+                    self.seg.run += 1;
+                }
             }
         }
         // STOP of a deep record on pairs with raw deep measurements: the hardware reads the newest frame raw and
@@ -479,9 +583,25 @@ impl Ui {
         }
         // held while stopped, unless the screen still waits for a first record (a source started in STOP, as the
         // record path below takes it); a Clear in STOP leaves the screen empty, not the thread free to arm
-        let final_done = self.src.hw_hold(!running && (self.last[0].is_some() || self.cleared), self.stop.final_req);
-        // the protocol watch and XY read every record: no live compression for them (compress.rs)
-        self.src.hw_needs_raw(self.needs_raw());
+        let needs_raw = self.needs_raw();
+        let hold = !running && (self.last[0].is_some() || self.cleared);
+        let zoom = self.m.zoom.then(|| self.zoom_draw_model());
+        let fast = self.fast_ok() && (self.m.acq != AcqMode::Average || self.average_full());
+        let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+        let epoch = self.statistics_epoch();
+        let mut candidate = self.mixed_bus_mode().then(|| self.mixed_bus_hardware_model());
+        let request = candidate.as_mut().unwrap_or(&mut self.m);
+        let final_done = self.src.hw_hold(request, hold, self.stop.final_req, needs_raw, self.stop.memory_hold, |m| {
+            if let Some(p) = crate::drawpipe::pipe() {
+                // a pipe started after a clear of the statistics (the source was not hardware) knows the epoch before
+                // the view admits a batch
+                p.set_statistics(epoch);
+                p.set_view_zoom(fast.then_some(m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
+            }
+        });
+        if let Some(candidate) = candidate {
+            self.m.hw_stamp = candidate.hw_stamp;
+        }
         self.seen.running = running;
         // the clock floors while the hardware runs (`clockfloor`, `perf.clocks`)
         if self.src.is_hw() {
@@ -513,11 +633,15 @@ impl Ui {
         }
     }
 
-    /// The records of this step: the fast path, the record loop, the rates and the measurement of the newest.
-    fn step_live(&mut self, dt_wall: f64, persist: f32, hw_seg: bool) {
+    /// The records of this step: the fast path, the record loop, the rates and the measurement of the newest. Returns
+    /// a newly acquired frame drawn, the workers late, the merged batches' latency and earliest target (`Drew`).
+    fn step_live(&mut self, dt_wall: f64, persist: f32, hw_seg: bool) -> super::picture::Drew {
         if self.m.run == RunState::Run {
+            if let Some(capture) = self.stop.raw.take() {
+                self.last[0] = Some(capture);
+            }
             self.stop.ti_off = None;
-            (self.stop.raw, self.stop.pic) = (None, None);
+            self.stop.pic = None;
         }
         // a changed setting while running: the picture is replaced when the next record is drawn, not at once. A step
         // without a record (a slow time base, a Normal sweep waiting for its trigger) kept an empty screen, and every
@@ -560,16 +684,29 @@ impl Ui {
         // the record, and the measurement stayed at the last one for good (unit 2026-11-13)
         let mut take = StepTake {
             got: 0,
+            reread: 0,
             folded: 0,
+            folded_reread: 0,
             ta: 0.0,
             td: 0.0,
             renew,
             deep_raw: crate::deepmeas::want(&self.m).is_some(),
             raw_rec: None,
+            live_pairs: self.last[0]
+                .as_ref()
+                .and_then(|r| r.raw.as_ref())
+                .is_some_and(|r| crate::compress::live(&r.frame)),
+            late: false,
+            latency: None,
+            target: None,
+            tapped: 0,
+            stood_in: 0,
         };
         if !fast {
             if let Some(p) = crate::drawpipe::pipe() {
+                // nothing merges or folds off the fast path: what the drawers still hand on is left out
                 p.set_view(None, 0, 0);
+                p.discard(true, true);
             }
         }
         // fast display path (fastdraw.rs): every queued frame but the newest straight into the phosphor map
@@ -577,7 +714,9 @@ impl Ui {
             self.step_fast_frames(&mut take);
         }
         self.step_records(&mut take, k, dt_wall, hw_seg);
-        self.redraw_held(take.got);
+        // a record the workers draw drew nothing here: under a new view the held picture is drawn again, as when no
+        // record came
+        self.redraw_held(take.got + take.stood_in);
         if take.renew == Renew::Keep {
             self.seen.unaged = 0.0;
         }
@@ -588,6 +727,8 @@ impl Ui {
         }
         self.step_rates(&take, dt_wall, persist);
         self.step_measure(&mut take);
+        let (fresh, late) = take.picture();
+        (fresh, late, take.latency, take.target)
     }
 
     /// A new time base, delay, zoom, vertical scale, offset or channel while running and no record came: the held
@@ -619,8 +760,21 @@ impl Ui {
     /// Fast display path: the queued frames straight into the phosphor map, and the batch pipeline's merge.
     fn step_fast_frames(&mut self, take: &mut StepTake) {
         let t0 = std::time::Instant::now();
-        let frames = self.src.drain_newest(self.fast_max());
-        if self.m.acq == AcqMode::Average {
+        // read before the merge: a batch fed later was not there when the step looked
+        take.late = crate::drawpipe::pipe().is_some_and(|p| p.busy());
+        let frames = self.src.drain_newest();
+        // the newest raw deep record, also of a frame the workers draw (its readers are the screen's)
+        let average = self.m.acq == AcqMode::Average;
+        if let Some(f) = frames.iter().rev().find(|f| !average && take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
+            take.raw_rec = Some(crate::wave::hw_record(&self.m, f.clone()));
+        }
+        // the live compression's raw read with a newer frame behind it: the record to measure (`step_measure`)
+        take.live_pairs |= frames.iter().any(crate::compress::live);
+        if let Some(f) = frames.iter().rev().find(|f| !average && take.live_pairs && crate::compress::live_raw(f)) {
+            take.raw_rec = take.raw_rec.take().or_else(|| Some(crate::wave::hw_record(&self.m, f.clone())));
+        }
+        let frames = Self::own_frames(take, frames);
+        if average {
             self.step_average_frames(take, frames, t0);
             return;
         }
@@ -638,9 +792,7 @@ impl Ui {
             }
         }
         let n = frames.len();
-        if let Some(f) = frames.iter().rev().find(|f| take.deep_raw && crate::deepmeas::deep_raw_frame(f)) {
-            take.raw_rec = Some(crate::wave::hw_record(&self.m, f.clone()));
-        }
+        take.reread += frames.iter().filter(|f| f.reread).count();
         if n > 0 && self.fast_draw_all(frames, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
         }
@@ -657,18 +809,46 @@ impl Ui {
         }
         // batch mode: the other frames of the batches, drawn by the deposit workers (drawpipe.rs)
         if let Some(p) = crate::drawpipe::pipe() {
+            // nothing new drawn yet while a batch due in this step is still drawn: the merge waits for it, asleep,
+            // within the step's room (the rest of the step, drawing and showing the picture), and shows it now
+            let t1 = std::time::Instant::now();
+            if take.late && n == 0 {
+                let own = (self.times.step - self.fast.wait).max(0.0) + self.times.render + self.times.present;
+                p.await_due((own * 1e6) as u64);
+            }
+            self.fast.wait += 0.05 * (t1.elapsed().as_secs_f32() * 1000.0 - self.fast.wait);
             let t1 = std::time::Instant::now();
             let (w, h, zw, zh) = (self.ph.w, self.ph.h, self.phz.w, self.phz.h);
+            // the statistics of batches fed before a clear of the statistics are left out (`drawpipe::stats_epoch`); the
+            // epoch is set before the view, so a batch the new view admits never carries the old one
+            p.set_statistics(self.statistics_epoch());
             p.set_view_zoom(Some(&self.m), w, h, zoom.as_ref().map(|z| (z, zw, zh)));
             let phz = zoom.is_some().then_some(&mut self.phz);
             let d = p.merge(&mut self.ph, phz, &mut take.renew, &mut self.fast.edges, &mut self.fast.off);
+            // the Average's runs of before are folded by no step of this mode
+            p.discard(false, true);
             if d.triggered > 0 {
                 self.m.status = TrigStatus::Triggered;
             }
             take.got += d.frames as usize;
-            self.mstat_fold(&d.folds);
+            take.latency = d.oldest.map(|t| t.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+            take.target = d.target;
+            self.fold_merged(&d);
             take.td += t1.elapsed().as_secs_f32() * 1000.0;
         }
+    }
+
+    /// The first stopped step (the maintainer's decision for step 3c): the whole batches of the view stopped at that the
+    /// screen has not merged yet are committed (`Pipe::commit_stopped`): used, their statistics folded, each batch
+    /// accounted, without drawing them, as the stopped picture is the newest record's (`step_stopped_redraw`). A batch
+    /// not whole yet is left out by a later stopped step, as one of another view.
+    fn commit_stopped(&mut self, p: &crate::drawpipe::Pipe) {
+        p.set_statistics(self.statistics_epoch());
+        let d = p.commit_stopped(&mut self.fast.edges, &mut self.fast.off);
+        self.fold_merged(&d);
+        self.counts.used += d.frames;
+        self.counts.wfm_total += d.frames;
+        crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, d.frames);
     }
 
     /// The software Average on the fast path (#582): the queued frames are not drawn but folded into the running
@@ -680,6 +860,8 @@ impl Ui {
         // the deposit workers fold the other frames of the batches in runs (`drawpipe::average`)
         let runs = crate::drawpipe::pipe().map(|p| self.average_runs(p)).unwrap_or_default();
         let n = frames.len() + runs.iter().map(|r| r.frames).sum::<usize>();
+        let rereads = frames.iter().filter(|f| f.reread).count();
+        (take.reread, take.folded_reread) = (take.reread + rereads, take.folded_reread + rereads);
         if n > 0 && self.fold_average(frames, runs, fast_helpers()) > 0 {
             self.m.status = TrigStatus::Triggered;
         }
@@ -698,10 +880,15 @@ impl Ui {
     /// (`fold_average`). Before, the workers' runs were left out while it started, and with fast drawing and Average
     /// 512 it took many more records than the count to fill (#701).
     pub(super) fn average_runs(&self, p: &crate::drawpipe::Pipe) -> Vec<crate::drawpipe::average::Run> {
-        let (view, n) = self.seen.avg;
-        let full = self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1);
-        p.set_view(full.then_some(&self.m), self.ph.w, self.ph.h);
+        p.set_view(self.average_full().then_some(&self.m), self.ph.w, self.ph.h);
+        // the Average merges no maps: sets drawn before it are left out
+        p.discard(true, false);
         p.take_average()
+    }
+
+    fn average_full(&self) -> bool {
+        let (view, n) = self.seen.avg;
+        self.last[0].is_some() && view == HeldView::of(&self.m) && n >= self.m.avg_count.max(1)
     }
 
     /// `frames` folded, oldest first, into the running average the newest record is blended with (`last`), as
@@ -778,6 +965,7 @@ impl Ui {
 
     /// Up to `k` records from the source, each through the zone and protocol triggers before it is kept.
     fn step_records(&mut self, take: &mut StepTake, k: usize, dt_wall: f64, hw_seg: bool) {
+        let mut catalog_pending = false;
         for _ in 0..k {
             let t0 = std::time::Instant::now();
             let r = self.acquire_bus_candidate(dt_wall / k as f64);
@@ -785,8 +973,15 @@ impl Ui {
             if r.is_none() && self.bus_candidate_waiting() {
                 break;
             }
+            // a hardware record the zone or protocol trigger refuses below is not yet counted, neither used nor left
+            // out (ADR 0088 decision 7): a gap in the balance of `:SYSTem:PIPeline:COUNt?` (docs/scpi.md)
+            // the zone trigger reads the extremes of each record, before the Average folds it (`wave::extremes`)
+            let (m, zones) = (&self.m, self.m.zones.iter().any(|z| z.usable()));
+            let refused = |rec: &Record| {
+                zones && !crate::zone::pass(&m.zones, &crate::wave::extremes(rec, m)[..], rec.t0, rec.dt)
+            };
             match r {
-                Some(mut rec) if !crate::zone::pass(&self.m.zones, &rec.ch, rec.t0, rec.dt) => {
+                Some(mut rec) if refused(&rec) => {
                     // zone trigger: not a qualifying record
                     let _ = &mut rec;
                     self.zone_trig.drops += 1;
@@ -804,6 +999,13 @@ impl Ui {
                     self.m.status = TrigStatus::Wait;
                 }
                 Some(rec) => {
+                    let reread = rec.raw.as_ref().is_some_and(|r| r.frame.reread);
+                    // Snapshot the newest delivery before a final reread replaces its inputs.
+                    if reread && catalog_pending {
+                        self.start_catalog_statistics();
+                    }
+                    catalog_pending = !reread;
+                    take.reread += usize::from(reread);
                     if self.step_commit(rec, take, hw_seg) {
                         break;
                     }
@@ -814,6 +1016,9 @@ impl Ui {
                 break;
             }
         }
+        if catalog_pending {
+            self.start_catalog_statistics();
+        }
     }
 
     /// One record kept: conditioned, drawn, into the history, and the end of segments or SINGLE; true stops the
@@ -822,11 +1027,28 @@ impl Ui {
         self.bus_candidate_committed();
         self.m.status = if rec.triggered { TrigStatus::Triggered } else { TrigStatus::Auto };
         self.condition_record(&mut rec);
+        // the deposit workers draw this record with its batch (`Frame::drawn`): here it is the record for the other
+        // readers, and their merge brings it into the picture
+        let tapped = super::records::drawn_by_workers(Some(&rec)).is_some();
+        // ... unless the step's merge brought no batch while the workers still draw theirs (`StepTake::late`) and the
+        // picture is replaced by the next record (minimum persistence, nothing drawn yet this step): the screen draws
+        // this copy as the stand-in for its batch, as the early-newest route did. The barrier shows a batch only
+        // whole, so a step whose batch is a little late kept the last picture (unit 2026-12-08: up to 15 % late steps
+        // once every view drew the newest inside its batch). The merge that brings the batch replaces the stand-in
+        // (`Pipe::merge` swaps its maps in): the record is drawn into the picture of that step once, and counted by
+        // the batch only (`StepTake::stood_in`). Not with several maps (`STAND_IN_MAPS`: it cost more records than the
+        // late steps it saved), nor under the lock (`Pipe::locked`, #998: one record among a step's is the flicker).
+        let maps = self.m.ch.iter().filter(|c| c.on).count() * if self.m.zoom { 2 } else { 1 };
+        let minimum = PERSIST[self.m.persist].1 == 0.0 && !crate::drawpipe::pipe().is_some_and(|p| p.locked());
+        let stand_in = tapped && take.stands_in(minimum, self.fast_ok() && self.m.acq != AcqMode::Average, maps);
         // the picture of this step is every frame of it (the fast path's and this record), cleared or aged once
-        // before the first of them
-        let renew = std::mem::replace(&mut take.renew, Renew::Keep);
-        self.ph.renew(renew);
-        self.phz.renew(renew);
+        // before the first of them. Not for a record the workers draw: the merge that brings it renews the picture
+        // (`Pipe::merge`), and until then the picture held stays, as on a step without a record
+        if !tapped || stand_in {
+            let renew = std::mem::replace(&mut take.renew, Renew::Keep);
+            self.ph.renew(renew);
+            self.phz.renew(renew);
+        }
         let zv = (tscales()[self.m.zscale], self.m.zdelay);
         let detail = self.captured_record_view(&rec, zv);
         let t1 = std::time::Instant::now();
@@ -838,9 +1060,13 @@ impl Ui {
         // (in Average the record is the blended average, drawn as the record path draws it)
         let from_frame = self.fast_ok() && self.m.acq != AcqMode::Average;
         let frame = rec.raw.as_ref().filter(|_| from_frame).map(|r| r.frame.clone());
-        if let Some(f) = frame {
-            let stats = crate::drawpipe::Stats { edges: &mut self.fast.edges, off: &mut self.fast.off };
-            crate::drawpipe::draw_frame(&mut self.ph, &self.m, &f, Some(stats));
+        if tapped && !stand_in {
+            // their merge brings it (above)
+        } else if let Some(f) = frame {
+            // a stand-in's trigger statistics are counted with its batch
+            let stats =
+                (!stand_in).then_some(crate::drawpipe::Stats { edges: &mut self.fast.edges, off: &mut self.fast.off });
+            crate::drawpipe::draw_frame(&mut self.ph, &self.m, &f, stats);
             if self.m.zoom {
                 let zm = self.zoom_draw_model();
                 crate::drawpipe::draw_frame(&mut self.phz, &zm, &f, None);
@@ -862,7 +1088,12 @@ impl Ui {
         }
         self.last[0] = Some(rec);
         self.cleared = false;
-        take.got += 1;
+        if tapped {
+            take.tapped += 1;
+            take.stood_in += stand_in as usize;
+        } else {
+            take.got += 1;
+        }
         self.counts.records += 1;
         if self.m.segments > 0 {
             self.seg.n += 1;
@@ -949,7 +1180,7 @@ impl Ui {
         let wait_after = 0.5f64.max(1.5 * HDIV as f64 * self.m.time_per_div() as f64).max(2.5 * self.seen.rec_iv);
         // `trig.hw_status = on`: the SCU says whether the TPU fired or the auto timeout forced the batch; it
         // overrides what the software refinement concluded (docs/fork/trigger-lockin.md)
-        if take.got > 0 {
+        if take.took() {
             if let Some((_, Some(tpu))) = self.src.hw_trig_fired() {
                 self.m.status = if tpu { TrigStatus::Triggered } else { TrigStatus::Auto };
             }
@@ -957,10 +1188,10 @@ impl Ui {
         // minimum persistence shows the frames of this step alone: their number grades the picture (`picture_ref`)
         if persist != 0.0 {
             self.grade.frames = 0;
-        } else if take.got > take.folded {
-            self.grade.frames = (take.got - take.folded) as u32;
+        } else if take.got + take.stood_in > take.folded {
+            self.grade.frames = (take.got + take.stood_in - take.folded) as u32;
         }
-        if take.got > 0 {
+        if take.took() {
             if !std::mem::take(&mut self.seen.forced) {
                 let iv = (self.now - self.seen.rec_t).min(2.0);
                 self.seen.rec_iv += 0.3 * (iv - self.seen.rec_iv);
@@ -974,7 +1205,11 @@ impl Ui {
         let rate = take.got as f32 / dt_wall.max(1e-3) as f32;
         self.counts.wfm_rate += 0.1 * (rate - self.counts.wfm_rate);
         self.counts.wfm_total += take.got as u64;
-        crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, take.got as u64);
+        // a frame read once more is no new use (`Frame::reread`, ADR 0088 decision 7): the acquisition it shows was
+        // counted once under its own outcome, used or left out, whether this screen saw it or not
+        let used = (take.got - take.reread) as u64;
+        self.counts.used += used;
+        crate::board::pipe::Counters::add(&crate::board::pipe::counters().used, used);
     }
 
     /// The measurement of this step's record, now or in the background, and the analyser updates.
@@ -983,37 +1218,34 @@ impl Ui {
         // measurement stays that of the last raw record
         let shown = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| &*r.frame);
         let hold = crate::deepmeas::hold(&self.m, shown) || crate::compress::hold(&self.m, shown);
-        if take.got > 0 {
+        if take.took() {
             let p0 = std::time::Instant::now();
             if hold {
                 // the measurement shown stays that of the last raw deep record, or of this step's
                 if let Some(r) = take.raw_rec.take() {
                     if self.meas_bg.worker.is_some() {
                         self.meas_bg.want = true;
-                        self.meas_bg.pending = Some(r);
+                        self.meas_bg.want_epoch = self.statistics_epoch();
+                        self.meas_bg.pending = Some((r, self.statistics_epoch()));
                     } else {
                         self.measure_rec(&r);
-                        self.meas_bg.new = true;
+                        (self.meas_bg.new, self.meas_bg.drawn) = (true, super::records::drawn_by_workers(Some(&r)));
                     }
                 }
             } else if self.meas_bg.worker.is_some() {
                 // the result for the last record is still good when it comes after this one: `meas_bg.n` only
-                // changes where a result out becomes wrong (a clear, measuring here at once)
+                // changes where a result out becomes wrong (a clear, measuring here at once); one from before a
+                // statistics clear is shown but not counted (`Ui::statistics_epoch`)
                 self.meas_bg.want = true;
-                // raw deep reads: this raw record is the one to measure, even when pair records (held) follow
-                // before the worker is free; measuring the newest then measured a pair record (Mean NaN live)
-                // (only a raw deep record: a clone of every record cost the screen rate, 26 instead of 27 frames a
-                // second with GPU and HDMI Layout, unit 2026-11-15)
-                let raw_deep = self.last[0]
-                    .as_ref()
-                    .and_then(|r| r.raw.as_ref())
-                    .is_some_and(|r| crate::deepmeas::deep_raw_frame(&r.frame));
-                if raw_deep && crate::deepmeas::want(&self.m).is_some() {
-                    self.meas_bg.pending = self.last[0].clone();
-                }
+                self.meas_bg.want_epoch = self.statistics_epoch();
+                // Keep a raw record that held pairs can replace before the worker is free.
+                self.meas_bg.pending = self
+                    .retain_raw_for_measurement(shown, take.live_pairs)
+                    .then(|| (self.last[0].clone().expect("raw record"), self.statistics_epoch()));
             } else {
                 self.measure_last();
-                self.meas_bg.new = true;
+                let drawn = super::records::drawn_by_workers(self.last[0].as_ref());
+                (self.meas_bg.new, self.meas_bg.drawn) = (true, drawn);
             }
             let p1 = std::time::Instant::now();
             self.analyzer_update_live();
@@ -1041,7 +1273,28 @@ impl Ui {
         }
     }
 
-    /// The rows of the newest measurement into the trends, the counter and the statistics.
+    /// The workers' statistics of a merge (`drawpipe::Merged`) into the Measure page's (`mstat_fold`): of a batch's
+    /// newest record the rows its copy has not counted yet (`Tally`). Kept while the rows do not exist (after a
+    /// reset), until the first measured record makes them (`step_meas_rows`).
+    fn fold_merged(&mut self, d: &crate::drawpipe::Merged) {
+        let tally = &mut self.meas_bg.tally;
+        let mut folds = std::mem::take(&mut tally.waiting);
+        crate::framestats::add_folds(&mut folds, &d.folds);
+        for (seq, f) in &d.newest {
+            let rows: crate::framestats::Folds =
+                f.iter().filter(|x| x.1.n > 0 && tally.first(*seq, x.0)).cloned().collect();
+            crate::framestats::add_folds(&mut folds, &rows);
+        }
+        if self.results.rows.len() < self.m.meas.len() {
+            self.meas_bg.tally.waiting = folds;
+        } else {
+            self.mstat_fold(&folds);
+        }
+    }
+
+    /// The rows of the newest measurement into the trends, the counter and the statistics. A record the deposit
+    /// workers drew with its batch they measure too: each of its rows counts once, from its copy here or from their
+    /// statistics, whichever comes first (`Tally`; ADR 0098: the screen's copy is the tap, no second contribution).
     fn step_meas_rows(&mut self) {
         // the measurements of the newest record (in the background: when they are done, also after a stop)
         self.meas_poll();
@@ -1050,15 +1303,15 @@ impl Ui {
             self.trend_update(self.results.rows.is_empty(), &rows);
             self.results.rows.resize(rows.len(), MStat::default());
             self.counter_update();
-            for (i, row) in rows.iter().enumerate() {
-                if row.computing {
-                    if let Some(entry) =
-                        i.checked_sub(self.m.meas.len() + self.m.meas2.len()).and_then(|i| self.m.cat.get(i)).copied()
-                    {
-                        self.queue_catalog_statistics(entry, self.counts.wfm_total);
-                    }
-                }
-                if row.v.is_finite() {
+            // the workers' statistics merged before the rows were there
+            let waiting = std::mem::take(&mut self.meas_bg.tally.waiting);
+            self.mstat_fold(&waiting);
+            let drawn = self.meas_bg.drawn;
+            for (i, row) in rows.iter().take(self.m.meas.len() + self.m.meas2.len()).enumerate() {
+                let key = self.m.meas.get(i).and_then(|&(k, s)| s.ch().map(|c| (k, c)));
+                // a row without a value claims nothing: the workers may have one
+                let once = |t: &mut Tally| drawn.zip(key).is_none_or(|(seq, key)| t.first(seq, key));
+                if row.v.is_finite() && once(&mut self.meas_bg.tally) {
                     self.results.rows[i].add(row.v);
                 }
             }
@@ -1114,12 +1367,6 @@ impl Ui {
         parts.push(self.run_caption().0.into());
         parts.push(format!("{:.0} wfm/s", self.counts.wfm_rate));
         parts.join("   \u{b7}   ")
-    }
-
-    /// Frames the fast path takes in one screen: as many as fit into `fast_budget` at the pace of the last screens.
-    /// Beyond that the frame rate would drop (and with it the time the newest frame waits to be seen).
-    pub(super) fn fast_max(&self) -> usize {
-        (self.fast.take as usize).clamp(4, crate::board::QUEUE_MAX)
     }
 
     /// Time of a screen the fast path may spend (ms): what a step of the frame clock leaves (`pacing::period_ms`: 33.3 ms
@@ -1186,7 +1433,7 @@ impl Ui {
         // the software trigger of the record shown at the stop, as a time from the hardware trigger point
         if self.stop.ti_off.is_none() {
             // and that record itself when it is of samples: measured while the views come as pairs
-            self.stop.raw = self.last[0].clone().filter(|r| r.raw.as_ref().is_some_and(|x| !x.frame.envelope));
+            self.stop.raw = self.last[0].clone();
             self.stop.pic = None;
             self.stop.ti_off = self.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|raw| {
                 let f = &raw.frame;
@@ -1217,8 +1464,31 @@ impl Ui {
         if let (Some(t), Some(off)) = (f.fixed_ti, self.stop.ti_off) {
             f.fixed_ti = Some(t + off / f.dt);
         }
-        let window = view.0 * HDIV as f64;
-        let rec = crate::wave::to_record(&std::sync::Arc::new(f), &self.m, 3600, window, view.1 - window / 2.0);
+        let (f, window) = (std::sync::Arc::new(f), view.0 * HDIV as f64);
+        let t_first = view.1 - window / 2.0;
+        // the view is of the held acquisition: read as it was taken (`Taken::of` the record of the STOP, as the views
+        // of a whole record, `captured_record_view`), not by the mode now. A Peak capture keeps its pairs after a
+        // switch to Normal in STOP, a Normal one gets none in Peak, an Average one keeps its point samples; an envelope
+        // read keeps its pairs (`avg_points`). An acquisition at the full rate (`Frame::full_rate` of the record of the
+        // STOP, not the channel set now) holds plain samples, also where its envelope record counted as Peak
+        // (`frame_peak`). An envelope record of the STOP does not say whether it was taken in Average: there the mode
+        // now decides the points, as before. Roll and scan do not come here (`ok`)
+        let found = crate::wave::trigger_point(&f, &self.m, 3600, window, t_first);
+        let now = crate::wave::Taken::now(&f, &self.m, found.is_some());
+        let taken = match self.stop.raw.as_ref().or(self.last[0].as_ref()) {
+            Some(c) => crate::wave::Taken {
+                peak: c.peak && c.raw.as_ref().is_none_or(|r| !r.frame.full_rate),
+                points: if !c.peak && c.raw.as_ref().is_some_and(|r| r.frame.envelope) {
+                    now.points
+                } else {
+                    c.point_sampled && !f.envelope && !f.hw_avg
+                },
+                ..now
+            },
+            None => now,
+        };
+        let ti = found.unwrap_or(f.pre as f64);
+        let rec = crate::wave::resample_record(&f, &self.m, 3600, window, t_first, ti, taken);
         // a view read as min/max pairs (zoomed out on a record above `LIVE_READ`: the whole record compressed) after a
         // STOP on a raw record (the final frame of a deep record): the pairs are drawn, the raw record stays the one
         // measured and read out; pairs hold no Mean, RMS or Std dev (A3 of the 2026-11-16 review). A view read raw (far
@@ -1271,6 +1541,15 @@ impl Ui {
             && m.z_src.is_none()
             && (!m.zones.iter().any(|z| z.usable()) || self.zone_hw_active())
             && board().slow_mode(m) == crate::board::Slow::Off
+    }
+
+    /// The queued frames the screen draws or folds itself: those the deposit workers draw with their batch
+    /// (`Frame::drawn`) leave the vector in place and only count in `take.tapped`.
+    fn own_frames(take: &mut StepTake, mut frames: Vec<crate::board::Frame>) -> Vec<crate::board::Frame> {
+        let n = frames.len();
+        frames.retain(|f| !f.drawn);
+        take.tapped += n - frames.len();
+        frames
     }
 
     /// The fast path for the queued frames (every one but the newest): placed on several cores (trigger, columns or
@@ -1370,7 +1649,8 @@ impl Ui {
     }
 }
 
-/// The fast path's take for the next screen after drawing `n` frames in `ms` with `budget` ms (`Ui::fast_max`).
+/// The frames that fit into the fast path's next screen after drawing `n` frames in `ms` with `budget` ms
+/// (`FastPath::take`).
 pub(super) fn fast_take_next(take: f32, n: usize, ms: f32, budget: f32) -> f32 {
     let est = n as f32 * budget / ms;
     let limited = n >= (take as usize).clamp(4, crate::board::QUEUE_MAX);
@@ -1447,7 +1727,7 @@ pub fn fast_plan(
     }
     let src = &f.ch[m.trig_src];
     let col = (1.0 / x_per_sample).floor().clamp(1.0, 256.0) as usize;
-    // the full search of `fastdraw::edge_smooth` (the workers take `trignear::edge_smooth_near`)
+    // the full search of `fastdraw::edge_smooth` (the workers take `oos_dsp::edges::near::edge_smooth_near`)
     let t = crate::drawpipe::refine_edge(m, f, col, |s| crate::fastdraw::edge_smooth(src, f.pre, s, |_| true));
     let (class, off) = t.class.map_or((None, 0.0), |(k, d)| (Some(k), d));
     // triggered on the other slope (#581): nothing drawn, as on the workers (`drawpipe::dense`); its edge class is
@@ -1522,6 +1802,50 @@ pub fn fast_deposit_t(
             }
             None => {}
         },
+    }
+}
+
+/// Records a row of a record the deposit workers drew is remembered for (`Tally`): more than the steps between the
+/// copy of a record and the merge of its batch, or the background measurement of it.
+const TALLY: usize = 32;
+
+/// Of the newest records the deposit workers draw with their batches (ADR 0098), the rows each counted in: the screen
+/// measures the copy, the workers the record in its batch, and a row counts the record once, from whichever comes
+/// first (the copy, inline; the workers, when the measurement comes in the background); a row the workers do not
+/// measure (too few samples in the window, a row added after the view) counts from the copy. And the workers'
+/// statistics merged while the rows do not exist yet (`Ui::fold_merged`). Both start over with the statistics.
+#[derive(Default)]
+pub(super) struct Tally {
+    /// per record (`Frame::seq`), the rows (measurement, channel) it counted in; the last `TALLY` records
+    counted: std::collections::VecDeque<(u64, Vec<(Meas, usize)>)>,
+    pub waiting: crate::framestats::Folds,
+}
+
+impl Tally {
+    /// Whether row `key` of record `seq` is not in the statistics yet; from now on it is.
+    fn first(&mut self, seq: u64, key: (Meas, usize)) -> bool {
+        let i = match self.counted.iter().position(|e| e.0 == seq) {
+            Some(i) => i,
+            None => {
+                if self.counted.len() == TALLY {
+                    self.counted.pop_front();
+                }
+                self.counted.push_back((seq, Vec::new()));
+                self.counted.len() - 1
+            }
+        };
+        let keys = &mut self.counted[i].1;
+        let new = !keys.contains(&key);
+        if new {
+            keys.push(key);
+        }
+        new
+    }
+
+    /// The statistics start over (`Ui::clear_measurement_statistics`).
+    pub(super) fn clear(&mut self) {
+        self.counted.clear();
+        self.waiting.clear();
     }
 }
 
@@ -1615,11 +1939,95 @@ mod rate_tests {
             ui.now = 2.0;
             ui.force_trigger();
             assert!(!ui.seen.forced);
-            let take =
-                StepTake { got: 1, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+            let take = StepTake {
+                got: 1,
+                reread: 0,
+                folded: 0,
+                folded_reread: 0,
+                ta: 0.0,
+                td: 0.0,
+                renew: Renew::Keep,
+                deep_raw: false,
+                raw_rec: None,
+                live_pairs: false,
+                late: false,
+                latency: None,
+                target: None,
+                tapped: 0,
+                stood_in: 0,
+            };
             ui.step_rates(&take, 0.02, 1.0);
             assert!((ui.seen.rec_iv - 0.37).abs() < 1e-12);
         }
+    }
+
+    #[test]
+    fn only_a_drawn_new_frame_makes_a_step_new() {
+        let take = |got, reread, folded, folded_reread, late| StepTake {
+            got,
+            reread,
+            folded,
+            folded_reread,
+            ta: 0.0,
+            td: 0.0,
+            renew: Renew::Keep,
+            deep_raw: false,
+            raw_rec: None,
+            live_pairs: false,
+            late,
+            latency: None,
+            target: None,
+            tapped: 0,
+            stood_in: 0,
+        };
+        // a drawn new frame; one read again only; nothing
+        assert_eq!(take(1, 0, 0, 0, false).picture(), (true, false));
+        assert_eq!(take(1, 1, 0, 0, false).picture(), (false, false));
+        assert_eq!(take(0, 0, 0, 0, true).picture(), (false, true));
+        // Average: frames only folded wait for the next record (late); with the newest record drawn the step is new
+        assert_eq!(take(5, 0, 5, 0, false).picture(), (false, true));
+        assert_eq!(take(6, 0, 5, 0, false).picture(), (true, false));
+        // a re-read frame folded is neither new nor waiting; one drawn next to it does not make it new either
+        assert_eq!(take(1, 1, 1, 1, false).picture(), (false, false));
+        assert_eq!(take(2, 2, 1, 1, false).picture(), (false, false));
+        assert_eq!(take(3, 1, 1, 1, false).picture(), (true, false));
+        // a record that stood in for its batch, still drawn by the workers: new, and their batch still late
+        assert_eq!(StepTake { tapped: 1, stood_in: 1, ..take(0, 0, 0, 0, true) }.picture(), (true, true));
+    }
+
+    // Break it catches (unit 2026-12-08): the stand-in drawn with several maps (four channels at 1 us/div lost a quarter
+    // of their records a second to it), or left out with one channel (late steps of up to 17 % in the gate views), or
+    // drawn on a step that merged or drew already, without workers still drawing, under a longer persistence or
+    // without frames to draw.
+    #[test]
+    fn a_record_stands_in_for_its_batch_only_on_a_picture_of_one_map() {
+        let take = |late, renew| StepTake {
+            got: 0,
+            reread: 0,
+            folded: 0,
+            folded_reread: 0,
+            ta: 0.0,
+            td: 0.0,
+            renew,
+            deep_raw: false,
+            raw_rec: None,
+            live_pairs: false,
+            late,
+            latency: None,
+            target: None,
+            tapped: 0,
+            stood_in: 0,
+        };
+        let late = take(true, Renew::Clear);
+        assert!(late.stands_in(true, true, 1), "one channel: the stand-in");
+        for maps in [2, 3, 4, 8] {
+            assert!(!late.stands_in(true, true, maps), "{} maps: the picture held", maps);
+        }
+        assert!(!take(false, Renew::Clear).stands_in(true, true, 1), "the workers hold no batch");
+        assert!(!take(true, Renew::Keep).stands_in(true, true, 1), "the step merged or drew already");
+        assert!(!take(true, Renew::Decay(0.5)).stands_in(true, true, 1), "a timed persistence");
+        assert!(!late.stands_in(false, true, 1), "not the minimum persistence");
+        assert!(!late.stands_in(true, false, 1), "no frame to draw (the Average, off the fast path)");
     }
 
     #[test]
@@ -1631,8 +2039,23 @@ mod rate_tests {
         ui.seen.rec_t = 1.0;
         ui.now = 10.0;
         ui.force_trigger();
-        let mut take =
-            StepTake { got: 0, folded: 0, ta: 0.0, td: 0.0, renew: Renew::Keep, deep_raw: false, raw_rec: None };
+        let mut take = StepTake {
+            got: 0,
+            reread: 0,
+            folded: 0,
+            folded_reread: 0,
+            ta: 0.0,
+            td: 0.0,
+            renew: Renew::Keep,
+            deep_raw: false,
+            raw_rec: None,
+            live_pairs: false,
+            late: false,
+            latency: None,
+            target: None,
+            tapped: 0,
+            stood_in: 0,
+        };
         // Empty polls between the request and the capture must retain the exclusion.
         ui.step_rates(&take, 0.02, 1.0);
         take.got = 1;
@@ -1652,5 +2075,48 @@ mod rate_tests {
         ui.now = 20.0;
         ui.step_rates(&take, 0.02, 1.0);
         assert!((ui.seen.rec_iv - 0.817).abs() < 1e-12);
+    }
+
+    // Break it catches (draw-pipeline plan, step 2a): the frame loop drawing or counting a record the deposit workers
+    // draw with its batch (`Frame::drawn`), queued behind others or as the newest, or not keeping it as the record for
+    // its other readers; the picture held cleared or aged for it before the workers' merge brings it (minimum
+    // persistence: a blank step); a record of its own not drawn after it. Without workers (`keep_out`): no merge comes.
+    #[test]
+    fn a_record_the_workers_draw_is_kept_for_its_readers_and_not_drawn_again() {
+        let _out = crate::drawpipe::keep_out();
+        let shared: crate::board::HwShared = Default::default();
+        let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        (ui.m.run, ui.m.trig_level, ui.m.ch[0].offset) = (RunState::Run, 0.0, 0.0);
+        ui.step(0.02);
+        assert!(ui.fast_ok() && PERSIST[ui.m.persist].1 == 0.0);
+        assert_eq!(ui.counts.picture_records, None, "a step without a record adds no records");
+        let frame = |ui: &Ui, seq, drawn| crate::board::Frame {
+            seq,
+            drawn,
+            stamp: ui.m.hw_stamp,
+            dt: 1e-9,
+            pre: 2048,
+            ch: [(0..4096).map(|i| ((i as f32 - 2048.0) / 300.0).sin()).collect(), vec![], vec![], vec![]],
+            ..Default::default()
+        };
+        crate::board::lock(&shared).queue.push_back(frame(&ui, 1, false));
+        ui.step(0.02);
+        let held = ui.ph.map[0].clone();
+        assert!(held.iter().any(|&x| x > 0), "a record of its own drawn");
+        assert_eq!(ui.counts.picture_records, Some(1), "a new picture under minimum persistence: its one record");
+        let records = ui.counts.records;
+        let more = [frame(&ui, 2, true), frame(&ui, 3, true)];
+        crate::board::lock(&shared).queue.extend(more);
+        ui.step(0.02);
+        let rec = ui.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| (r.frame.seq, r.frame.drawn));
+        assert_eq!((rec, ui.counts.records - records), (Some((3, true)), 1), "the record for its readers");
+        assert_eq!((ui.counts.used, ui.counts.wfm_total), (1, 1), "neither drawn nor counted");
+        assert!(ui.ph.map[0] == held, "the picture held stays until the workers' merge");
+        assert_eq!((ui.counts.picture, ui.counts.picture_records), (Some(crate::stages::Picture::NoBatch), None));
+        assert_eq!(ui.m.status, TrigStatus::Triggered);
+        crate::board::lock(&shared).queue.push_back(frame(&ui, 4, false));
+        ui.step(0.02);
+        assert_eq!((ui.counts.used, ui.counts.wfm_total, ui.counts.picture), (2, 2, Some(crate::stages::Picture::New)));
+        assert_eq!(ui.counts.picture_records, Some(1));
     }
 }

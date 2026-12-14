@@ -192,9 +192,13 @@ impl Ui {
         self.apply_backlight();
     }
 
-    /// Writes the settings (not in tests: there `sys_path` is none). False: not written, the toast says why.
+    /// Writes the settings (not in tests: there `sys_path` is none). False: not written, the toast says why. Once close
+    /// has begun the change stays in RAM (drain.rs).
     pub(super) fn sys_save(&mut self) -> bool {
         let Some(p) = self.sys_path.clone() else { return true };
+        if self.close_keeps("settings") {
+            return true;
+        }
         if let Err(e) = self.sys.save(&p) {
             self.toast(&format!("Not saved: {}", e));
             return false;

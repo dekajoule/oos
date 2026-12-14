@@ -5,6 +5,7 @@
 //!
 //!   oos-ui                         on the scope: DRM/KMS display, touch, front panel, control FIFO
 //!   oos-ui --offline               start in offline mode: analog off, no demo on CH1-CH4
+//!   oos-ui --safe                  on the scope: start with the default setup, the card's copy set aside
 //!   oos-ui --script FILE           anywhere: run a command script off-screen and write screenshots (tests)
 //!   oos-ui --replay FRAME.bin --pre "<:WAV:PRE? string>"   show a captured raw frame (CH1) instead of the demo source
 //!   oos-ui --hw                    on the MHO900 by hand only (oos-mho-live, docs/mho.md "First acquisition"): the
@@ -41,15 +42,16 @@ mod pacing;
 mod perfguard;
 mod platform;
 mod protocols;
+mod scanout;
 mod scpi;
 mod shots;
 mod site;
 #[cfg(test)]
 mod soak;
 mod sparse;
+mod stages;
 mod store;
 mod trig;
-mod trignear;
 mod ui;
 mod vpu;
 mod wave;
@@ -62,8 +64,8 @@ use oos_remote::{announce, hislip, http, vxi11};
 // the model and the settings table (ADR 0064): their paths in this crate stay `crate::model` and the like
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
-    base64, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, sntp, ssh, sysconf,
-    system, usbtmc,
+    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, report,
+    shutdown, sntp, ssh, sysconf, system, usbtmc,
 };
 
 use gfx::Canvas;
@@ -140,6 +142,9 @@ fn main() {
     let foreign = p.foreign.clone();
     let drives = p.drives_hardware();
     oos_hal::model::init(p);
+    // the floors of the live compression, read now so that a setting that is not a whole number is named at the
+    // start (ADR 0114), not when a view first compresses
+    let _ = board::policy::compress::floors();
     // another board (docs/porting.md), or a build for a board without acquisition code (the MHO900, docs/mho.md): no
     // hardware source, the demo signal instead; on a board that takes them by hand, `--hw` and `--fpga-live` stay
     let by_hand = foreign.is_none() && <board::Active as board::Board>::LIVE_BY_HAND;
@@ -151,6 +156,9 @@ fn main() {
             .collect(),
         true => args,
     };
+    // the boot card's lines of the kernel log, read once on a helper thread (System info, :SYSTem:CARD?); it moves
+    // itself to the A53 first, also when a failed read is tried again from the frame loop or the SCPI thread
+    bootcard::start();
     // on the unit the frame loop and the acquisition thread (started with the source) keep the two A72 for themselves
     #[cfg(target_os = "linux")]
     if args.iter().any(|a| a == "--hw") {
@@ -230,7 +238,8 @@ fn main() {
 /// HiSLIP. VXI-11 stays on the scope, where port 111 is free. `OOS_DEMO_LOOP=<mask>` puts the generator on those
 /// channels, as a cable from the output would.
 fn serve(mut ui: Ui, args: &[String]) {
-    let (mut web, mut scpi, mut vxi, mut hislip, mut ann) = lan(false, args, &ui.acl());
+    let (mut web, mut scpi, mut vxi, mut hislip, mut ann) = lan(false, args, &ui.acl(), true);
+    ui.computer_listeners(vxi.service_port().is_some(), hislip.port());
     let mut cv = Canvas::new(ui.scr.w, ui.scr.h);
     let live = shots::Live::default();
     while !ui.asks.quit {
@@ -248,22 +257,26 @@ fn serve(mut ui: Ui, args: &[String]) {
 }
 
 /// The scope, where port 111 is free for VXI-11: the acquisition device is present, or the boot identity was read.
-/// A computer has neither, and accepts HiSLIP instead.
+/// A computer has neither, and accepts HiSLIP instead; the scope accepts it too with its switch (`hislip_listens`).
 fn on_scope() -> bool {
     std::path::Path::new("/dev/xdma0_bypass").exists()
         || matches!(oos_hal::model::platform().source, oos_hal::model::Source::Vendor)
 }
 
+/// oos-ui's version, which the identification page and the announcement name: oos-remote's own is not released.
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+
 /// SCPI, the web server, and whichever of VXI-11 and HiSLIP this machine accepts, plus the announcement. `acl`: the
-/// address list they check, the one the screen sets (`Ui::acl`).
+/// address list they check, the one the screen sets (`Ui::acl`); `hislip`: `remote.hislip` (`hislip_listens`).
 fn lan(
     scope: bool,
     args: &[String],
     acl: &netacl::Shared,
+    hislip: bool,
 ) -> (site::Web, scpi::Scpi, vxi11::Server<scpi::Program>, hislip::Server<scpi::Program>, announce::Announcer) {
-    let (web, scpi, vxi, hislip) = lan_servers(scope, args, acl);
+    let (web, scpi, vxi, hislip) = lan_servers(scope, args, acl, hislip);
     let services = announce::listening(web.port(), scpi.port(), vxi.service_port(), hislip.port());
-    let ann = announce::Announcer::open(&services);
+    let ann = announce::Announcer::open(&services, VERSION);
     (web, scpi, vxi, hislip, ann)
 }
 
@@ -272,15 +285,34 @@ fn lan_servers(
     scope: bool,
     args: &[String],
     acl: &netacl::Shared,
+    hislip_on: bool,
 ) -> (site::Web, scpi::Scpi, vxi11::Server<scpi::Program>, hislip::Server<scpi::Program>) {
     let mut web = site::Web::open(lan_port(args, "--web-port", 8080));
     let mut scpi = scpi::Scpi::open(lan_port(args, "--scpi-port", 5555));
     let mut vxi = if scope { vxi11::Server::open() } else { vxi11::Server::closed() };
     let hislip_port = lan_port(args, "--hislip-port", hislip::PORT);
-    let mut hislip = if scope { hislip::Server::closed() } else { hislip::Server::open(hislip_port) };
+    let mut hislip = hislip::Server::closed();
+    hislip.set_open(hislip_listens(scope, hislip_on).then_some(hislip_port));
     (web.acl, scpi.acl, vxi.acl, hislip.acl) = (acl.clone(), acl.clone(), acl.clone(), acl.clone());
-    web.offer(http::Offer { scpi_port: scpi.port(), vxi11: vxi.service_port().is_some(), hislip_port: hislip.port() });
+    web.offer(http::Offer {
+        scpi_port: scpi.port(),
+        vxi11: vxi.service_port().is_some(),
+        hislip_port: hislip.port(),
+        version: VERSION,
+    });
     (web, scpi, vxi, hislip)
+}
+
+/// Whether HiSLIP listens: on a computer always (it has no VXI-11), on the scope only with `remote.hislip`, which is
+/// off by default until HiSLIP ran on a unit (ADR 0102).
+fn hislip_listens(scope: bool, switch: bool) -> bool {
+    !scope || switch
+}
+
+/// HiSLIP's port tried again (`remote_services`, once a second) while it should listen and is not up: true when it
+/// came up, so the identification page and discovery are offered it.
+fn hislip_again(h: &mut hislip::Server<scpi::Program>, scope: bool, switch: bool, port: u16) -> bool {
+    hislip_listens(scope, switch) && h.listen_again(port)
 }
 
 fn lan_port(args: &[String], name: &str, d: u16) -> u16 {
@@ -453,12 +485,18 @@ fn hdmi_gpu_frame(
 /// Background of the HDMI workspace.
 const HDMI_BG: u32 = 0x0d1117;
 
-/// The GPU helper with the panel's scan-out buffers as targets 0 to 2 (the monitor's follow them, up to the helper's 8).
+/// The GPU helper started; it answers later (`Device::gpu_follow`).
 #[cfg(target_os = "linux")]
-fn start_gpu(disp: &drm::Display) -> Result<gpu::Gpu, String> {
+fn start_gpu() -> Result<gpu::Starting, String> {
     placement::pin_to_big_cores();
     placement::place(placement::Role::Ui);
-    let mut g = gpu::Gpu::start(gpu::HELPER)?;
+    gpu::Gpu::spawn(std::process::Command::new(gpu::HELPER), std::time::Instant::now())
+}
+
+/// The started helper with the panel's scan-out buffers as targets 0 to 2 (the monitor's follow them, up to the
+/// helper's 8).
+#[cfg(target_os = "linux")]
+fn gpu_targets(mut g: gpu::Gpu, disp: &drm::Display) -> Result<gpu::Gpu, String> {
     for i in 0..disp.buffers() {
         let (fd, pitch) = disp.export(i).map_err(|e| format!("export: {}", e))?;
         g.target_dmabuf(i, disp.width, disp.height, pitch, fd)?;
@@ -503,6 +541,9 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
         }
         if let Some(p) = ui.asks.shot.take() {
             save_shot(ui, cv, p, shot_n);
+        }
+        if let Some(p) = ui.asks.report.take() {
+            save_report(ui, cv, &p);
         }
     }
     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
@@ -591,6 +632,22 @@ fn save_shot(ui: &mut Ui, cv: &Canvas, p: String, n: &mut u32) {
     }
 }
 
+/// The problem report of the picture just made (ADR 0120, docs/report.md): for Report a problem (an empty `path`) to
+/// its page, else, as the control FIFO's `report <path>` asks, the tar into `path`, its size and checksum into the log.
+fn save_report(ui: &mut Ui, cv: &Canvas, path: &str) {
+    let r = cmd::report::gather(ui, Some(store::png_of(cv)), std::path::Path::new("/"));
+    if path.is_empty() {
+        return ui.report_made(r);
+    }
+    let p = std::path::Path::new(path);
+    let stem = p.file_stem().map_or("oos-report".into(), |s| s.to_string_lossy().into_owned());
+    let b = r.bundle(&stem);
+    match store::write_durable(p, &b.bytes) {
+        Ok(()) => eprintln!("oos-ui: report {}: {} bytes, sha256 {}", path, b.bytes.len(), b.sha256),
+        Err(e) => eprintln!("oos-ui: report {} not saved: {}", path, e),
+    }
+}
+
 /// Settings of the running oos-ui (key = value text, store.rs), kept in RAM for restarts within one boot.
 #[cfg(target_os = "linux")]
 const SETUP_FILE: &str = "/tmp/oos-ui.setup";
@@ -667,7 +724,7 @@ fn device_main(mut ui: Ui, args: &[String]) -> i32 {
     // start-up screen (ui/startup.rs) while the acquisition hardware starts; the own picture is its background
     let start_up = arg(args, "--start-up");
     power_on_picture(&mut ui, &mut disp, start_up.as_deref());
-    restore_settings(&mut ui);
+    restore_settings(&mut ui, args.iter().any(|a| a == "--safe"));
     let mut d = Device::new(ui, disp, inp, start_up, args);
     while !d.ui.asks.quit && !input::stop_requested() {
         d.pass();
@@ -719,10 +776,12 @@ fn power_on_picture(ui: &mut Ui, disp: &mut drm::Display, start_up: Option<&str>
 
 /// The settings of the last run in this boot, those of the scope itself and the SSH folder.
 #[cfg(target_os = "linux")]
-fn restore_settings(ui: &mut Ui) {
+fn restore_settings(ui: &mut Ui, safe: bool) {
     // settings survive a restart of oos-ui within one boot (rcS restarts it on the hardware after the cold boot)
     let setup_path = std::path::Path::new(SETUP_FILE);
-    if let Ok(t) = std::fs::read_to_string(setup_path) {
+    if safe {
+        ui::startup_store::safe_start(ui);
+    } else if let Ok(t) = std::fs::read_to_string(setup_path) {
         // what this build cannot take is left out, the rest stands (store::parse_setup_lenient)
         let (m, bad) = store::parse_setup_lenient(&t);
         for e in &bad {
@@ -786,9 +845,24 @@ fn memory_check(
     action
 }
 
-/// The frame in the GPU's work: its ticket, the panel buffer it fills, and the monitor's frame with its buffer.
+/// The GPU's work in flight. Only the panel ticket owns a screenshot demand group.
 #[cfg(target_os = "linux")]
-type GpuPending = (gpu::Ticket, usize, Option<(gpu::Ticket, usize)>);
+struct GpuPending {
+    panel: gpu::Ticket,
+    buffer: usize,
+    monitor: Option<(gpu::Ticket, usize)>,
+    capture: Option<shots::panel::Capture>,
+    /// what its picture shows, for the canvas it is read back into (`Reports::canvas`)
+    shown: ui::report::Shown,
+}
+
+#[cfg(target_os = "linux")]
+fn device_panel_read_back(live: &shots::Live, cv: &Canvas, capture: Option<shots::panel::Capture>) {
+    if let Some(capture) = capture {
+        capture.complete(cv);
+    }
+    live.picture_read_back(cv);
+}
 
 /// The frame loop of oos-ui on the scope: the screen, the panel and the monitor, the inputs, the network services and
 /// the GPU, with the clocks of what it does now and then. The fields are in the reverse order of their making, so
@@ -810,6 +884,8 @@ struct Device {
     gpu_failed: bool,
     gpu_want: bool,
     gpu: Option<gpu::Gpu>,
+    /// the helper between its start and its answer: the CPU draws meanwhile
+    gpu_starting: Option<gpu::Starting>,
     frame_n: u64,
     hdmi_t: Option<std::time::Instant>,
     hdmi_cv: Option<Canvas>,
@@ -820,7 +896,7 @@ struct Device {
     listen_t: Option<std::time::Instant>,
     mdns_now: Option<mdns::Config>,
     mdns: mdns::Mdns,
-    remote_now: Option<[bool; 6]>,
+    remote_now: Option<[bool; 7]>,
     hislip: hislip::Server<scpi::Program>,
     vxi: vxi11::Server<scpi::Program>,
     scpi: scpi::Scpi,
@@ -829,6 +905,7 @@ struct Device {
     live: shots::Live,
     scpi_port: u16,
     web_port: u16,
+    hislip_port: u16,
     scope: bool,
     eth_t: Option<std::time::Instant>,
     eth_t0: std::time::Instant,
@@ -877,9 +954,11 @@ impl Device {
         let eth_t0 = Instant::now();
         let eth_t: Option<Instant> = None;
         input::install_signal_handlers();
-        // the scope accepts VXI-11, a computer HiSLIP instead; the scope announces itself by name (mdns.rs below)
+        // the scope accepts VXI-11, a computer HiSLIP instead (the scope too with its switch); the scope announces
+        // itself by name (mdns.rs below)
         let scope = on_scope();
         let (web_port, scpi_port) = (lan_port(args, "--web-port", 8080), lan_port(args, "--scpi-port", 5555));
+        let hislip_port = lan_port(args, "--hislip-port", hislip::PORT);
         // who may update or control the scope over the network: net.allow (docs/network.md 6), read here at the start;
         // the servers share the list with Remote services > Allowed, which sets it after a change and runs the firewall
         // again
@@ -888,10 +967,10 @@ impl Device {
         if std::path::Path::new(remote::FIREWALL).exists() {
             ui.set_allow_runner(remote::script_runner());
         }
-        let (web, scpi, vxi, hislip) = lan_servers(scope, args, &acl);
-        // System > Network > Remote services, as applied: web, SCPI, VXI-11, SSH and its password login (None: not yet,
-        // at the start)
-        let remote_now: Option<[bool; 6]> = None;
+        let (web, scpi, vxi, hislip) = lan_servers(scope, args, &acl, ui.sys.remote_hislip);
+        // System > Network > Remote services, as applied: web, SCPI, VXI-11, SSH and its password login, USB network,
+        // HiSLIP (None: not yet, at the start)
+        let remote_now: Option<[bool; 7]> = None;
         // the name on the network and the mDNS responder (mdns.rs), as applied; looked at once a second
         let mdns = mdns::Mdns::new(None);
         let mdns_now: Option<mdns::Config> = None;
@@ -907,6 +986,7 @@ impl Device {
         // System > Graphics = GPU: the helper, the layers of the panel and of the monitor's own layout, the monitor's
         // settings line; `gpu_failed`: the GPU did not start or failed, the CPU draws until the setting changes
         let gpu: Option<gpu::Gpu> = None;
+        let gpu_starting: Option<gpu::Starting> = None;
         let (gpu_want, gpu_failed) = (false, false);
         // the GPU's start is told on screen only when the setting was changed, not at every power-on (GPU is the
         // default)
@@ -947,6 +1027,7 @@ impl Device {
             gpu_failed,
             gpu_want,
             gpu,
+            gpu_starting,
             frame_n,
             hdmi_t,
             hdmi_cv,
@@ -964,6 +1045,7 @@ impl Device {
             live: Default::default(),
             scpi_port,
             web_port,
+            hislip_port,
             scope,
             eth_t,
             eth_t0,
@@ -1049,15 +1131,17 @@ impl Device {
     /// 2026-11-26).
     fn show_finished_frame(&mut self) {
         let Some(g) = self.gpu.as_mut().filter(|g| self.gpu_pending.is_some() && g.answered()) else { return };
-        let Some((tp, bp, th)) = self.gpu_pending.take() else { return };
-        let back = tp.reads();
+        let Some(GpuPending { panel, buffer, monitor, capture, shown }) = self.gpu_pending.take() else { return };
+        let mut mark = stages::Mark::now();
+        let back = panel.reads();
         let r = (|| -> Result<(), String> {
-            g.collect(tp, Some(&mut self.cv))?;
+            g.collect(panel, Some(&mut self.cv))?;
             if back {
-                self.live.picture_read_back(&self.cv);
+                self.ui.reports.canvas = shown;
+                device_panel_read_back(&self.live, &self.cv, capture);
             }
-            self.disp.flip(bp);
-            if let Some((t2, b2)) = th {
+            self.disp.flip(buffer);
+            if let Some((t2, b2)) = monitor {
                 g.collect(t2, None)?;
                 if let Some(h) = self.hdmi.as_mut() {
                     h.flip_scaled(b2);
@@ -1065,8 +1149,10 @@ impl Device {
             }
             Ok(())
         })();
+        mark.lap(stages::Stage::Show);
         if let Err(e) = r {
-            (self.gpu, self.gpu_failed, self.hdmi_gpu, self.gpu_pending) = (None, true, None, None);
+            self.cancel_panel_captures();
+            (self.gpu, self.gpu_failed, self.hdmi_gpu) = (None, true, None);
             eprintln!("oos-ui: GPU frame: {}", e);
             self.ui.toast("GPU failed: drawing on the CPU");
         }
@@ -1081,16 +1167,15 @@ impl Device {
     /// asked for first.
     fn frame_due(&mut self) -> bool {
         let now = std::time::Instant::now();
+        // the panel's flip events: read by its charges on the timer, here and in the wait on the flip clock
+        self.disp.read_in_step(!self.flip_clock());
         if !self.flip_clock() {
-            pacing::set_period(None);
-            return pacing::timer_due(now, self.last);
+            return pacing::look(pacing::steps(), None, now, self.last, false);
         }
         self.disp.read_events(0);
         if let Some(seq) = self.disp.take_vblank() {
             self.pacer.vblank(seq, now);
         }
-        // the panel's period while its vblanks come, the timer's while the pacer has fallen back to it
-        pacing::set_period((!self.pacer.on_timer(now)).then(|| self.disp.refresh_hz()));
         self.disp.ask_vblank(self.pacer.next(), now);
         let fallbacks = self.pacer.fallbacks;
         // only the panel's flip holds a step: the GPU helper's last frame is waited for inside the step, after this
@@ -1098,7 +1183,9 @@ impl Device {
         // 10 us/div (19 ms) and its frame on the GPU (10 to 16 ms) no longer fitted into three vblanks (30.8 ms) and
         // the screen fell to 23 pictures a second (unit 2026-11-25)
         let busy = self.disp.flip_pending();
-        let due = self.pacer.due(now, self.last, busy);
+        // the step clock: the panel's period while its vblanks come, the timer's while the pacer has fallen back to it
+        let hz = self.disp.refresh_hz();
+        let due = pacing::look(pacing::steps(), Some((&mut self.pacer, hz)), now, self.last, busy);
         if self.pacer.fallbacks != fallbacks && self.pacer.fallbacks.is_power_of_two() {
             eprintln!("oos-ui: no vblank event for 50 ms: the frames on the timer ({} times)", self.pacer.fallbacks);
         }
@@ -1159,24 +1246,29 @@ impl Device {
         }
     }
 
-    /// The ports the web page offers to the browser (SCPI, VXI-11, HiSLIP), as they are open now.
+    /// The ports the web page offers to the browser (SCPI, VXI-11, HiSLIP), as they are open now; on a computer the
+    /// Remote services page shows VXI-11 and HiSLIP as they are, since there they do not follow their switches.
     fn offer_ports(&mut self) {
-        self.web.offer(http::Offer {
-            scpi_port: self.scpi.port(),
-            vxi11: self.vxi.service_port().is_some(),
-            hislip_port: self.hislip.port(),
-        });
+        let (vxi11, hislip_port) = (self.vxi.service_port().is_some(), self.hislip.port());
+        self.web.offer(http::Offer { scpi_port: self.scpi.port(), vxi11, hislip_port, version: VERSION });
+        if !self.scope {
+            self.ui.computer_listeners(vxi11, hislip_port);
+        }
     }
 
-    /// The services follow their switches: the ports were opened at the start, SSH (oos-ssh) and the USB network
-    /// (oos-gadget) are started by rcS.
+    /// The services follow their switches: the ports were opened at the start (HiSLIP as its switch was then), SSH
+    /// (oos-ssh) and the USB network (oos-gadget) are started by rcS.
     fn remote_services(&mut self) {
         let s = &self.ui.sys;
-        let want = [s.remote_web, s.remote_scpi, s.remote_vxi11, s.remote_ssh, s.ssh_password, s.usb_net];
+        let want =
+            [s.remote_web, s.remote_scpi, s.remote_vxi11, s.remote_ssh, s.ssh_password, s.usb_net, s.remote_hislip];
         if self.remote_now != Some(want) {
-            let was = self.remote_now.unwrap_or([true, true, true, want[3], want[4], want[5]]);
+            let was = self.remote_now.unwrap_or([true, true, true, want[3], want[4], want[5], want[6]]);
             if want[0] != was[0] {
                 self.web.set_open(want[0].then_some(self.web_port));
+                if !want[0] {
+                    self.live.web_closed();
+                }
             }
             if want[1] != was[1] {
                 self.scpi.set_open(want[1].then_some(self.scpi_port));
@@ -1191,16 +1283,21 @@ impl Device {
             if want[5] != was[5] {
                 gadget::apply();
             }
+            if want[6] != was[6] {
+                self.hislip.set_open(hislip_listens(self.scope, want[6]).then_some(self.hislip_port));
+            }
             self.offer_ports();
             self.remote_now = Some(want);
         }
         // a port the oos-ui before this one still held at the start is tried again once a second, while its switch
-        // is on: before, SCPI and the web page stayed off until the next start (#212)
+        // is on: before, SCPI, the web page and HiSLIP stayed off until the next start (#212)
         if self.listen_t.is_none_or(|t| t.elapsed().as_secs() >= 1) {
             self.listen_t = Some(std::time::Instant::now());
             let web = want[0] && self.web.listen_again(self.web_port);
             let scpi = want[1] && self.scpi.listen_again(self.scpi_port);
-            if web || scpi {
+            // HiSLIP too; its mDNS service follows within a second (`mdns_names` reads the listener)
+            let hislip = hislip_again(&mut self.hislip, self.scope, want[6], self.hislip_port);
+            if web || scpi || hislip {
                 self.offer_ports();
             }
         }
@@ -1232,7 +1329,7 @@ impl Device {
         self.scpi.poll(&mut self.ui, &self.cv);
         self.vxi.poll_async(&mut |program| self.scpi.poll_program(&mut self.ui, &self.cv, program));
         self.hislip.poll_async(&mut |program| self.scpi.poll_program(&mut self.ui, &self.cv, program));
-        for c in self.web.poll(&mut site::Ctx::new(&mut self.ui, &self.cv, &mut self.scpi).with_live(&self.live)) {
+        for c in self.web.poll(&mut site::Ctx::new(&mut self.ui, &self.cv, &mut self.scpi).with_panel(&self.live)) {
             if let cmd::Out::Shot(p) = cmd::run(&mut self.ui, &c) {
                 self.ui.asks.shot = Some(p);
             }
@@ -1244,8 +1341,18 @@ impl Device {
         use std::time::Instant;
         let dt = self.last.elapsed().as_secs_f64().min(0.2);
         self.last = Instant::now();
+        pacing::begin(pacing::steps(), self.flip_clock().then(|| (&self.pacer, self.disp.refresh_hz())), self.last);
         let t0 = Instant::now();
+        // the stage clocks with their tails (`:SYSTem:PIPeline:STAGes?`, ADR 0088)
+        let mut mark = stages::Mark::now();
+        // the flips that completed retire their buffers before the step's merge reads the outputs' capacity (on the
+        // timer clock nothing else has read their events since the last frame; on the flip clock `frame_due` did)
+        self.disp.retire();
+        if let Some(h) = self.hdmi.as_mut() {
+            h.retire();
+        }
         self.ui.step(dt);
+        mark.lap(stages::Stage::Step);
         let t1 = Instant::now();
         self.ui.set_hdmi_present(self.hdmi.is_some());
         let hdmi_frame = self.hdmi.is_some() && (self.frame_n + 1).is_multiple_of(2);
@@ -1263,12 +1370,15 @@ impl Device {
             (self.ui.times.gpu, self.ui.times.gpu_screens) = (None, None);
             self.ui.render(&mut self.cv);
         }
+        mark.lap(stages::Stage::Render);
         let t2 = Instant::now();
         if !drawn {
             self.disp.present(&self.cv);
+            self.live.panel.presented(&self.cv, self.disp.holding());
         }
         self.frame_n += 1;
         self.hdmi_picture(hdmi_frame, hdmi_done);
+        mark.lap(stages::Stage::Present);
         let t3 = Instant::now();
         self.hdmi_watch();
         self.ui.hdmi.out = self.hdmi.as_ref().map(|h| (h.width as u32, h.height as u32));
@@ -1279,35 +1389,62 @@ impl Device {
         self.chores();
     }
 
+    /// Release both the submitted and waiting readers before tearing down the renderer.
+    fn cancel_panel_captures(&mut self) {
+        self.gpu_pending = None;
+        self.live.panel.cancel_queued();
+    }
+
     /// System > Graphics: the helper follows the setting.
     fn gpu_follow(&mut self) {
         if self.ui.sys.gpu != self.gpu_want {
             self.gpu_changed = self.frame_n > 0;
             (self.gpu_want, self.gpu_failed) = (self.ui.sys.gpu, false);
-            if self.gpu.take().is_some() {
+            self.cancel_panel_captures();
+            // a helper still starting is killed and reaped as a running one
+            if self.gpu.take().is_some() | self.gpu_starting.take().is_some() {
                 eprintln!("oos-ui: GPU off");
-            }
-            (self.hdmi_gpu, self.gpu_pending) = (None, None);
-        }
-        if self.gpu_want && self.gpu.is_none() && !self.gpu_failed {
-            match start_gpu(&self.disp) {
-                Ok(g) => {
-                    eprintln!("oos-ui: GPU on");
-                    if self.gpu_changed {
-                        self.ui.toast("Graphics: GPU");
-                    }
-                    self.gpu = Some(g);
-                }
-                Err(e) => {
-                    self.gpu_failed = true;
-                    eprintln!("oos-ui: GPU: {}", e);
-                    if self.gpu_changed {
-                        self.ui.toast(&format!("No GPU ({}): drawing on the CPU", e));
-                    }
-                }
             }
             self.hdmi_gpu = None;
         }
+        if !self.gpu_want || self.gpu.is_some() || self.gpu_failed {
+            return;
+        }
+        // the helper opens Mesa and the GPU before it answers: the CPU draws until then. Its socket is not in the
+        // wait of `inputs`: the answer would end every wait at once and the loop would spin until the next frame, so
+        // it is taken here, once a frame, and the take-over comes at most one frame after it
+        let started = match self.gpu_starting.take() {
+            Some(s) => s.poll(std::time::Instant::now()),
+            None => match start_gpu() {
+                Ok(s) => gpu::Started::Waiting(s),
+                Err(e) => gpu::Started::Failed(e),
+            },
+        };
+        let r = match started {
+            gpu::Started::Waiting(s) => {
+                self.gpu_starting = Some(s);
+                return;
+            }
+            gpu::Started::Ready(g) => gpu_targets(g, &self.disp),
+            gpu::Started::Failed(e) => Err(e),
+        };
+        match r {
+            Ok(g) => {
+                eprintln!("oos-ui: GPU on");
+                if self.gpu_changed {
+                    self.ui.toast("Graphics: GPU");
+                }
+                self.gpu = Some(g);
+            }
+            Err(e) => {
+                self.gpu_failed = true;
+                eprintln!("oos-ui: GPU: {}", e);
+                if self.gpu_changed {
+                    self.ui.toast(&format!("No GPU ({}): drawing on the CPU", e));
+                }
+            }
+        }
+        self.hdmi_gpu = None;
     }
 
     /// The frame on the GPU when it runs: (drawn, the monitor's picture done); a failure hands the drawing back to
@@ -1319,8 +1456,8 @@ impl Device {
         if let Some(g) = self.gpu.as_mut() {
             let r: Result<(), String> = (|| {
                 // the picture comes back only for someone who wants it: the web page, a screenshot, and twice a
-                // second for SCPI and the rest
-                let shot = self.ui.asks.shot.is_some();
+                // second for SCPI and the rest; a screenshot and a report get the frame of their step
+                let shot = self.ui.asks.picture_now();
                 // and every frame for a monitor that gets the panel's picture from the CPU (its buffers could not be
                 // given to the GPU), else it would show a picture up to half a second old
                 let hdmi_cpu = self.hdmi.is_some() && self.hdmi_gpu == Some(false);
@@ -1329,17 +1466,20 @@ impl Device {
                 let tl = Instant::now();
                 self.gl.draw(&mut self.ui, self.cv.w, self.cv.h, false);
                 let layers = tl.elapsed().as_secs_f32() * 1e3;
+                // what this frame shows, for the canvas once its picture is read back (`/report.tar`)
+                let shown_now = self.ui.shown();
                 // 2. the last frame: shown once it is done (its picture into `cv` when it was asked for)
                 let mut wait = 0.0;
-                if let Some((tp, bp, th)) = self.gpu_pending.take() {
-                    let back = tp.reads();
-                    g.collect(tp, Some(&mut self.cv))?;
+                if let Some(GpuPending { panel, buffer, monitor, capture, shown }) = self.gpu_pending.take() {
+                    let back = panel.reads();
+                    g.collect(panel, Some(&mut self.cv))?;
                     if back {
-                        self.live.picture_read_back(&self.cv);
+                        self.ui.reports.canvas = shown;
+                        device_panel_read_back(&self.live, &self.cv, capture);
                     }
                     wait += g.times.wait;
-                    self.disp.flip(bp);
-                    if let Some((t2, b2)) = th {
+                    self.disp.flip(buffer);
+                    if let Some((t2, b2)) = monitor {
                         g.collect(t2, None)?;
                         if let Some(h) = self.hdmi.as_mut() {
                             h.flip_scaled(b2);
@@ -1351,16 +1491,21 @@ impl Device {
                 if let (Some(h), None) = (self.hdmi.as_ref(), self.hdmi_gpu) {
                     self.hdmi_gpu = Some(hdmi_targets(g, h, self.hdmi_base)?);
                 }
-                // 3. this frame to the GPU (into the buffer neither shown nor waiting to be); a screenshot waits for
-                // it, so it is of this frame
-                let b = self.disp.free();
+                // 3. this frame to the GPU, into a buffer charged for it; a shot waits for it. With every buffer in use
+                // the panel's picture holds, the monitor's too when the GPU makes it (not the CPU's copy of an older
+                // `cv`), and a shot waits for a step whose frame was sent (`chores`)
+                let Some(b) = self.disp.free() else {
+                    hdmi_done = self.hdmi_gpu == Some(true) && hdmi_frame;
+                    return Ok(());
+                };
                 let full = gfx::Rect::new(0, 0, self.cv.w, self.cv.h);
-                let tp = g.submit(b, None, &[self.gl.quad(&self.ui, full, full, false, false)], read)?;
+                let capture = self.live.panel.take();
+                let tp =
+                    g.submit(b, None, &[self.gl.quad(&self.ui, full, full, false, false)], read || capture.is_some())?;
                 let copy = g.times.copy;
-                let th = match (self.hdmi.as_ref(), self.hdmi_gpu, hdmi_frame) {
-                    (Some(h), Some(true), true) => {
-                        let b2 = h.free();
-                        Some((
+                let th = match (self.hdmi.as_mut(), self.hdmi_gpu, hdmi_frame) {
+                    (Some(h), Some(true), true) => match h.free() {
+                        Some(b2) => Some((
                             hdmi_gpu_frame(
                                 &mut self.ui,
                                 g,
@@ -1371,14 +1516,16 @@ impl Device {
                                 (self.hdmi_base + b2, false),
                             )?,
                             b2,
-                        ))
-                    }
+                        )),
+                        None => None,
+                    },
                     _ => None,
                 };
                 hdmi_done = th.is_some() || (self.hdmi_gpu == Some(true) && hdmi_frame);
                 if shot {
                     g.collect(tp, Some(&mut self.cv))?;
-                    self.live.picture_read_back(&self.cv);
+                    self.ui.reports.canvas = shown_now;
+                    device_panel_read_back(&self.live, &self.cv, capture);
                     self.disp.flip(b);
                     if let Some((t2, b2)) = th {
                         g.collect(t2, None)?;
@@ -1387,7 +1534,8 @@ impl Device {
                         }
                     }
                 } else {
-                    self.gpu_pending = Some((tp, b, th));
+                    self.gpu_pending =
+                        Some(GpuPending { panel: tp, buffer: b, monitor: th, capture, shown: shown_now });
                 }
                 let t = g.times;
                 self.ui.times.gpu = Some([layers, copy, wait, t.upload, t.draw, t.read]);
@@ -1398,8 +1546,8 @@ impl Device {
             match r {
                 Ok(()) => drawn = true,
                 Err(e) => {
-                    (self.gpu, self.gpu_failed, self.hdmi_gpu, self.gpu_pending, hdmi_done) =
-                        (None, true, None, None, false);
+                    self.cancel_panel_captures();
+                    (self.gpu, self.gpu_failed, self.hdmi_gpu, hdmi_done) = (None, true, None, false);
                     eprintln!("oos-ui: GPU frame: {}", e);
                     self.ui.toast("GPU failed: drawing on the CPU");
                 }
@@ -1443,11 +1591,14 @@ impl Device {
         if self.hdmi_on && self.hdmi_t.is_none_or(|t| t.elapsed().as_secs() >= 3) {
             self.hdmi_t = Some(Instant::now());
             match self.hdmi.take() {
+                // a frame the helper still makes in it: closed once that is collected or the helper reaped, looked at
+                // again next frame
+                Some(h) if !h.connected() && h.in_gpu_work() => (self.hdmi, self.hdmi_t) = (Some(h), None),
                 Some(h) if !h.connected() => {
                     eprintln!("oos-ui: HDMI disconnected");
                     h.close();
                     self.hdmi_cv = None;
-                    // a frame of it still in work is collected, not shown
+                    // its buffers are no GPU targets any more
                     self.hdmi_gpu = None;
                 }
                 Some(h) => self.hdmi = Some(h),
@@ -1479,8 +1630,12 @@ impl Device {
             self.led_mask = lm;
             self.led_t = Instant::now();
         }
-        if let Some(p) = self.ui.asks.shot.take() {
+        // of a step whose picture went to the panel: a held one waits (its `cv` may be older, from the GPU)
+        if let Some(p) = self.ui.asks.shot.take_if(|_| !self.disp.holding()) {
             save_shot(&mut self.ui, &self.cv, p, &mut self.shot_n);
+        }
+        if let Some(p) = self.ui.asks.report.take_if(|_| !self.disp.holding()) {
+            save_report(&mut self.ui, &self.cv, &p);
         }
         for c in self.ui.asks.panel.drain(..) {
             self.inp.send(&board::board().panel_cmd(c));
@@ -1533,22 +1688,65 @@ impl Device {
         self.startup_store.flush(store::setup_text(self.ui.setup_model()));
     }
 
-    /// Goodbyes on the network (SIGTERM, quit), LEDs off, the monitor closed and the panel restored.
-    fn close(mut self) {
-        self.flush_setup();
-        // goodbyes on the network (SIGTERM, quit)
-        self.mdns.stop();
-        self.inp.set_leds(0);
-        // the clocks' minimums as they were before RUN
-        clockfloor::running(false);
-        if let Some(h) = self.hdmi.take() {
-            h.close();
-        }
-        self.disp.restore();
-        // the panel's DRM file and the inputs' descriptors are closed by the kernel when the process ends, after the
-        // other parts are dropped
-        self.disp.keep_open();
-        self.inp.keep_open();
+    /// The end of oos-ui (quit, SIGTERM, the memory exit) within one deadline (`shutdown::close`, docs/boot.md
+    /// "Closing oos-ui"): the setup flushed, goodbyes on the network, LEDs off, every worker asked to stop and waited
+    /// for, then the monitor closed and the panel restored, once the GPU helper that draws into them is gone.
+    fn close(self) {
+        let Device {
+            mut startup_store,
+            mut mdns,
+            mut inp,
+            gpu,
+            gpu_pending,
+            gpu_starting,
+            hdmi,
+            disp,
+            ui,
+            live,
+            web,
+            scpi,
+            vxi,
+            hislip,
+            ..
+        } = self;
+        let text = store::setup_text(ui.setup_model());
+        shutdown::close(
+            &shutdown::DEVICE,
+            // the writer is dropped with its flush, so a writer that has nothing left to do is not waited for
+            move |until| startup_store.flush_until(text, until),
+            || {
+                // goodbyes on the network
+                let mut pending: Vec<_> = mdns.stopping().into_iter().collect();
+                inp.set_leds(0);
+                // the clocks' minimums as they were before RUN
+                clockfloor::running(false);
+                // the screen's job workers and services see their channels closed, the live picture's encoder its
+                // end; a worker owns what it works on, so nothing it uses is freed here
+                drop((ui, live, gpu_pending, web, scpi, vxi, hislip));
+                pending.extend(shutdown::workers());
+                pending.extend(gpu.map(gpu::Gpu::stopping));
+                pending.extend(gpu_starting.map(gpu::Starting::stopping));
+                pending
+            },
+            disp,
+            hdmi,
+        );
+        // the inputs' descriptors are closed by the kernel when the process ends, after the other parts are dropped
+        inp.keep_open();
+    }
+}
+
+/// The panel and the monitor at the end of oos-ui (`shutdown::close`).
+#[cfg(target_os = "linux")]
+impl shutdown::Display for drm::Display {
+    fn close(self) {
+        drm::Display::close(self)
+    }
+    fn restore(&mut self) {
+        drm::Display::restore(self)
+    }
+    fn keep_open(self) {
+        drm::Display::keep_open(self)
     }
 }
 
@@ -1649,6 +1847,29 @@ fn pick_addresses(mut v: Vec<(String, std::net::Ipv4Addr, bool)>) -> ((String, S
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Break it catches: HiSLIP on the scope without its switch (it is not yet verified on a unit, ADR 0102), or a
+    // switch that also closes HiSLIP on a computer, which has no VXI-11 in its place
+    #[test]
+    fn hislip_listens_on_a_computer_and_on_the_scope_only_with_its_switch() {
+        assert!(hislip_listens(false, false) && hislip_listens(false, true));
+        assert!(!hislip_listens(true, false) && hislip_listens(true, true));
+    }
+
+    // Break it catches: HiSLIP left closed after its port was held at the start (#212) while its switch says on, or
+    // opened by the retry on a scope whose switch is off
+    #[test]
+    fn hislip_is_tried_again_while_it_should_listen() {
+        let held = net6::tcp(0).unwrap();
+        let port = held.local_addr().unwrap().port();
+        let mut h = hislip::Server::<scpi::Program>::closed();
+        h.set_open(hislip_listens(true, true).then_some(port));
+        assert!(h.port().is_none() && !hislip_again(&mut h, true, true, port), "held");
+        drop(held);
+        assert!(!hislip_again(&mut h, true, false, port) && h.port().is_none(), "switch off: stays closed");
+        assert!(hislip_again(&mut h, true, true, port) && h.port() == Some(port));
+        assert!(!hislip_again(&mut h, false, false, port), "up already");
+    }
 
     #[test]
     fn automatic_saving_without_a_startup_screen_is_admitted() {

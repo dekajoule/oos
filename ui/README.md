@@ -1,7 +1,8 @@
 # oos-ui: the OOS scope screen
 
-Rust, no dependencies besides `libc`. Software renderer into a RAM canvas, shown through DRM/KMS dumb buffers with page
-flips (no GPU, no compositor). Runs on the DHO900 under OOS (Linux 6.12, initramfs) as one static binary (~1 MB).
+Rust, no dependencies besides `libc` and, through `oos-hal`, the crates of the update (`../tools/crates.txt`). Software
+renderer into a RAM canvas, shown through DRM/KMS dumb buffers with page flips (no GPU, no compositor). Runs on the
+DHO900 under OOS (Linux 6.12, initramfs) as one static binary (~1 MB).
 
 Runs on the unit at 30 fps. Data sources: the acquisition hardware (`--hw --afe`), the built-in demo generator, or the
 replay of a captured raw frame. Notes dated below describe the state on that day.

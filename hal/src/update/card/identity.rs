@@ -37,12 +37,7 @@ fn controller(sys: &Path, expected: &str) -> io::Result<()> {
         return Err(io::Error::other("card is a partition, not the whole SD device"));
     }
     let device = fs::canonicalize(sys.join("device"))?;
-    if device.components().any(|part| {
-        part.as_os_str()
-            .to_string_lossy()
-            .strip_prefix(expected)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-    }) {
+    if crate::target::on_card_controller(&device, expected) {
         Ok(())
     } else {
         Err(io::Error::other("card is not on the board's SD controller"))
@@ -62,6 +57,23 @@ mod tests {
         assert!(check_with_images(&file, false).is_err());
         assert!(check(&file).is_ok());
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn controller_resolves_aliased_sysfs_device() {
+        let root = std::env::temp_dir().join(format!("oos-card-controller-alias-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let expected = crate::target::ACTIVE.card_controller;
+        let device = root.join(format!("{expected}.mmc/mmc_host/mmc1/mmc1:0001"));
+        let block = device.join("block/mmcblk1");
+        fs::create_dir_all(&block).unwrap();
+        symlink("../..", block.join("device")).unwrap();
+        let sys = root.join("179:8");
+        symlink(&block, &sys).unwrap();
+
+        let verdict = controller(&sys, expected);
+        fs::remove_dir_all(root).unwrap();
+        verdict.unwrap();
     }
 
     #[test]

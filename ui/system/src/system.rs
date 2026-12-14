@@ -153,6 +153,22 @@ pub fn lower_priority() {
     }
 }
 
+/// The build of the running image as `/etc/oos-build` names it (its first word: `20261201-100152`), read once and kept;
+/// None without the file (a computer, a test) or when it is empty. The start-up screen, System > Update, About and
+/// `*IDN?` take it from here, so a query reads no file.
+pub fn running_build() -> Option<&'static str> {
+    static BUILD: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    BUILD.get_or_init(|| build_of(&std::fs::read_to_string("/etc/oos-build").unwrap_or_default())).as_deref()
+}
+
+/// The build named by the text of `/etc/oos-build`: its first word, kept only of letters, digits and `-._`, so it
+/// never carries a field separator into a remote answer; None when nothing is left.
+pub fn build_of(text: &str) -> Option<String> {
+    let first = text.split_whitespace().next().unwrap_or("");
+    let b: String = first.chars().filter(|c| c.is_ascii_alphanumeric() || "-._".contains(*c)).collect();
+    (!b.is_empty()).then_some(b)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -257,5 +273,13 @@ mod tests {
         .join()
         .unwrap();
         assert_eq!(affinity(), outside);
+    }
+
+    #[test]
+    fn the_build_is_the_first_word_of_the_file_without_separators() {
+        assert_eq!(build_of("20261201-100152 abc123 dirty\n").as_deref(), Some("20261201-100152"));
+        assert_eq!(build_of("2026,12;01\n").as_deref(), Some("20261201"));
+        assert_eq!(build_of("  \n"), None);
+        assert_eq!(build_of(""), None);
     }
 }

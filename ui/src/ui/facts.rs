@@ -4,8 +4,8 @@
 //! Numbers a controller can ask for: one measurement, and the figures on the power, spectrum, magnetic, inverter,
 //! double-pulse and bandwidth pages. A source is a channel or a ref slot. A missing wave is an empty number.
 
+use super::scpi_operations::Awaited;
 use super::*;
-use oos_dsp::bandwidth;
 use oos_dsp::dpt::{self, Fourth};
 use oos_dsp::magnetic::{self, Geom};
 use oos_dsp::measure::Meas;
@@ -34,13 +34,42 @@ impl Ui {
         (self.sources.a, self.sources.b)
     }
 
+    /// Measurement `k` of `id` for a remote query: only of a capture of the current settings (`measured_capture_current`;
+    /// the query waits for a newer one, 9.9E37 meanwhile), and a value still on the worker is waited for
+    /// (`meas_number_waits`), both through the query's fence (ADR 0109).
     pub(crate) fn fact_meas(&self, k: Meas, id: WaveId) -> f64 {
+        let capture = matches!(id, WaveId::Ch(_));
+        let wait = || self.query_awaits(Awaited::Measure { capture, value: Some((id, k)) });
+        if capture && !self.measured_capture_current() {
+            wait();
+            return f64::NAN;
+        }
+        let value = self.meas_number(id, k);
+        if !value.is_finite() && self.meas_number_waits(id, k) {
+            wait();
+        }
+        value
+    }
+
+    /// Measurement `k` of `id` as the strip shows it, for a remote query that never waits (`:MEASure:STRip?`,
+    /// `:MEASure:READout?`): what there is now, 9.9E37 for a value still on the worker.
+    pub(crate) fn fact_meas_now(&self, k: Meas, id: WaveId) -> f64 {
         self.meas_number(id, k)
+    }
+
+    /// Pair measurement `k` (an entry of `PAIRS`) of `a` and `b` for a remote query: a channel's only of a capture of
+    /// the current settings, as `fact_meas`; a value still on the pair worker is answered as 9.9E37 at once.
+    pub(crate) fn fact_pair(&self, k: usize, a: WaveId, b: WaveId) -> f64 {
+        if [a, b].iter().any(|id| matches!(id, WaveId::Ch(_))) && !self.measured_capture_current() {
+            self.query_awaits(Awaited::Measure { capture: true, value: None });
+            return f64::NAN;
+        }
+        self.pair_at(k, a, b)
     }
 
     /// Rising-clock edges that miss the configured setup or hold limit; the data is source A, the clock source B.
     pub(crate) fn fact_setup_hold(&self, data: WaveId, clk: WaveId) -> f64 {
-        self.pair_at(14, data, clk)
+        self.fact_pair(14, data, clk)
     }
 
     fn grid(&self, req: &[WaveId], opt: &[Option<WaveId>]) -> Option<Grid> {
@@ -416,17 +445,19 @@ impl Ui {
             [a] => *a,
             _ => return Err(()),
         };
-        let Some((v, dt)) = self.bw_samples(id) else { return Ok(f64::NAN) };
-        if v.len() < 1000 || !(dt > 0.0) {
-            return Ok(f64::NAN);
-        }
-        let fs = 1.0 / dt;
-        let res = bandwidth::tone(&v, dt).and_then(|fa| {
-            let f = if self.m.bw_hint > 0.0 { bandwidth::unalias(fa, fs, self.m.bw_hint) } else { fa };
-            let (w, step) = bandwidth::fold(&v, dt, 1.0 / f, self.m.bw_bins)?;
-            bandwidth::step_response(&w, step)
-        });
-        let Some(r) = res else { return Ok(f64::NAN) };
+        // bounded on the frame loop (bwtest_fold.rs, `bw_fact`)
+        let r = match self.bw_fact(id) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(f64::NAN),
+            // a record over the frame loop's bound: the query waits for its fold on the worker (`QueryFence`)
+            Err(key) => {
+                if !matches!(item, "RISE" | "BW" | "OVER") {
+                    return Err(());
+                }
+                self.bw_wait(key);
+                return Ok(f64::NAN);
+            }
+        };
         Ok(match item {
             "RISE" => r.rise,
             "BW" => r.bw_from_rise,
@@ -435,21 +466,11 @@ impl Ui {
         })
     }
 
-    fn bw_samples(&self, id: WaveId) -> Option<(Vec<f32>, f64)> {
+    /// The samples of a channel or a ref slot the bandwidth test folds, borrowed; None without a record or a ref.
+    pub(super) fn bw_samples(&self, id: WaveId) -> Option<(&[f32], f64)> {
         match id {
-            WaveId::Ref(i) => {
-                let r = self.refs.get(i)?.as_ref()?;
-                (r.v.len() >= 2 && r.dt > 0.0).then_some((r.v.as_ref().clone(), r.dt))
-            }
-            WaveId::Ch(c) => self.on_rec(|rec| match &rec.raw {
-                Some(r) if c < r.frame.ch.len() && !r.frame.ch[c].is_empty() && r.frame.dt > 0.0 => {
-                    Some((r.frame.ch[c].clone(), r.frame.dt))
-                }
-                _ => {
-                    let (v, dt) = self.meas_wave(rec, c);
-                    (v.len() >= 2 && dt > 0.0).then_some((v, dt))
-                }
-            }),
+            WaveId::Ref(i) => self.refs.get(i)?.as_ref().map(|r| (r.v.as_slice(), r.dt)),
+            WaveId::Ch(c) => Some(self.bw_wave(self.last[0].as_ref()?, c)),
         }
     }
 }

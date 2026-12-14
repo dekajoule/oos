@@ -18,7 +18,11 @@
 //!   do <label>               presses an item of the open menu (an action or a sub-menu)
 //!   pick <label>             opens the grid of all options of an item of the open menu (as a tap on its value)
 //!   stat [path]              write fps / frame count / state to /tmp/oos-ui.stat
+//!   report <path>            a problem report of the next picture, an uncompressed tar (docs/report.md), into
+//!                            /oos/reports or onto the stick (/mnt/usb) only
 //!   quit
+
+pub mod report;
 
 use crate::gfx::Canvas;
 use crate::model::TEXT_SIZES;
@@ -116,6 +120,13 @@ pub fn run(ui: &mut Ui, line: &str) -> Out {
         }
         "frames" if w.len() > 1 => return Out::Frames(num(w[1]).max(0) as u32),
         "shot" if w.len() > 1 => return Out::Shot(w[1].to_string()),
+        // only into the card's reports and onto the stick (ADR 0009)
+        "report" if w.len() > 1 && crate::report::path_ok(std::path::Path::new(w[1])) => {
+            ui.asks.report = Some(w[1].to_string())
+        }
+        "report" if w.len() > 1 => {
+            eprintln!("oos-ui: report {}: refused, only below {:?}", w[1], crate::report::WRITE_DIRS)
+        }
         "scpi" if w.len() > 2 => {
             // the message as written, with its spaces: everything after the path
             let rest = line.trim_start()[4..].trim_start();
@@ -123,6 +134,8 @@ pub fn run(ui: &mut Ui, line: &str) -> Out {
         }
         "quit" => ui.asks.quit = true,
         "close" => ui.script_close(),
+        "holdsave" if w.len() > 1 => ui.hold_save(num(w[1]).into()),
+        "holdsetup" if w.len() > 1 => ui.hold_setup(num(w[1]).into()),
         "selfcal" if w.len() > 1 => ui.selfcal_remote_full(w[1], w[2..].contains(&"zero"), w[2..].contains(&"adc")),
         "storedir" if w.len() > 1 => ui.files.dir = w[1].into(),
         "textsize" if w.len() > 1 => match TEXT_SIZES.iter().find(|t| t.name().eq_ignore_ascii_case(w[1])) {
@@ -151,8 +164,10 @@ pub fn stat_text(ui: &Ui) -> String {
     let (acq, used, dropped) = crate::board::pipe::counters().read();
     let measured = crate::board::pipe::counters().measured.load(std::sync::atomic::Ordering::Relaxed);
     let dma_timeouts = crate::board::pipe::counters().dma_timeouts.load(std::sync::atomic::Ordering::Relaxed);
+    // the acquisition thread's STOP and SINGLE takeover, apart from the screen's run state above
+    let capture = crate::board::policy::capture::line(crate::board::policy::capture::last());
     let gpu = format!(
-        "{} pipeline {} interp {:?} acquired {} used {} dropped {} measured {} compress k {} dma timeouts {}",
+        "{} pipeline {} interp {:?} acquired {} used {} dropped {} measured {} compress k {}{} dma timeouts {}{}",
         gpu,
         crate::drawpipe::status(),
         crate::sparse::interp(),
@@ -161,7 +176,9 @@ pub fn stat_text(ui: &Ui) -> String {
         dropped,
         measured,
         crate::board::policy::compress::last_k(),
-        dma_timeouts
+        crate::board::policy::compress::play_text(),
+        dma_timeouts,
+        capture
     );
     // the graphics chosen (the GPU part above only while the GPU really draws) and the monitor
     let hdmi = ui.hdmi.out.map_or(" hdmi off".to_string(), |(w, h)| format!(" hdmi {}x{} {:?}", w, h, ui.m.hdmi));

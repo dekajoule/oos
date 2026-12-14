@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 # sim.sh - sourced by the simulations of tools/ (fw-sim.sh, ssh-sim.sh, usb-sim.sh, wlan-sim.sh): the image's busybox,
 # and a small virtual machine with Alpine's LTS kernel for the tests that need a kernel of their own. Sources
-# tools/lib/docker.sh and rootfs/deps.sh; the caller sets root. The functions keep their variables to the sim_ prefix.
+# tools/lib/portable.sh, tools/lib/docker.sh and rootfs/deps.sh; the caller sets root. The functions keep their
+# variables to the sim_ prefix.
 #
 #   sim_busybox DIR                       DIR/busybox: the busybox of the image (rootfs/out/busybox, or OOS_OUT's;
 #                                         rootfs/build-busybox.sh builds it when it is missing or stale)
@@ -12,6 +13,7 @@
 #                                         is /w), then the kernel MODULES and what they need in $r/mods, numbered in
 #                                         the order to load; writes DIR/initramfs.gz and DIR/kernel
 #   sim_qemu DIR MEMORY [qemu options]    boots them (hvf on an arm64 Mac), the console in DIR/log
+. "$root/tools/lib/portable.sh"
 . "$root/tools/lib/docker.sh"
 DEPS_LOCK="$root/rootfs/deps.lock"
 . "$root/rootfs/deps.sh"

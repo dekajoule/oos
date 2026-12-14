@@ -40,15 +40,15 @@ All of them end in the same SCPI interpreter, so a command behaves the same whic
 | **Raw socket** | TCP 5555 | `TCPIP::<scope>::5555::SOCKET` | scripts; the most direct way, recommended |
 | **VXI-11** | 111 (portmapper, TCP and UDP), core channel 9009 | `TCPIP::<scope>::INSTR` | VISA programs that expect an LXI instrument (NI-VISA, Keysight IO, pyvisa) |
 | **MCP** | 8080, `POST /mcp` | (none) | AI agents: JSON-RPC 2.0, tools `scpi` and `screenshot` |
-| **HiSLIP** | 4880 | `TCPIP::<host>::hislip0::INSTR` | only the desktop build on a computer, not on the scope |
+| **HiSLIP** | 4880 | `TCPIP::<host>::hislip0::INSTR` | VISA programs that want HiSLIP; on the scope only with its switch (off by default, not yet tried on a scope), always on the desktop build |
 
-`<scope>` is the scope's address or its name, e.g. `dho924s-123456.local` ([[Remote Control]] explains the name). Computers that browse for instruments find SCPI as `_scpi-raw._tcp` and VXI-11 as `_vxi-11._tcp`.
+`<scope>` is the scope's address or its name, e.g. `dho924s-123456.local` ([[Remote Control]] explains the name). Computers that browse for instruments find SCPI as `_scpi-raw._tcp`, VXI-11 as `_vxi-11._tcp` and HiSLIP, while it is on, as `_hislip._tcp`.
 
-**Switching them off:** System > Network > Remote services has a switch for SCPI and one for VXI-11 (and for the web remote, which carries MCP). A switched-off service closes its port at once.
+**Switching them on and off:** System > Network > Remote services has a switch for SCPI, one for VXI-11 and one for HiSLIP (and for the web remote, which carries MCP). SCPI and VXI-11 are on by default, HiSLIP is off. A switched-off service closes its port at once, with its connections.
 
-**Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI and VXI-11 accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
+**Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI, VXI-11 and HiSLIP accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
 
-**Limits:** 8 raw-socket clients and 8 VXI-11 connections (16 links) at once; a line can be up to 4 MiB.
+**Limits:** 8 connections at once each for the raw socket, VXI-11 and HiSLIP, at most 6 of them from one computer (VXI-11: 16 links, 12 for one computer; a HiSLIP session takes two connections, so 4 sessions, 3 from one computer); a line can be up to 4 MiB. From 0.2.4 the scope holds at most about 145 MiB of answers for all clients together: while other scripts have long answers they have not read yet, a long answer of yours waits until they have read (your client sees a slower reply, or over VXI-11 a read that finds nothing yet); a short answer such as `*IDN?` still comes at once. A message with several long answers (the waveforms of two channels in one line) that finds no room for the next one for 2 s beside the earlier ones gives up with error -363: send such queries one per message. Details: [docs/network.md, section 4](https://github.com/dekajoule/oos/blob/main/docs/network.md#4-remote-services).
 
 **Speed:** a script that keeps a connection open costs the scope no frames (from 0.1.6).
 
@@ -105,7 +105,7 @@ print(scope.query('*IDN?'))
 
 | Command | What it does |
 |---|---|
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version>` |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>`: the last field names the version and the image's build (`oos-ui 0.2.5 build 20261201-100152`), so two builds of one release can be told apart. A script that reads the version takes the second word of that field. On a computer, without an image, the field is `oos-ui <version>` |
 | `*RST` | the default settings (as the Default key), and the waveform transfer from the start: CH1, NORMal, BYTE, the whole record |
 | `*CLS` | clears the error queue, the event register and pending `*OPC` registrations |
 | `*OPC?` / `*OPC` / `*ESR?` | see [Synchronisation](#synchronisation-opc-esr) |
@@ -115,6 +115,7 @@ print(scope.query('*IDN?'))
 | `:CLEar` | clear persistence and measurement statistics |
 | `:ACQuire:SRATe?` | the sample rate of the ADC (a reference has its own: read its preamble) |
 | `:ACQuire:MDEPth[?]` | memory depth: `AUTO`, `1000`, `1k` ... `125M` as the menu offers; at most 1M in Average |
+| `:ACQuire:MDEPth:AUTO[?]` | the record of Auto depth: `EXTended` (default) or `SCReen`; the query answers `EXT` or `SCR` |
 | `:ACQuire:TYPE[?]` | `NORMal\|PEAK\|AVERages\|HRESolution` |
 | `:ACQuire:AVERages[?]` | averaging count, rounded to the powers of two the menu offers |
 | `:ACQuire:AVERages:HARDware[?]` | OOS: averaging in the FPGA, `ON\|OFF` |
@@ -135,6 +136,7 @@ print(scope.query('*IDN?'))
 | `:CHANnel<n>:COUPling[?]` | `DC\|AC\|GND` (`DC50` only where the board has 50 Ω) |
 | `:CHANnel<n>:BWLimit[?]` | `OFF\|20M\|AUTO` or another filter of the menu |
 | `:CHANnel<n>:PROBe[?]` | attenuation factor |
+| `:CHANnel<n>:CLIPping?` | `1` while the channel is on and its record reaches an end of the converter's range, else `0`; `0` in record mode and without a range (demo, replay); query only |
 | `:CHANnel<n>:INVert[?]`, `:VERNier[?]` | on/off |
 | `:CHANnel<n>:UNITs[?]` | the channel's unit |
 | `:CHANnel<n>:TCALibrate[?]` | deskew, seconds |
@@ -279,7 +281,7 @@ Without SCPI: `http://<scope>:8080/screen.png` (or `.bmp`) gives the same pictur
 
 | Command | What it does |
 |---|---|
-| `:MEASure:ITEM? <item>[,<source>]` | one value; without a source the one selected in Measure |
+| `:MEASure:ITEM? <item>[,<source>]` | one value; without a source the one selected in Measure. Right after a setting change in RUN, or a `:RUN` from STOP, it waits for a capture of the new settings or run, and for a deep record's value still being computed, up to 3 s (`9.9E37` if none by then): set your client's timeout above 3 s, and ask no other query before it in its line (a setting before it is fine) |
 | `:MEASure:ITEM? <pair>,<A>,<B>` | a value between two sources (delay, phase, skew, setup/hold) |
 | `:MEASure:ITEM <item>[,<A>[,<B>]]` | adds the measurement to the strip on screen |
 | `:MEASure:SOURce[?] <A>[,<B>]` | default sources |
@@ -326,8 +328,8 @@ Values are in base units, phase in degrees from -180 to 180, duty and overshoot 
 | `:MAGnetic:ITEM? <item>[,V,I]` | `L`, `B`, `H`, `MUR`, `LOSS` (needs the core geometry) |
 | `:INVerter:ITEM? <item>[,src...]` | the inverter page's results |
 | `:DPT:ITEM? <item>[,V,I[,G]]` | double pulse: `VPEAK`, `IPEAK`, `EON`, `EOFF`, `TDON`, `TR`, `TDOFF`, `TF`, `QRR` |
-| `:BANDwidth:ITEM? <item>[,src]` | `RISE`, `BW`, `OVER` |
-| `:BODE:MODE[?] LOOP\|PSRR\|IMPedance`, `:BODE:UNIT[?] DB\|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON\|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"` | Bode plot; RUN drives the generator |
+| `:BANDwidth:ITEM? <item>[,src]` | `RISE`, `BW`, `OVER`; for a record of more than 65536 points the answer can take up to 3 s (`9.9E37` if it is not ready by then): set your client's timeout above 3 s, and put the query first in its line |
+| `:BODE:MODE[?] LOOP\|PSRR\|IMPedance`, `:BODE:UNIT[?] DB\|RATio`, `:BODE:AMPLitude[?] <Vpp>`, `:BODE:RUN ON\|OFF`, `:BODE:DATA?`, `:BODE:GENerator[?] "ip:port"` | Bode plot; RUN drives the generator, a new MODE clears the points of the last sweep |
 | `:IDENtify?` | what Identify recognises in the signal |
 
 These are OOS functions, not stock Rigol commands. Their limits are in [reference analysis](https://github.com/dekajoule/oos/blob/main/docs/reference-analysis.md).
@@ -349,7 +351,7 @@ These are OOS functions, not stock Rigol commands. Their limits are in [referenc
 
 ## Math, decoders and protocol triggers
 
-**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:SCALe[?]`, `:FFT:HSCale[?]` and `:FFT:HCENter[?]` (span and centre), `:FFT:FREQuency:STARt[?]` and `:END[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
+**Math** (`<n>` = slot): `:MATH<n>:DISPlay[?]`, `:OPERator[?]`, `:SOURce1[?]`, `:SOURce2[?]`, `:SCALe[?]`, `:OFFSet[?]`, `:EXPRession[?]` (a formula, e.g. `CHAN1 - CHAN2` or `R1 - R2`), `:FFT:SOURce[?]`, `:FFT:WINDow[?]`, `:FFT:UNIT[?]` (`DB` or `VRMS`), `:FFT:SCALe[?]` (in the unit's steps), `:FFT:HSCale[?]` and `:FFT:HCENter[?]` (span and centre), `:FFT:FREQuency:STARt[?]` and `:END[?]`, `:FILTer:TYPE[?]`, `:FILTer:W1[?]`, `:FILTer:W2[?]`. A Math source can be a channel, a reference or an earlier Math slot.
 
 **Decoders, stock names** (`<n>` = slot): `:BUS<n>:MODE[?]` (protocol), `:DISPlay[?]`, `:FORMat[?] HEX|ASCii`, `:EVENt[?]`, `:THReshold[?]`, `:DATA?` (events as an IEEE block, `BUSY` while decoding), `:BUS<n>:RS232:TX[?]`, `:RX[?]`, `:BAUD[?]`, `:PARity[?]`, `:DBITs[?]`, `:BUS<n>:IIC:SCLK:SOURce[?]`, `:SDA:SOURce[?]`, `:BUS<n>:SPI:SCLK:SOURce[?]`, `:MOSI:SOURce[?]`, `:SS:SOURce[?]`, `:DBITs[?]`.
 
@@ -403,8 +405,9 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 |---|---|
 | `:DISPlay:TYPE[?]` | `DOTS\|VECTors\|AUTO` |
 | `:DISPlay:GRADing:TIME[?]` | `MIN`, `0.1`, `0.5`, `1`, `5`, `10`, `INFinite` |
-| `:DISPlay:WBRightness[?]`, `:GBRightness[?]`, `:GRID[?]`, `:RULers[?]`, `:COLor[?]` | waveform/grid brightness, grid, rulers, colour grading |
-| `:DISPlay:VIEW[?] <n>`, `:VIEW:COUNt[?] 1..4`, `:VIEW:MONitor[?] 0..4` | OOS: the views of Display > Views, and the one an HDMI monitor shows |
+| `:DISPlay:WBRightness[?]`, `:GBRightness[?]`, `:RULers[?]`, `:COLor[?]` | waveform/grid brightness, rulers, colour grading; like `:DISPlay:TYPE` and `:GRADing:TIME` they keep the measurement statistics |
+| `:DISPlay:GRID[?]` | `FULL`, `HALF` (Light) or `NONE`. Changing the grid preserves accumulated measurement statistics and an armed Single capture. |
+| `:DISPlay:VIEW[?] <n>`, `:VIEW:COUNt[?] 1..4`, `:VIEW:MONitor[?] 0..4` | OOS: the views of Display > Views, and the one an HDMI monitor shows; a view of the same measurements over the same window keeps their statistics |
 | `:MASK:ENABle[?]`, `:SOURce[?]`, `:X[?]`, `:Y[?]`, `:CREate`, `:RESet`, `:OPERate[?]`, `:FAILed?`, `:PASSed?`, `:TOTal?` | mask test |
 | `:HISTogram:ENABle[?]`, `:TYPE[?]`, `:SOURce[?]`, `:STATistics:RESult?` | histogram of what is shown |
 
@@ -419,8 +422,13 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | Command | What it does |
 |---|---|
 | `:SYSTem:ERRor?` | the next error, see [Errors](#errors) |
-| `:SYSTem:STATe?` | diagnostic state of the application (also whether the GPU draws) |
+| `:SYSTem:STATe?` | diagnostic state of the application (also whether the GPU draws, and with `acq stop` whether the hardware confirmed a STOP) |
+| `:SYSTem:REPort?` | the problem report as JSON (no serial numbers, addresses or keys; without the screenshot), in a block: see [the report's format](https://github.com/dekajoule/oos/blob/main/docs/report.md) |
+| `:SYSTem:PIPeline:STAGes?` | how long the screen's step, its picture and putting it on the panel take, and on the acquisition side reading a batch and taking it in, in wall time and in CPU time: median and 99th percentile; then how many batches were read with how many frames and bytes, for reads per second and bytes per second (experimental) |
+| `:SYSTem:PIPeline:COUNt?` | frames acquired, drawn and left out, and why each left-out frame was left out, then the frames still on their way to the picture and the acquisitions lost to a failed read, whose number of frames is unknown (experimental); roll and scan pictures and hardware segments count as acquired, a frame STOP reads again counts neither as acquired nor as drawn |
+| `:SYSTem:PIPeline:PICTures?` | how many of the screen's steps showed a new picture, kept the last one because a batch was still being drawn, kept it because nothing new came, showed no waveform, or were steps of a recording session; and the time from handing a batch to the drawing workers until it is merged into the picture (not its acquisition, rendering or putting it on the panel): median and 99th percentile; then how many records the new pictures at minimum persistence held (their number and sums since the start, the smallest, median and largest of the last 256), a field that is always 0, and the number and sums of those pictures that were on time, that is not merged a step or more after the step their batch was meant for (experimental) |
 | `:SYSTem:GET? <key>`, `:SYSTem:SET <key> = <value>` | any setting by its setup key, also those without a command of their own (keys in [lib.rs of oos-store](https://github.com/dekajoule/oos/blob/main/ui/store/src/lib.rs)) |
+| `:SYSTem:CARD?` | the SD card's bus timing (such as `HS` or `SDR104`), its clock in Hz, the fastest timing the scope's device tree allows, and where it was read; the same as the lines Card bus and Card bus max in System info. By default the timing comes from the kernel log (`LOG`) and the clock reads 0; the clock is there only when debugfs is mounted (`IOS`). Without a timing the answer is `UNKN` and the last field says why: `NONE`, `OFF`, `REMOVED`, `CONFLICT` (shown amber in System info) or `PENDING` (the log still being read, or the card still being identified, with its clock). `UNKN,<clock>,<max>,IOS` is a powered card whose timing in `ios` is not an SD timing ([details](https://github.com/dekajoule/oos/blob/main/docs/scpi.md)) |
 | `:SYSTem:GRAPhics[?] CPU\|GPU` | System > Graphics |
 | `:SYSTem:AOUTput[?] TOUT\|PFAil\|OFF` | the rear AUX OUT: trigger out, pass/fail (where the mask or zone unit is there), or low |
 | `:SYSTem:LOG ON\|OFF` | measurement logger |
@@ -479,7 +487,7 @@ After configuring, read back the settings and check `:SYST:ERR?`: an OOS value c
 
 | Symptom | What to check |
 |---|---|
-| connection refused | System > Network > Remote services: SCPI or VXI-11 on? `net.allow` set and your computer not in it? |
+| connection refused | System > Network > Remote services: SCPI, VXI-11 or HiSLIP on? `net.allow` set and your computer not in it? |
 | VISA does not find the scope | VXI-11 uses ports 111 and 9009: a firewall between must let both through. Try the raw socket `TCPIP::<scope>::5555::SOCKET` |
 | `.local` name not found | mDNS on (Remote services)? Same network? Use the IP address from System > Network |
 | query hangs | the line must end in `\n`; for pyvisa set `read_termination = '\n'` on SOCKET resources |

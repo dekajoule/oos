@@ -9,32 +9,59 @@ use super::*;
 
 /// What an eye is made for (`eye_key`): source, clock, scale, offset, symbol rate and plot size.
 type EyeKey = (u8, usize, u8, usize, u32, u32, u64, i32, i32);
+type EyePair<'a> = (Cow<'a, [f32]>, Cow<'a, [f32]>, f64, f64);
 
 impl Ui {
     /// Generated and imported references are immutable records. Eye analysis reads
     /// the whole record even when ordinary measurements follow the zoom window.
-    pub(super) fn eye_samples(&self, rec: &Record, id: WaveId) -> Option<WaveSamp> {
+    pub(super) fn eye_reference(&self, i: usize) -> Option<&RefWave> {
+        let r = self.refs.get(i)?.as_ref()?;
+        (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then_some(r)
+    }
+
+    pub(super) fn eye_samples<'a>(&self, rec: &'a Record, id: WaveId) -> Option<EyeWave<EyeSamples<'a>>> {
         match id {
             WaveId::Ref(i) => {
-                let r = self.refs.get(i)?.as_ref()?;
-                (r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0).then(|| WaveSamp {
-                    input: r.input,
-                    v: r.v.as_ref().clone(),
+                let r = self.eye_reference(i)?;
+                Some(EyeWave {
+                    v: EyeSamples::Reference(Arc::clone(&r.v)),
                     t0: self.source_time_origin(id, r.t0),
                     dt: r.dt,
                 })
             }
             WaveId::Ch(c) => {
                 let (values, dt, t0) = self.eye_channel_samples(rec, c)?;
-                Some(WaveSamp { v: values.to_vec(), dt, t0, input: self.wave_input(rec, id) })
+                let v = match &rec.raw {
+                    Some(raw) => EyeSamples::Native { frame: Arc::clone(&raw.frame), channel: c },
+                    None => EyeSamples::Processed(Cow::Borrowed(values)),
+                };
+                Some(EyeWave { v, dt, t0 })
             }
         }
+    }
+
+    pub(super) fn eye_snapshot(&self, rec: &Record, id: WaveId) -> Option<EyeWave<EyeSamples<'static>>> {
+        let EyeWave { v, dt, t0 } = self.eye_samples(rec, id)?;
+        let v = match v {
+            EyeSamples::Reference(owner) => EyeSamples::Reference(owner),
+            EyeSamples::Native { frame, channel } => EyeSamples::Native { frame, channel },
+            EyeSamples::Processed(values) => EyeSamples::Processed(Cow::Owned(values.into_owned())),
+        };
+        Some(EyeWave { v, dt, t0 })
     }
 
     /// Eye timing always uses the entire retained native acquisition, never the
     /// interpolated screen record or its current measurement/view gate.
     pub(super) fn eye_channel_samples<'a>(&self, rec: &'a Record, c: usize) -> Option<(&'a [f32], f64, f64)> {
         if c >= n_ch() || !self.m.ch[c].on {
+            return None;
+        }
+        self.eye_retained_channel_samples(rec, c)
+    }
+
+    /// Retained record size does not depend on the current channel visibility.
+    pub(super) fn eye_retained_channel_samples<'a>(&self, rec: &'a Record, c: usize) -> Option<(&'a [f32], f64, f64)> {
+        if c >= n_ch() {
             return None;
         }
         let (values, dt, t0) = if let Some(raw) = &rec.raw {
@@ -65,23 +92,39 @@ impl Ui {
         None
     }
 
-    fn eye_source_ready(&self, rec: &Record, id: WaveId) -> bool {
+    /// Required inputs share one availability check, for analysis and current readings.
+    fn eye_missing_id(&self, rec: Option<&Record>) -> Option<(WaveId, &'static str)> {
+        let rail = self.m.eye_rail.filter(|_| self.azr.eye_auto.enabled || self.eye_large_record(rec));
+        [(Some(self.m.eye_src), "source"), (self.m.eye_b, "clock"), (rail, "rail")]
+            .into_iter()
+            .filter_map(|(id, role)| id.map(|id| (id, role)))
+            .find(|(id, _)| match *id {
+                WaveId::Ref(i) => self.eye_reference(i).is_none(),
+                WaveId::Ch(i) => rec.and_then(|rec| self.eye_channel_samples(rec, i)).is_none(),
+            })
+    }
+
+    /// Channel visibility can change in STOP without a new record or an analyser update.
+    pub(in crate::ui) fn eye_current_missing(&self) -> Option<(WaveId, &'static str)> {
+        self.eye_missing_id(self.last[0].as_ref())
+    }
+
+    pub(super) fn eye_missing_notice(&self, (id, role): (WaveId, &str)) -> [String; 2] {
+        if let Some(problem) = self.last[0].as_ref().and_then(|rec| self.eye_input_problem(rec, id)) {
+            return [self.wave_name(id), problem.into()];
+        }
         match id {
-            WaveId::Ref(i) => self
-                .refs
-                .get(i)
-                .and_then(Option::as_ref)
-                .is_some_and(|r| r.v.len() >= 2 && r.dt.is_finite() && r.dt > 0.0),
-            WaveId::Ch(i) => self.eye_channel_samples(rec, i).is_some(),
+            WaveId::Ch(c) if c < n_ch() && self.m.ch[c].on => {
+                [format!("CH{} has no samples", c + 1), format!("Wait for a record on the {role}")]
+            }
+            _ => [missing_wave(id), format!("Switch the {role} on")],
         }
     }
 
     /// Data and clock share the finest native grid within their physical overlap.
-    pub(super) fn eye_pair(&self, rec: &Record, id: WaveId, clock: WaveId) -> Option<(Vec<f32>, Vec<f32>, f64, f64)> {
-        let a = self.eye_samples(rec, id)?;
-        let b = self.eye_samples(rec, clock)?;
-        let (dt, t0, n) = eye_common_grid(&a, &b)?;
-        Some((eye_on_grid(a, t0, dt, n), eye_on_grid(b, t0, dt, n), dt, t0))
+    pub(super) fn eye_pair<'a>(a: &'a EyeWave<EyeSamples<'_>>, b: &'a EyeWave<EyeSamples<'_>>) -> Option<EyePair<'a>> {
+        let (dt, t0, n) = eye_common_grid(a, b)?;
+        Some((eye_on_grid(a.view(), t0, dt, n), eye_on_grid(b.view(), t0, dt, n), dt, t0))
     }
 
     /// Called after replacing a generated reference, including a same-grid record.
@@ -127,7 +170,7 @@ impl Ui {
                 let ch = &self.m.ch[c.min(NCH - 1)];
                 (ch.volts_per_div(), ch.offset)
             }
-            // an empty slot does not reach the page (`eye_source_ready`); any scale for one
+            // an empty slot does not reach the page (`eye_missing_id`); any scale for one
             WaveId::Ref(i) => self.refs[i].as_ref().map_or((1.0, 0.0), |r| (r.vpd, r.offset)),
         }
     }
@@ -137,20 +180,15 @@ impl Ui {
         if self.eye_input_blocked(rec) {
             return;
         }
-        if self.eye_auto_update(rec) {
-            return;
-        }
         let id = self.m.eye_src;
         let clk_id = self.m.eye_b;
-        if !self.eye_source_ready(rec, id) {
-            self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
+        self.azr.page.missing = self.eye_missing_id(Some(rec)).map(|missing| self.eye_missing_notice(missing));
+        if self.azr.page.missing.is_some() {
+            self.azr.eye_auto.input_gap();
             return;
         }
-        if let Some(b) = clk_id {
-            if !self.eye_source_ready(rec, b) {
-                self.azr.page.status = [missing_wave(b), "Switch the clock on".into()];
-                return;
-            }
+        if self.eye_auto_update(rec) {
+            return;
         }
         let (vpd, offset) = self.eye_scale(id);
         let lay = layout(self.eye_page_rect(), self.full_on());
@@ -172,8 +210,13 @@ impl Ui {
         }
         let sim_capture = self.session_is_sim && id == WaveId::Ref(self.m.sim_slot) && self.replay.sim_revision > 0;
         let reference_changed = fp.is_some() && fp != self.azr.eye_ref && !sim_capture;
-        let (v, clk_v, dt, t0) = if let Some(b) = clk_id {
-            let Some((v, clock, dt, t0)) = self.eye_pair(rec, id, b) else {
+        let Some(source) = self.eye_samples(rec, id) else {
+            self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
+            return;
+        };
+        let clock = clk_id.and_then(|b| self.eye_samples(rec, b));
+        let (v, clk_v, dt, t0) = if clk_id.is_some() {
+            let Some((v, clock, dt, t0)) = clock.as_ref().and_then(|clock| Self::eye_pair(&source, clock)) else {
                 self.azr.eye = None;
                 self.azr.eye_res = None;
                 self.azr.page = Page::default();
@@ -183,11 +226,7 @@ impl Ui {
             };
             (v, Some(clock), dt, t0)
         } else {
-            let Some(s) = self.eye_samples(rec, id) else {
-                self.azr.page.status = [missing_wave(id), "Switch the source on".into()];
-                return;
-            };
-            (s.v, None, s.dt, s.t0)
+            (source.view().v, None, source.dt, source.t0)
         };
         let recov = clk_v.as_deref().unwrap_or(&v);
         let recov_id = clk_id.unwrap_or(id);
@@ -226,8 +265,12 @@ impl Ui {
             }
             self.azr.page = Page { vstep: self.azr.page.vstep, ..Page::default() };
         }
-        let (fold, data) =
-            if clk_id.is_some() { Self::eye_strobe_fold(&v, dt, &clk, range) } else { (clk.clone(), v.clone()) };
+        let (fold, data) = if clk_id.is_some() {
+            let (fold, gated) = Self::eye_strobe_fold(&v, dt, &clk, range);
+            (fold, Cow::Owned(gated))
+        } else {
+            (clk.clone(), Cow::Borrowed(v.as_ref()))
+        };
         if sim_capture && self.azr.eye_sim_revision == Some((self.m.sim_slot, self.replay.sim_revision)) {
             let tie = eye::tie(&clk.edges, &clk);
             self.azr.eye_ref = fp;
@@ -408,14 +451,17 @@ impl Ui {
     fn eye_facts(&mut self, input: FactInput, t0: f64, rec: &Record) -> (Vec<Cell>, Vec<Cell>, Vec<Cell>) {
         let (wave, dt) = (input.wave, input.dt);
         let settings = FactSettings::from(&self.m);
-        let rail = self.m.eye_rail.and_then(|id| self.eye_samples(rec, id)).map(|s| eye_on_grid(s, t0, dt, wave.len()));
-        let companion = self.m.eye_b.and_then(|id| self.eye_pair(rec, self.m.eye_src, id));
+        let rail = self.m.eye_rail.and_then(|id| self.eye_samples(rec, id));
+        let rail = rail.as_ref().map(|s| eye_on_grid(s.view(), t0, dt, wave.len()));
+        let source = self.m.eye_b.and_then(|_| self.eye_samples(rec, self.m.eye_src));
+        let clock = self.m.eye_b.and_then(|id| self.eye_samples(rec, id));
+        let companion = source.as_ref().zip(clock.as_ref()).and_then(|(a, b)| Self::eye_pair(a, b));
         populate_eye_facts(
             &mut self.azr.page,
             settings,
             input,
-            rail.as_ref().map(|v| (v.as_slice(), dt)),
-            companion.as_ref().map(|(a, b, dt, _)| (a.as_slice(), b.as_slice(), *dt)),
+            rail.as_ref().map(|v| (v.as_ref(), dt)),
+            companion.as_ref().map(|(a, b, dt, _)| (a.as_ref(), b.as_ref(), *dt)),
         )
     }
 

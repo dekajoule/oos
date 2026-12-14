@@ -330,3 +330,41 @@ fn leaving_bus_after_a_recall_leaves_the_recalled_decoder() {
     assert!(u.bus_auto.is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn analog_and_logic_in_a_bus_record_share_the_acquisition() {
+    let shared: crate::board::HwShared = Default::default();
+    let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    u.m.dec_on = true;
+    u.m.dec_proto = Proto::PARALLEL;
+    u.m.dec_bits = 2;
+    u.m.dec_la = [Some(0), None, None, None];
+    u.m.la.on = true;
+    u.m.dec_la_in = true;
+    u.step(0.05);
+    let stamp = u.m.hw_stamp;
+    for seq in 1..=2 {
+        shared.lock().unwrap().queue.push_back(crate::board::Frame {
+            stamp,
+            seq,
+            dt: 0.8e-9,
+            pre: 6250,
+            ch: [vec![seq as f32; 12500], Vec::new(), Vec::new(), Vec::new()],
+            la: Some(crate::logic::LaRec {
+                words: std::sync::Arc::new(vec![seq as u16; 12500]),
+                t0: -5e-6,
+                dt: 0.8e-9,
+            }),
+            ..Default::default()
+        });
+        u.step(0.05);
+        let rec = u.last[0].as_ref().unwrap();
+        let raw = &rec.raw.as_ref().unwrap().frame;
+        assert_eq!(raw.seq, seq);
+        assert_eq!(raw.ch[0][0], seq as f32);
+        assert_eq!(rec.la.as_ref().unwrap().words[0], seq as u16);
+        let packets = u.la_packets(&u.m, rec).unwrap();
+        assert!(!packets.is_empty());
+        assert!(packets.iter().all(|p| p.value == seq as u32));
+    }
+}

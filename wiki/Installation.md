@@ -31,6 +31,21 @@ sha256sum DHO800_DHO900_OOS_Install.GEL                      # Linux
 certutil -hashfile DHO800_DHO900_OOS_Install.GEL SHA256      # Windows
 ```
 
+To also check that a file was built by this repository's release workflow for that release's tag, use the GitHub
+CLI (`gh`, logged in) on the file, with the release's version for `<version>`:
+
+```sh
+gh attestation verify DHO800_DHO900_OOS_Install.GEL --repo dekajoule/oos \
+  --cert-identity https://github.com/dekajoule/oos/.github/workflows/image.yml@refs/tags/v<version> \
+  --source-ref refs/tags/v<version> --deny-self-hosted-runners
+```
+
+In a terminal it says `Verification succeeded!`. An error means the file could not be verified: either it was not
+built by that workflow for that tag, or `gh` could not check (not logged in, no network); the message says which. From
+a clone of the source, `tools/release-verify.py --tag v<version> FILE...` runs the same check and also refuses a run
+called from another workflow. Which files carry an attestation, and since which release:
+[Where a release comes from](https://github.com/dekajoule/oos/blob/main/docs/update.md#where-a-release-comes-from).
+
 ## From a USB stick
 
 The stock system's own update (**Storage > Upgrade**) installs OOS onto the card that is in the scope.
@@ -254,7 +269,9 @@ system**. This is the safe mode for a new installation.
 
 An update through kexec first installs from its kexec start, then waits for a power cycle into its trial start.
 With `update.warm_restart = on` in `/oos/system.conf`, it restarts warm automatically (off by default until verified
-on hardware). The install start does not run acquisition. A direct install (a package without `trial kexec`,
+on hardware). The install start does not run acquisition. A start whose kernel command line has a malformed
+[install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word) is an ordinary start,
+not an install start. A direct install (a package without `trial kexec`,
 `--no-kexec` or `--new-dt`) needs a power-cycle to start its trial. See [[Updates and Going Back]].
 
 To start OOS once more, tap **System > Start OOS again** (right under Boot mode) twice within 5 seconds, then

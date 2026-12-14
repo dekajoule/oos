@@ -12,12 +12,20 @@ use crate::model::*;
 /// while it held the lock.
 pub(crate) use crate::board::lock as hw;
 
+#[cfg(test)]
+mod identity_tests;
 mod levels;
+mod lines;
 mod record;
+mod samples;
 
 pub use levels::*;
 pub use record::resample as resample_record;
-pub use record::{drawn_as_record, edge_near, places, sw_trig_level, to_record, trig_mean, trigger_point};
+pub use record::{
+    avg_points, drawn_as_record, edge_near, extremes, near_col, other_slope, places, sw_trig_level, to_record,
+    trig_filtered, trig_mean, trig_near_only, trig_point_stands, trigger_point, trigger_point_in, Taken,
+};
+pub use samples::{Near, Samples};
 
 pub use oos_hal::Rng;
 
@@ -41,6 +49,10 @@ pub struct Record {
     /// full rate there is nothing to detect over). Kept with the record, so a later change of the mode does not
     /// change how it is read.
     pub peak: bool,
+    /// the acquisition was taken in the software Average (`wave::avg_points`): a view of it point-samples its samples
+    /// at any number a point, no min/max pairs. Kept with the record, so a later change of the mode does not change how
+    /// it is drawn.
+    pub point_sampled: bool,
     /// Provenance of the acquisition, retained in history after its native frame is dropped.
     pub input: SampleKind,
 }
@@ -386,36 +398,77 @@ impl Source {
         false
     }
 
-    /// The generator settings for the hardware thread: every step, the output must follow also while stopped.
-    /// Readers of the records that only the UI knows of (protocol watch, XY) for the hardware thread
-    /// (`Shared::needs_raw`: no live compression).
-    pub fn hw_needs_raw(&self, on: bool) {
+    /// Stopped: the frames queued after the picture of the STOP are left out as an obsolete view, as RUN leaves them
+    /// out (`board::Shared::discard_queue`); none of them is shown before it.
+    pub fn hw_stopped(&self) {
         if let Source::Hw { shared, .. } = self {
-            hw(shared).needs_raw = on;
+            hw(shared).discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
         }
     }
 
-    /// STOP for the hardware thread (`Shared::hold`): whether it may arm, and the newest final-frame request. True when
-    /// that request is done and every frame before it was taken (always for other sources). The release (RUN, SINGLE)
-    /// drops what was queued during the hold: the thread does so on its next pass, but the UI takes frames at once.
-    pub fn hw_hold(&self, hold: bool, req: u64) -> bool {
+    /// Invalidate work already in flight when CLEAR discards the accepted capture.
+    pub fn hw_clear(&self, m: &mut Model) {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
-            if g.hold && !hold {
-                g.queue.clear();
+            m.hw_stamp = m.hw_stamp.wrapping_add(1);
+            publish_hw(&mut g, m, Publish::Stamp);
+            g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
+            g.stop_view = None;
+            g.replay = None;
+        }
+    }
+
+    /// Publish the acquisition identity and settings before releasing RUN, under the same lock as the hold.
+    /// A changed request invalidates records already queued for the preceding settings. A release (RUN or SINGLE after
+    /// a STOP) is a new acquisition even with the settings unchanged: it moves the stamp too, so a record of the run
+    /// before that reaches the queue after it (the STOP's final read, a batch in flight) is not taken as one of it.
+    pub fn hw_hold(
+        &self,
+        m: &mut Model,
+        hold: bool,
+        req: u64,
+        needs_raw: bool,
+        memory_hold: bool,
+        publish: impl FnOnce(&Model),
+    ) -> bool {
+        if let Source::Hw { shared, .. } = self {
+            let mut g = hw(shared);
+            // The memory latch can hold a fresh source before its first acquisition request.
+            if memory_hold {
+                publish_afg(&mut g, m);
+                (g.hold, g.final_req, g.needs_raw) = (true, req, needs_raw);
+                return g.final_ack >= req && g.queue.is_empty();
             }
+            let changed = request_moved(&g, m) || (g.want.is_some() && g.needs_raw != needs_raw);
+            let released = g.hold && !hold;
+            if (changed || released) && g.stamp == m.hw_stamp {
+                m.hw_stamp = m.hw_stamp.wrapping_add(1);
+            }
+            if released || (!hold && g.stamp != m.hw_stamp) {
+                g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
+            }
+            publish_hw(&mut g, m, Publish::Request);
+            if !hold {
+                (g.stop_view, g.replay) = (None, None);
+                publish(m);
+            }
+            g.needs_raw = needs_raw;
             (g.hold, g.final_req) = (hold, req);
             return g.final_ack >= req && g.queue.is_empty();
         }
         true
     }
 
-    pub fn publish_afg(&self, m: &Model) {
-        if let Source::Hw { shared, .. } = self {
-            let mut g = hw(shared);
-            for i in 0..gen_count() {
-                g.afg[i] = Some(board().gen(&m.gen_ch(i)));
+    /// The settings of `m` are not those the hardware was last asked for, or `m` runs while the hardware is still held
+    /// (a RUN the step has yet to take): the next step's `hw_hold` moves the stamp for them (a request of the raw read
+    /// aside). False off the hardware and before the first request.
+    pub fn hw_request_moved(&self, m: &Model) -> bool {
+        match self {
+            Source::Hw { shared, .. } => {
+                let g = hw(shared);
+                request_moved(&g, m) || (g.want.is_some() && g.hold && m.run == RunState::Run)
             }
+            _ => false,
         }
     }
 
@@ -488,27 +541,30 @@ impl Source {
     }
 
     /// Hardware source: hands the zone trigger the UI wants to the acquisition thread (None: off) and returns the latest
-    /// reading; None off the hardware.
+    /// reading; None off the hardware, and while the latest reading is of settings the UI has left
+    /// (`Shared::readings_stamp`): the UI keeps the one it has.
     pub fn hw_zone(&self, want: Option<crate::board::ZoneWant>) -> Option<Option<crate::board::ZoneRead>> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             if g.zone_want != want {
                 g.zone_want = want;
             }
-            return Some(g.zone);
+            return (g.readings_stamp == g.stamp).then_some(g.zone);
         }
         None
     }
 
     /// Hardware source: hands the mask test the UI wants to the acquisition thread (None: off) and returns the latest
-    /// counter reading; None off the hardware.
-    pub fn hw_mask(&self, want: Option<crate::board::MaskWant>) -> Option<Option<crate::board::MaskRead>> {
+    /// counter reading, and whether it is of the current settings (`Shared::readings_stamp`); None off the hardware.
+    /// A reading of settings the UI has left is still returned: the unit's counters are cumulative across a settings
+    /// change, so it is the baseline the first current reading is compared with (`Ui::mask_hw_poll`).
+    pub fn hw_mask(&self, want: Option<crate::board::MaskWant>) -> Option<(Option<crate::board::MaskRead>, bool)> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             if g.mask_want != want {
                 g.mask_want = want;
             }
-            return Some(g.mask);
+            return Some((g.mask, g.readings_stamp == g.stamp));
         }
         None
     }
@@ -549,10 +605,12 @@ impl Source {
         None
     }
 
-    /// Hardware source with `trig.hw_status = on`: the latest trigger status of a batch (`Shared::trig_fired`).
+    /// Hardware source with `trig.hw_status = on`: the latest trigger status of a batch (`Shared::trig_fired`); None
+    /// while it is of settings the UI has left (`Shared::readings_stamp`).
     pub fn hw_trig_fired(&self) -> Option<(u64, Option<bool>)> {
         if let Source::Hw { shared, .. } = self {
-            return hw(shared).trig_fired;
+            let g = hw(shared);
+            return g.trig_fired.filter(|_| g.readings_stamp == g.stamp);
         }
         None
     }
@@ -645,12 +703,24 @@ impl Source {
     }
 
     /// Hardware source in STOP: the view shown (time per div, delay; None: none to read for), and the frame the
-    /// thread has read again from the stored record for it, if a new one came (`board::Shared::stop_view`).
+    /// thread has read again from the stored record for it, if a new one came (`board::Shared::stop_view`). A frame
+    /// read under another stamp (a settings change or a Clear meanwhile), or with no view shown, is dropped, its charge
+    /// given back. One of the current stamp read for another view is left in `replay`: the screen may come back to
+    /// that view before the thread's next pass (the thread has it as read), and the thread replaces it once it reads
+    /// the view shown.
     pub fn hw_stop(&mut self, view: Option<(f64, f64)>) -> Option<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
             let mut g = hw(shared);
             g.stop_view = view;
-            return g.replay.take().filter(|_| view.is_some());
+            let stamp = g.stamp;
+            return match g.replay.take() {
+                Some(r) if r.stamp == stamp && view == Some(r.view) => Some(r.into_frame()),
+                Some(r) if r.stamp == stamp && view.is_some() => {
+                    g.replay = Some(r);
+                    None
+                }
+                _ => None,
+            };
         }
         None
     }
@@ -665,25 +735,26 @@ impl Source {
     /// Hardware source: frames decoded and frames dropped unseen so far (`board::Shared`).
     pub fn hw_frames(&self) -> Option<(u64, u64)> {
         match self {
-            Source::Hw { shared, .. } => shared.lock().ok().map(|g| (g.decoded, g.dropped)),
+            Source::Hw { shared, .. } => shared.lock().ok().map(|g| (g.decoded, g.dropped + g.queue.full)),
             _ => None,
         }
     }
 
-    /// Hardware source: takes the newest `max` queued frames but the newest one (the fast display path draws them;
-    /// the newest stays for `acquire`, which makes the full record for measurements, decoding and history). Older
-    /// ones are dropped and counted.
-    pub fn drain_newest(&mut self, max: usize) -> Vec<crate::board::Frame> {
+    /// Hardware source: the queued frames in flight (`board::Shared::queued`); 0 for the other sources.
+    pub fn hw_queued(&self) -> u64 {
+        match self {
+            Source::Hw { shared, .. } => hw(shared).queued(),
+            _ => 0,
+        }
+    }
+
+    /// Hardware source: takes the queued frames but the newest one, oldest first and at most the queue's bound
+    /// `board::QUEUE_MAX` (the fast display path draws them; the newest stays for `acquire`, which makes the full
+    /// record for measurements, decoding and history). Those of settings the screen has left are dropped and counted
+    /// as an obsolete view (`drain_queue`); none is left out for the screen's pace.
+    pub fn drain_newest(&mut self) -> Vec<crate::board::Frame> {
         if let Source::Hw { shared, .. } = self {
-            let mut g = hw(shared);
-            // the thread decodes no more than this of a batch (the record takes one more)
-            g.take = max + 1;
-            let n = g.queue.len().saturating_sub(1);
-            let skip = n.saturating_sub(max);
-            g.queue.drain(..skip);
-            g.dropped += skip as u64;
-            crate::board::pipe::Counters::add(&crate::board::pipe::counters().dropped, skip as u64);
-            return g.queue.drain(..n - skip).collect();
+            return drain_queue(&mut hw(shared), crate::board::QUEUE_MAX, crate::board::pipe::counters());
         }
         Vec::new()
     }
@@ -748,24 +819,56 @@ struct ScreenGrid {
     level: f64,
 }
 
-/// A hardware acquisition: the newest frame of the board thread, or None.
-fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
-    let mut g = hw(shared);
+/// The request of `m` differs from the one published last (`publish_hw`), the raw read aside: `Source::hw_hold` moves
+/// the stamp for it, and `Source::hw_request_moved` tells a reader before that step.
+fn request_moved(g: &crate::board::Shared, m: &Model) -> bool {
+    g.want.is_some()
+        && (g.want.as_ref() != Some(&board().want(m))
+            || g.slow != board().slow_mode(m)
+            || g.cores != m.cores
+            || (0..gen_count()).any(|i| g.afg[i] != Some(board().gen(&m.gen_ch(i)))))
+}
+
+/// What `publish_hw` hands to the acquisition thread.
+#[derive(Clone, Copy)]
+enum Publish {
+    /// The whole request of `m`: its settings with the stamp `Source::hw_hold` decided on.
+    Request,
+    /// Only the stamp CLEAR moved: the settings stay those `hw_hold` published last (a mixed-bus candidate is not `m`).
+    Stamp,
+}
+
+/// The settings and identity that the hardware consumes as one request; the caller owns the shared lock. The one writer
+/// of `Shared::want` and `Shared::stamp` (`identity_tests` holds the rest of `ui/src` to reading them):
+/// `Source::hw_hold` decides whether a changed request moves the stamp and publishes it, the step's `acquire_hw`
+/// publishes the request of `m` again, CLEAR only the stamp it moved.
+fn publish_hw(g: &mut crate::board::Shared, m: &Model, what: Publish) {
+    g.stamp = m.hw_stamp;
+    if let Publish::Stamp = what {
+        return;
+    }
     g.want = Some(board().want(m));
     g.deep_raw = crate::deepmeas::want(m);
     g.slow = board().slow_mode(m);
-    // running: no STOP view any more, the thread acquires again
-    (g.stop_view, g.replay) = (None, None);
-    g.stamp = m.hw_stamp;
     g.cores = m.cores;
     g.avg_clear = m.hw_avg_clear;
+    publish_afg(g, m);
+}
+
+fn publish_afg(g: &mut crate::board::Shared, m: &Model) {
+    for i in 0..gen_count() {
+        g.afg[i] = Some(board().gen(&m.gen_ch(i)));
+    }
+}
+
+/// A hardware acquisition: the newest frame of the board thread, or None.
+fn acquire_hw(m: &Model, shared: &crate::board::HwShared, seen: &mut u64) -> Option<Record> {
+    let mut g = hw(shared);
+    publish_hw(&mut g, m, Publish::Request);
+    (g.stop_view, g.replay) = (None, None);
+    // Only records of this accepted request can become a capture.
     // SINGLE takes nothing from before the key press
-    let fresh = loop {
-        match g.queue.pop_front() {
-            Some(f) if m.trig_mode == TrigMode::Single && f.stamp < m.hw_stamp => continue,
-            f => break f,
-        }
-    };
+    let fresh = g.pop_current(m.hw_stamp, crate::board::pipe::counters());
     let Some(f) = fresh else {
         // a SINGLE scan is complete and SINGLE was pressed again: next sweep
         if g.halted {
@@ -831,6 +934,7 @@ fn acquire_demo(m: &Model, t: &mut f64, dt_wall: f64, rng: &mut Rng, g: &ScreenG
         la,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     })
 }
@@ -962,6 +1066,10 @@ fn acquire_replay(
     let basic = std::array::from_fn(|c| crate::board::BasicStats::of(&native[c]));
     let native_len = native[0].len();
     let frame = std::sync::Arc::new(crate::board::Frame {
+        reread: false,
+        origin: None,
+        drawn: false,
+        full_rate: false,
         range: Default::default(),
         seq: 1,
         dt: xinc,
@@ -973,6 +1081,7 @@ fn acquire_replay(
         partial: false,
         acq: (1.0 / xinc, native_len),
         stamp: 0,
+        captured: None,
         basic,
         la: None,
         fixed_ti: None,
@@ -989,6 +1098,7 @@ fn acquire_replay(
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     })
 }
@@ -1065,30 +1175,21 @@ impl Phosphor {
         }
     }
 
-    /// Multiplies every count by f (0..1).
+    /// Multiplies every count by f (0..1), rounded down. Only the blocks of a map that hold a count are changed
+    /// (`oos_dsp::counts::decay_lit`, equal to the per-pixel reference): under timed persistence this runs on every
+    /// step with a record, over the maps of every channel.
     pub fn decay(&mut self, f: f32) {
         let k = (f.clamp(0.0, 1.0) * 65536.0) as u32;
-        if k >= 65536 {
-            return;
-        }
         for m in self.map.iter_mut() {
-            for x in m.iter_mut() {
-                if *x != 0 {
-                    *x = ((*x as u32 * k) >> 16) as u16;
-                }
-            }
+            oos_dsp::counts::decay_lit(m, k);
         }
     }
 
     /// Halves every count (non-zero counts stay >= 1, so rare hits survive): keeps the density ratios when the
-    /// counts approach saturation under long persistence.
+    /// counts approach saturation under long persistence. Over the blocks that hold a count, as `decay`.
     pub fn halve(&mut self) {
         for m in self.map.iter_mut() {
-            for x in m.iter_mut() {
-                if *x != 0 {
-                    *x = (*x >> 1).max(1);
-                }
-            }
+            oos_dsp::counts::halve_lit(m);
         }
     }
 
@@ -1107,7 +1208,8 @@ impl Phosphor {
     /// how often the trace passes like on an analog/digital-phosphor screen. Display
     /// options: dots (`Model::dots`, one pixel per sample) and per-sample brightness weights 0..1 (Z input).
     /// `pairs` (`Record::pairs`): with dots, each min/max pair is one vertical span, since it stands for every sample
-    /// between its extremes; two dots would drop the edges of a slow time base.
+    /// between its extremes; two dots would drop the edges of a slow time base. Returns the rows it added to
+    /// (`draw_trace`).
     #[allow(clippy::too_many_arguments)] // a record's parts as each caller holds them, not always a `Record`
     pub fn draw_ex(
         &mut self,
@@ -1120,9 +1222,9 @@ impl Phosphor {
         w: u16,
         z: Option<&[f32]>,
         pairs: bool,
-    ) {
+    ) -> std::ops::Range<usize> {
         let (pw, ph) = (self.w, self.h);
-        draw_trace(&mut self.map[c], pw, ph, 0, &Trace { c, m, view, rec_t0, dt, v, w, z, pairs });
+        draw_trace(&mut self.map[c], pw, ph, 0, &Trace { c, m, view, rec_t0, dt, v, w, z, pairs })
     }
 }
 
@@ -1149,24 +1251,34 @@ impl<'a> Trace<'a> {
 }
 
 /// `Phosphor::draw_ex` on one band of one channel's map (`pw` x `ph`, row-major): `band` holds the rows `r_lo` ..
-/// `r_lo + band.len() / pw` (the whole map: `r_lo` 0).
-pub fn draw_trace(band: &mut [u16], pw: usize, ph: usize, r_lo: usize, t: &Trace) {
+/// `r_lo + band.len() / pw` (the whole map: `r_lo` 0). Returns the rows of the map it added to, from the first to the
+/// last (empty when none): the map is unchanged outside them (the drawers' dirty fold, `drawpipe::fold`).
+pub fn draw_trace(band: &mut [u16], pw: usize, ph: usize, r_lo: usize, t: &Trace) -> std::ops::Range<usize> {
     let (b0, b1) = (r_lo as i32, (r_lo + band.len() / pw.max(1)).min(ph) as i32);
     let wi = pw as i32;
+    let (mut lo, mut hi) = (i32::MAX, i32::MIN);
     trace_columns(pw, ph, t, (0, wi), |cx, r0, r1, w| {
-        if r0 == r1 {
-            // a dot, or a flat piece of a line: one pixel
-            if (b0..b1).contains(&r0) {
-                let idx = ((r0 - b0) * wi + cx) as usize;
-                band[idx] = band[idx].saturating_add(w);
-            }
+        let (a, b) = (r0.max(b0), r1.min(b1 - 1));
+        if a > b {
             return;
         }
-        for r in r0.max(b0)..=r1.min(b1 - 1) {
+        (lo, hi) = (lo.min(a), hi.max(b));
+        if a == b {
+            // a dot, or a flat piece of a line: one pixel
+            let idx = ((a - b0) * wi + cx) as usize;
+            band[idx] = band[idx].saturating_add(w);
+            return;
+        }
+        for r in a..=b {
             let idx = ((r - b0) * wi + cx) as usize;
             band[idx] = band[idx].saturating_add(w);
         }
     });
+    if lo > hi {
+        0..0
+    } else {
+        lo as usize..hi as usize + 1
+    }
 }
 
 /// What the point columns of `trace_columns` depend on: the record's time grid, the view and the width.
@@ -1179,8 +1291,12 @@ struct XKey {
     n: usize,
 }
 
+/// The point columns of `trace_columns` for one key: the columns, their floors, and where they never decrease the plan
+/// of the lines of the view (`oos_dsp::lines`).
+type Columns = (Option<XKey>, Vec<f32>, Vec<i32>, Option<oos_dsp::lines::Plan>);
+
 thread_local! {
-    static XS: std::cell::RefCell<(Option<XKey>, Vec<f32>)> = const { std::cell::RefCell::new((None, Vec::new())) };
+    static XS: std::cell::RefCell<Columns> = const { std::cell::RefCell::new((None, Vec::new(), Vec::new(), None)) };
 }
 
 /// The pixels of a trace on a `pw` x `ph` map, column by column: `put(column, first row, last row, weight)` for every
@@ -1238,12 +1354,23 @@ pub fn trace_columns(pw: usize, ph: usize, t: &Trace, cols: (i32, i32), mut put:
         XKey { t0: rec_t0.to_bits(), dt: dt.to_bits(), view: (view.0.to_bits(), view.1.to_bits()), pw, n: v.len() };
     XS.with(|xs| {
         let mut xs = xs.borrow_mut();
-        if xs.0 != Some(key) {
-            xs.1.clear();
-            xs.1.extend((0..v.len()).map(x_of));
-            xs.0 = Some(key);
+        let (k, xs, floors, plan) = &mut *xs;
+        if *k != Some(key) {
+            xs.clear();
+            xs.extend((0..v.len()).map(x_of));
+            floors.clear();
+            floors.extend(xs.iter().map(|x| x.floor() as i32));
+            let rising = xs.windows(2).all(|p| p[0] <= p[1]);
+            *plan = rising.then(|| oos_dsp::lines::Plan::new(xs, floors));
+            *k = Some(key);
         }
-        trace_points(&xs.1, t, (c_lo, c_hi), hi, y_of, wt, &mut put);
+        // lines without the Z input: one rounding a column (`lines`), the same spans
+        let rows = oos_dsp::lines::Rows { cy, offset: ch.offset, k_y };
+        if let (false, true, Some(plan), true) = (m.dots.yt(), z.is_none(), plan.as_ref(), rows.plain()) {
+            lines::trace_lines(plan, v, rows, (c_lo, c_hi), hi, w0, &mut put);
+        } else {
+            trace_points(xs, t, (c_lo, c_hi), hi, y_of, wt, &mut put);
+        }
     });
 }
 
@@ -1539,5 +1666,194 @@ mod tests {
         assert!(at(&r, 0, -0.9e-3) > 2.0);
         let mid = at(&r, 0, 0.0);
         assert!(mid > 0.8 && mid < 1.4, "{}", mid);
+    }
+
+    // Break it catches: a picture aged otherwise than count by count (a factor rounded or clamped otherwise, a factor
+    // of 1 or more that still changes the counts, a NaN factor not taken as 0, a map of a channel left out), or a
+    // halving that drops a rare hit.
+    #[test]
+    fn the_picture_ages_as_count_by_count() {
+        let m = Model { dots: Dots::Off, ..Model::default() };
+        let mut ph = Phosphor::new(970, 448);
+        let v: Vec<f32> = (0..3600).map(|k| (k as f32 * 0.01).sin() * 2.0).collect();
+        let window = m.time_per_div() as f64 * 10.0;
+        for (c, w) in [(0, 24), (1, 24 * 255), (3, 1)] {
+            ph.draw_ex(c, &m, (m.time_per_div(), m.delay), -window / 2.0, window / 3600.0, &v, w, None, false);
+        }
+        for f in [1.0, 2.0, 0.999, 0.5, 0.3, 1e-3, 0.0, f32::NAN] {
+            let mut want = ph.map.clone();
+            let k = (f.clamp(0.0, 1.0) * 65536.0) as u32;
+            want.iter_mut().for_each(|m| oos_dsp::counts::decay(m, k));
+            ph.decay(f);
+            assert!(ph.map == want, "decay by {f}");
+            // what is left of the traces, halved
+            want.iter_mut().for_each(|m| oos_dsp::counts::halve(m));
+            ph.halve();
+            assert!(ph.map == want, "halving after a decay by {f}");
+        }
+    }
+}
+
+/// `Source::drain_newest` on the shared state `g`, counting into `c`: frames of settings the screen has left are
+/// dropped as an obsolete view; of the others but the newest it takes the oldest `max`, and the rest stays queued for
+/// the next step (draw-pipeline plan, step 3b: draining never leaves an admitted record out as not taken).
+fn drain_queue(g: &mut crate::board::Shared, max: usize, c: &crate::board::pipe::Counters) -> Vec<crate::board::Frame> {
+    // the thread decodes no more than this of a batch (the record takes one more)
+    g.take = max + 1;
+    let stamp = g.stamp;
+    // a re-read frame was never an acquisition of its own, the workers count a record they draw with its batch: they
+    // leave uncounted (`Frame::queue_counts`)
+    let stale = g.queue.iter().filter(|f| f.stamp != stamp && f.queue_counts()).count() as u64;
+    g.queue.retain(|f| f.stamp == stamp);
+    g.dropped += stale;
+    c.exclude(crate::board::pipe::Cause::ObsoleteView, stale);
+    let n = g.queue.len().saturating_sub(1).min(max);
+    g.queue.drain(..n).collect()
+}
+
+#[cfg(test)]
+mod request_tests {
+    use super::*;
+
+    /// The screen's drain counts what it leaves out under its cause (ADR 0088 decision 7): frames of settings it has
+    /// left as an obsolete view. Frames beyond what it takes this step stay queued, oldest first, none left out as not
+    /// taken (draw-pipeline plan, step 3b). Own counters, so no other test adds to them.
+    #[test]
+    fn the_drain_counts_stale_frames_and_keeps_the_overflow() {
+        use crate::board::pipe::{Cause, Counters};
+        let c = Counters::default();
+        let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, seq| crate::board::Frame { stamp, seq, ..Default::default() };
+        // two frames of the settings before, then six of the current ones
+        g.queue.extend([frame(1, 0), frame(1, 1)]);
+        g.queue.extend((2..8).map(|s| frame(2, s)));
+        // the screen takes 3 this step: the oldest 3 of the 5 current ones before the newest, 2 stay for the next
+        let got = drain_queue(&mut g, 3, &c);
+        assert_eq!((got.iter().map(|f| f.seq).collect::<Vec<_>>(), g.queue.len(), g.take), (vec![2, 3, 4], 3, 4));
+        let (named, total) = c.by_cause();
+        assert_eq!((named[Cause::ObsoleteView as usize], named[Cause::NotTaken as usize], total), (2, 0, 2));
+        assert_eq!((g.dropped, c.read().2), (2, 2));
+        let got = drain_queue(&mut g, 3, &c);
+        assert_eq!((got.iter().map(|f| f.seq).collect::<Vec<_>>(), g.queue.len(), c.by_cause().1), (vec![5, 6], 1, 2));
+    }
+
+    /// A re-read frame (STOP's raw read of the newest frame) leaves the drain uncounted, stale or taken: it was never
+    /// an acquisition of its own (a STOP held setting change can move the stamp past it).
+    #[test]
+    fn the_drain_never_counts_a_reread() {
+        use crate::board::pipe::Counters;
+        let c = Counters::default();
+        let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, reread| crate::board::Frame { stamp, reread, ..Default::default() };
+        // a stale re-read, one current acquired frame: nothing is counted, the current frame stays as the newest
+        g.queue.extend([frame(1, true), frame(2, false)]);
+        assert!(drain_queue(&mut g, 3, &c).is_empty());
+        assert_eq!((c.by_cause().1, g.dropped, g.queue.len()), (0, 0, 1));
+        // a current re-read taken, the frames beyond the take left queued: none counted
+        g.queue.clear();
+        g.queue.extend([frame(2, true), frame(2, false), frame(2, false), frame(2, false)]);
+        assert_eq!(drain_queue(&mut g, 1, &c).len(), 1);
+        assert_eq!((c.by_cause().1, g.dropped, g.queue.len()), (0, 0, 3));
+    }
+
+    // Break it catches (draw-pipeline plan, step 2a): the drain counting a record the deposit workers count with their
+    // batch (`Frame::drawn`) as an obsolete view.
+    #[test]
+    fn the_drain_never_counts_a_record_the_workers_draw() {
+        use crate::board::pipe::Counters;
+        let c = Counters::default();
+        let mut g = crate::board::Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp| crate::board::Frame { stamp, drawn: true, ..Default::default() };
+        g.queue.extend([frame(1), frame(2), frame(2), frame(2)]);
+        // one stale, one taken, one left for the next step, the newest stays: none of them counted here
+        let got = drain_queue(&mut g, 1, &c);
+        assert_eq!((got.len(), g.queue.len(), c.by_cause().1, g.dropped), (1, 2, 0, 0));
+    }
+
+    #[test]
+    fn run_publishes_identity_before_release_and_rejects_late_old_records() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut source = Source::Hw { shared: shared.clone(), seen: 0 };
+        let mut m = Model::default();
+        source.hw_hold(&mut m, true, 1, false, false, |_| panic!("held request released drawing"));
+        let old = m.hw_stamp;
+        m.trig_level += 1.0;
+        let mut published = false;
+        source.hw_hold(&mut m, false, 1, false, false, |model| {
+            assert!(shared.try_lock().is_err(), "publication must own the acquisition lock");
+            assert_ne!(model.hw_stamp, old);
+            published = true;
+        });
+        assert!(published);
+        {
+            let mut g = shared.lock().unwrap();
+            assert!(!g.hold);
+            assert_eq!(g.stamp, m.hw_stamp);
+            assert_eq!(g.want, Some(board().want(&m)));
+            // A batch that was decoding during publication arrives after the queue was cleared.
+            g.queue.push_back(crate::board::Frame { stamp: old, ..Default::default() });
+        }
+        assert!(source.acquire(&m, 0.01, &mut Rng::new(1)).is_none());
+        assert!(shared.lock().unwrap().queue.is_empty());
+    }
+
+    // Break it catches: a record the thread read again for the view of a STOP taken by the screen after it moved to
+    // another view, or to another stamp (a held settings change, a Clear): the picture of the view before shown for the
+    // new one. Or a record of the view shown withheld.
+    #[test]
+    fn a_replay_read_for_the_previous_view_is_not_shown() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut source = Source::Hw { shared: shared.clone(), seen: 0 };
+        let (before, now) = ((1e-3, 0.0), (1e-6, 0.0));
+        let replay = |view, stamp, seq| {
+            let k = crate::board::Kept::new(crate::board::Frame { seq, ..Default::default() }).unwrap();
+            shared.lock().unwrap().replay = Some(crate::board::Replay::new(view, stamp, k));
+        };
+        shared.lock().unwrap().stamp = 4;
+        replay(before, 4, 1);
+        assert!(source.hw_stop(Some(now)).is_none(), "read for the view before");
+        let left = shared.lock().unwrap().replay.as_ref().map(|r| (r.view, r.stamp));
+        assert_eq!(left, Some((before, 4)), "left for the thread to replace");
+        replay(now, 3, 2);
+        assert!(source.hw_stop(Some(now)).is_none(), "read under the stamp before");
+        replay(now, 4, 3);
+        assert!(source.hw_stop(None).is_none(), "no view: nothing shown");
+        replay(now, 4, 4);
+        assert_eq!(source.hw_stop(Some(now)).map(|f| f.seq), Some(4), "the view and stamp shown");
+    }
+
+    // Break it catches: the trigger lamp, the mask counters or the zone reading of a batch read under settings the UI
+    // has left taken as the current one after a settings change (a failure counted under the old mask stopping the
+    // acquisition, the lamp of the old trigger); or a current reading withheld.
+    #[test]
+    fn readings_of_an_older_stamp_are_ignored() {
+        let shared: crate::board::HwShared = Default::default();
+        let source = Source::Hw { shared: shared.clone(), seen: 0 };
+        let mut m = Model::default();
+        source.hw_hold(&mut m, false, 1, false, false, |_| {});
+        let old = m.hw_stamp;
+        let readings = |g: &mut crate::board::Shared, stamp| {
+            g.readings_stamp = stamp;
+            g.trig_fired = Some((g.trig_fired.map_or(1, |x| x.0 + 1), Some(true)));
+            g.mask = Some(crate::board::MaskRead { frames: 10, fails: 3, ..Default::default() });
+            g.zone = Some(crate::board::ZoneRead { frames: 5, ..Default::default() });
+        };
+        readings(&mut shared.lock().unwrap(), old);
+        assert_eq!(source.hw_trig_fired(), Some((1, Some(true))));
+        assert_eq!(source.hw_mask(None).map(|(r, current)| (r.map(|r| r.fails), current)), Some((Some(3), true)));
+        assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
+        // a settings change: the readings of a batch still read under the old ones are not taken
+        m.trig_level += 1.0;
+        source.hw_hold(&mut m, false, 1, false, false, |_| {});
+        assert_ne!(m.hw_stamp, old);
+        readings(&mut shared.lock().unwrap(), old);
+        assert_eq!((source.hw_trig_fired(), source.hw_zone(None)), (None, None));
+        // the mask reading is handed on as the baseline for the next one, marked as not current
+        assert_eq!(source.hw_mask(None).map(|(_, current)| current), Some(false));
+        // the next batch's, of the new settings, are
+        readings(&mut shared.lock().unwrap(), m.hw_stamp);
+        assert_eq!(source.hw_trig_fired(), Some((3, Some(true))));
+        assert_eq!(source.hw_mask(None).map(|(r, current)| (r.map(|r| r.fails), current)), Some((Some(3), true)));
+        assert_eq!(source.hw_zone(None).flatten().map(|r| r.frames), Some(5));
     }
 }

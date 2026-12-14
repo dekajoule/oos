@@ -125,6 +125,24 @@ fn average_settings_round_trip() {
     assert!(parse_setup("avg_hw = maybe\n").is_err());
 }
 
+// Break it catches: the record of Auto depth lost in a setup or dropped with a fixed depth, an old setup without the
+// key loading as anything but Extended, the key written somewhere other than after `mdepth`.
+#[test]
+fn auto_memory_round_trips_and_old_setups_keep_extended() {
+    for policy in [AutoDepth::Extended, AutoDepth::Screen] {
+        for mdepth in [0, 3] {
+            let m = Model { mdepth, auto_depth: policy, ..Model::default() };
+            let text = setup_text(&m);
+            assert!(text.contains(&format!("mdepth = {mdepth}\nauto_depth = {policy:?}\n")), "{text}");
+            let back = parse_setup(&text).unwrap();
+            assert_eq!((back.mdepth, back.auto_depth), (mdepth, policy));
+        }
+    }
+    assert_eq!(parse_setup("mdepth = 0\n").unwrap().auto_depth, AutoDepth::Extended);
+    assert_eq!(parse_setup("auto_depth = Screen\n").unwrap().auto_depth, AutoDepth::Screen);
+    assert!(parse_setup("auto_depth = screen\n").is_err());
+}
+
 // Break it catches: hardware segment settings lost in a setup, a count clamped to the software limit, a negative
 // or absurd interval reaching 0x4068.
 #[test]
@@ -149,7 +167,8 @@ fn tdiv_by_value_and_legacy_index() {
     assert!(parse_setup("tdiv = 3e-9").is_err());
 }
 
-// Break it catches: a setup of before Auto (dots = true / false) loading as another choice, or Auto not kept
+// Break it catches: a setup of before Auto (dots = true / false) loading as another choice, Auto not kept, a stored On
+// taking the default Auto, or a setup without the key not taking it
 #[test]
 fn dots_of_older_setups_and_auto_round_trip() {
     for (line, want) in [("dots = true\n", Dots::On), ("dots = false\n", Dots::Off), ("dots = auto\n", Dots::Auto)] {
@@ -158,6 +177,9 @@ fn dots_of_older_setups_and_auto_round_trip() {
         assert_eq!(parse_setup(&setup_text(&m)).unwrap().dots, want);
     }
     assert!(setup_text(&parse_setup("dots = true\n").unwrap()).contains("dots = true"));
+    // every setup is written with its dots line: the key is missing only from a file older than the setting
+    assert!(setup_text(&Model::default()).contains("dots = auto"));
+    assert_eq!(parse_setup("zoom = false\n").unwrap().dots, Dots::Auto);
 }
 
 #[test]
@@ -249,6 +271,8 @@ pub(super) fn custom() -> Model {
         lin: (1.0, 0.0),
         center: 63_656.5,
         span: 20e3,
+        vrms: true,
+        unit_fit: false,
     };
     m.math_bw = 777.0;
     m.zones[1] =
@@ -269,6 +293,8 @@ pub(super) fn custom() -> Model {
     m.math_offset = -1.3;
     m.fft_win = Window::Flattop;
     (m.fft_center, m.fft_span) = (1.25e6, 4e5);
+    // a unit other than the default, with a scale and offset of its own: the setup keeps them (the unit comes first)
+    m.fft_vrms = true;
     m.dec_on = true;
     m.dec_src = 1;
     m.dec_baud = 3;
@@ -501,6 +527,7 @@ fn csv_of_a_record() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     rec.ch[0] = vec![0.5, 1.25, f32::NAN];
@@ -610,6 +637,7 @@ fn oos_bin_and_wfm_round_trip() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     let bin = wave_bin(&rec, &m);
@@ -726,6 +754,7 @@ fn wave_and_fast_frame_round_trip() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     rec.ch[0] = vec![0.5, 1.25];
@@ -797,6 +826,7 @@ fn waveform_file_time_base_is_finite() {
         la: None,
         pairs: false,
         peak: false,
+        point_sampled: false,
         input: Default::default(),
     };
     rec.ch[1] = vec![0.25, -0.5, 1.0];

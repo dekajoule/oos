@@ -42,7 +42,7 @@ fn put_math(ui: &mut Ui, k: usize, c: MathCh) {
         ui.m.math_bw = c.bw;
         ui.m.math_offset = c.offset;
         ui.m.fft_win = c.win;
-        (ui.m.fft_center, ui.m.fft_span) = (c.center, c.span);
+        (ui.m.fft_center, ui.m.fft_span, ui.m.fft_vrms, ui.m.fft_unit_fit) = (c.center, c.span, c.vrms, c.unit_fit);
     }
     ui.m.maths[k] = c;
     ui.mark_changed();
@@ -294,23 +294,19 @@ impl Scpi {
         None
     }
 
-    /// `:MATH<n>:SCALe`: the nearest step of the trace's scale list (dB for an FFT).
+    /// `:MATH<n>:SCALe`: the nearest step of the trace's scale list (dB for an FFT in dBV, volts otherwise).
     fn math_scale(&mut self, ui: &mut Ui, k: usize, query: bool, arg: &str) -> Option<Vec<u8>> {
         let c = ui.m.math_ch(k);
         if query {
-            let v = if c.op == MathOp::Fft {
-                FFT_DB[c.scale.min(FFT_DB.len() - 1)] as f64
-            } else {
-                math_scales()[c.scale.min(math_scales().len() - 1)]
-            };
-            return t(&e(v));
+            return t(&e(c.scale_value()));
         }
         let Some(v) = num64(arg).filter(|v| *v > 0.0) else {
             self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
             return None;
         };
         let mut c = ui.m.math_ch(k);
-        c.scale = if c.op == MathOp::Fft {
+        c.unit_fit = false;
+        c.scale = if c.scale_in_db() {
             nearest_index(&FFT_DB.map(|x| x as f64), v)
         } else {
             nearest_index(&math_scales(), v)
@@ -339,11 +335,12 @@ impl Scpi {
         None
     }
 
-    /// `:MATH<n>:FFT:SCALe`: the nearest dB step; setting it makes the trace an FFT.
+    /// `:MATH<n>:FFT:SCALe`: the nearest step of the FFT's unit (dB/div in dBV, V/div in Vrms, `:FFT:UNIT`); setting it
+    /// makes the trace an FFT.
     fn math_fft_scale(&mut self, ui: &mut Ui, k: usize, query: bool, arg: &str) -> Option<Vec<u8>> {
         if query {
-            let c = ui.m.math_ch(k);
-            return t(&e(FFT_DB[c.scale.min(FFT_DB.len() - 1)] as f64));
+            let c = MathCh { op: MathOp::Fft, ..ui.m.math_ch(k) };
+            return t(&e(c.scale_value()));
         }
         let Some(v) = num64(arg).filter(|v| *v > 0.0) else {
             self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
@@ -351,7 +348,8 @@ impl Scpi {
         };
         let mut c = ui.m.math_ch(k);
         c.op = MathOp::Fft;
-        c.scale = nearest_index(&FFT_DB.map(|x| x as f64), v);
+        c.scale = if c.vrms { nearest_index(&math_scales(), v) } else { nearest_index(&FFT_DB.map(|x| x as f64), v) };
+        c.unit_fit = false;
         put_math(ui, k, c);
         None
     }

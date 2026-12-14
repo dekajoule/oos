@@ -100,6 +100,12 @@ in floating point; two single pixels of a corner over colour-graded traces are 4
 `OOS_GPU_HDMI=1920x1080 OOS_GPU_HDMI_MODE=Mirror|Waveform|Layout` the script runner also writes the monitor's picture
 of every shot; commands and pixel layers (`OOS_GPU_PIXELS=1`) give the same monitor pictures to within 2.
 
+The same harness sends 18 clear frames to a memory target and checks the shared arena after each completion.
+Only frames 16 and 18 request pixels. Each unrequested frame avoids a readback of four bytes per pixel
+(2,457,600 bytes at 1024 x 600) and the conversion to XRGB. The socket messages have the same size either way.
+The client reserves the readback block for older version 2 helpers that write it unconditionally. The script runner
+requests its panel picture on every frame and its monitor picture on each monitor shot.
+
 ## Guarding the speed
 
 The pictures being right says nothing about their cost: up to 0.1.11 a monitor made the GPU slower than the CPU and

@@ -4,9 +4,11 @@
 //! Signed OOS updates with rollback (docs/update.md).
 //!
 //! - `pkg`: the signed package `.oosupd` (Ed25519 over a text header that names the image's SHA-256).
+//! - `release`: the release statement in that header: whether a package is a release of dekajoule/oos (ADR 0106).
 //! - `card`: the card layout, the image regions (`recovery` and the rollback slot in `backup`) and the boot magic.
 //! - `first`: the first install from the running stock system, without opening the scope.
 //! - `kexec`: the trial start of a new image by kexec, before recovery is written.
+//! - `reconcile`: at an ordinary start, the state checked against what `recovery` holds; `oos-update leave`.
 //! - here: the state file (/oos/update/state) and the operations `install`, `rollback`, `boot_started`, `judge`,
 //!   `confirm`.
 //!
@@ -31,11 +33,13 @@ pub mod inflate;
 pub mod kexec;
 pub mod output;
 pub mod pkg;
+pub mod reconcile;
+pub mod release;
 
 pub use card::Card;
 use card::{check_image, Region};
 use hash::{hex, unhex};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Default place of the state file (OOS data partition).
 pub const STATE_PATH: &str = "/oos/update/state";
@@ -45,16 +49,86 @@ pub const TRUSTED_KEYS: &str = include_str!("../../../keys/update.pub");
 pub fn trusted_keys() -> Vec<[u8; 32]> {
     pkg::parse_keys(TRUSTED_KEYS)
 }
+/// The keys whose release statement marks a package as a release of dekajoule/oos (oos/keys/release.pub, ADR 0106).
+pub const RELEASE_KEYS: &str = include_str!("../../../keys/release.pub");
+/// The system.conf switch: `on` installs only checked releases from the web page and the shell (`release::admit`).
+pub const RELEASES_ONLY: &str = "update.releases_only";
+
+pub fn release_keys() -> Vec<[u8; 32]> {
+    pkg::parse_keys(RELEASE_KEYS)
+}
+
+/// Whether this scope installs only checked releases: `RELEASES_ONLY = on` in the system settings (`conf_files`), the
+/// last line of the key wins. `OOS_CONF_FILES` names other files, as for `oos-conf`. Err when a settings file is there
+/// but cannot be read: the switch may be on in it, so the install is refused rather than taken as off (a missing file
+/// is the default, off).
+pub fn releases_only() -> Result<bool, String> {
+    match std::env::var("OOS_CONF_FILES") {
+        Ok(files) => releases_only_in(&files.split_whitespace().map(PathBuf::from).collect::<Vec<_>>()),
+        Err(_) => releases_only_in(&conf_files(Path::new("/"))),
+    }
+}
+
+/// The settings files `releases_only` reads, under `root` (`/` on the scope): the image's defaults, then
+/// /oos/system.conf whenever it is there, then, without the data partition (`SETUPS_DIR` is no directory: oos-ui's
+/// `sysconf::default_path`), the settings in RAM, where oos-ui keeps them then. /oos/system.conf stays in the list
+/// without the data partition so that the switch fails closed: with /oos mounted but /oos/setups missing (its mkdir
+/// failed on a full or read-only file system) a switch set there still counts.
+fn conf_files(root: &Path) -> Vec<PathBuf> {
+    let at = |p: &str| root.join(p.trim_start_matches('/'));
+    let mut files = vec![at(crate::CONF_IMAGE_PATH), at(crate::CONF_PATH)];
+    if !at(crate::SETUPS_DIR).is_dir() {
+        files.push(at(crate::CONF_TMP_PATH));
+    }
+    files
+}
+
+/// `releases_only` with the files `files`; a missing one is skipped.
+fn releases_only_in(files: &[PathBuf]) -> Result<bool, String> {
+    let mut text = Vec::new();
+    for f in files {
+        match std::fs::read_to_string(f) {
+            Ok(t) => text.push(t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "{}: {}: cannot tell whether this scope installs only releases ({}): refused",
+                    f.display(),
+                    e,
+                    RELEASES_ONLY
+                ))
+            }
+        }
+    }
+    Ok(crate::conf_value(&text.join("\n"), RELEASES_ONLY) == Some("on"))
+}
 
 /// One image the state knows.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Entry {
     pub build: String,
     pub sha256: [u8; 32],
     pub len: u64,
+    /// The release whose statement checked when the image was installed (ADR 0106); None: not a checked release.
+    pub release: Option<String>,
 }
 
 impl Entry {
+    /// The image of a package whose header checked, with its release when the statement checks against this build's
+    /// release keys.
+    pub fn of(m: &pkg::Manifest) -> Entry {
+        Entry::checked(m, &release_keys())
+    }
+
+    /// `of` with these release keys.
+    pub(crate) fn checked(m: &pkg::Manifest, keys: &[[u8; 32]]) -> Entry {
+        let release = match release::provenance(m, keys) {
+            Ok(release::Provenance::Release { tag, .. }) => Some(tag),
+            _ => None,
+        };
+        Entry { build: m.build.clone(), sha256: m.sha256, len: m.size, release }
+    }
+
     fn build_key(&self) -> &str {
         self.build.split_whitespace().next().unwrap_or("")
     }
@@ -78,6 +152,9 @@ pub struct State {
     pub slot_owned: bool,
     /// Last start's counted payload, retained after success or failure for diagnosis.
     pub kexec_payload: Option<usize>,
+    /// The loader id of the image in `recovery` and the SHA-256 it belongs to (`reconcile::recovery`): while that
+    /// SHA-256 is `current`'s, an ordinary start that finds this id in the header reads no more of the image.
+    pub recovery_id: Option<([u8; 20], [u8; 32])>,
     /// Last thing that happened, one line.
     pub event: String,
 }
@@ -85,9 +162,9 @@ pub struct State {
 impl State {
     pub fn parse(text: &str) -> State {
         let mut s = State::default();
-        let mut cur = (String::new(), None, 0u64);
-        let mut prev = (String::new(), None, 0u64);
-        let mut staged = (String::new(), None, 0u64);
+        let mut cur = (String::new(), None, 0u64, None);
+        let mut prev = (String::new(), None, 0u64, None);
+        let mut staged = (String::new(), None, 0u64, None);
         for l in text.lines() {
             let Some((k, v)) = l.split_once(' ') else { continue };
             let v = v.trim();
@@ -95,14 +172,22 @@ impl State {
                 "current.build" => cur.0 = v.into(),
                 "current.sha256" => cur.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "current.len" => cur.2 = v.parse().unwrap_or(0),
+                "current.release" => cur.3 = Some(v.to_string()),
                 "previous.build" => prev.0 = v.into(),
                 "previous.sha256" => prev.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "previous.len" => prev.2 = v.parse().unwrap_or(0),
+                "previous.release" => prev.3 = Some(v.to_string()),
                 "staged.build" => staged.0 = v.into(),
                 "staged.sha256" => staged.1 = unhex(v).and_then(|b| b.try_into().ok()),
                 "staged.len" => staged.2 = v.parse().unwrap_or(0),
+                "staged.release" => staged.3 = Some(v.to_string()),
                 "slot-owned" => s.slot_owned = v == "yes",
                 "kexec-payload" => s.kexec_payload = v.parse().ok(),
+                "recovery-id" => {
+                    s.recovery_id = v
+                        .split_once(' ')
+                        .and_then(|(id, sha)| Some((unhex(id)?.try_into().ok()?, unhex(sha.trim())?.try_into().ok()?)))
+                }
                 "trial" => s.trial = v.parse().ok(),
                 "mode" => s.persist = v == "persist",
                 "kexec" if !v.is_empty() => s.kexec = Some(v.into()),
@@ -110,8 +195,8 @@ impl State {
                 _ => {}
             }
         }
-        let entry = |(build, sha, len): (String, Option<[u8; 32]>, u64)| {
-            sha.filter(|_| len > 0).map(|sha256| Entry { build, sha256, len })
+        let entry = |(build, sha, len, release): (String, Option<[u8; 32]>, u64, Option<String>)| {
+            sha.filter(|_| len > 0).map(|sha256| Entry { build, sha256, len, release })
         };
         s.current = entry(cur);
         s.previous = entry(prev);
@@ -124,6 +209,9 @@ impl State {
         for (n, e) in [("current", &self.current), ("previous", &self.previous), ("staged", &self.staged)] {
             if let Some(e) = e {
                 t.push_str(&format!("{0}.build {1}\n{0}.sha256 {2}\n{0}.len {3}\n", n, e.build, hex(&e.sha256), e.len));
+                if let Some(r) = &e.release {
+                    t.push_str(&format!("{}.release {}\n", n, r.replace('\n', " ")));
+                }
             }
         }
         if self.slot_owned {
@@ -131,6 +219,9 @@ impl State {
         }
         if let Some(n) = self.kexec_payload {
             t.push_str(&format!("kexec-payload {}\n", n));
+        }
+        if let Some((id, sha)) = &self.recovery_id {
+            t.push_str(&format!("recovery-id {} {}\n", hex(id), hex(sha)));
         }
         if let Some(n) = self.trial {
             t.push_str(&format!("trial {}\n", n));
@@ -220,8 +311,29 @@ impl Drop for Lock {
 
 /// `State::event` while the rollback slot is being written.
 const SLOT_WRITING: &str = "writing the rollback slot";
+/// How `State::event` begins while a rollback writes `recovery` (`reconcile::recovery` completes a cut one).
+const ROLLING_BACK: &str = "rolling back from ";
 
 pub fn lock(state_path: &Path) -> Result<Lock, String> {
+    let f = lock_file(state_path)?;
+    // flock(LOCK_EX)
+    f.lock().map_err(|e| format!("locking the update state: {}", e))?;
+    Ok(Lock(f))
+}
+
+/// `lock` without waiting (flock(LOCK_EX | LOCK_NB)): None while another holds it, an install, a rollback or the
+/// start-up watcher, also of another process.
+pub fn try_lock(state_path: &Path) -> Result<Option<Lock>, String> {
+    let f = lock_file(state_path)?;
+    match f.try_lock() {
+        Ok(()) => Ok(Some(Lock(f))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(format!("locking the update state: {}", e)),
+    }
+}
+
+/// The lock file, created when missing, open for `lock` and `try_lock`.
+fn lock_file(state_path: &Path) -> Result<std::fs::File, String> {
     if let Some(d) = state_path.parent() {
         std::fs::create_dir_all(d).map_err(io("creating the update state directory"))?;
     }
@@ -233,10 +345,7 @@ pub fn lock(state_path: &Path) -> Result<Lock, String> {
         .write(true)
         .open(&path)
         .map_err(io("creating the update lock"))?;
-    let f = std::fs::File::open(path).map_err(io("opening the update lock"))?;
-    // flock(LOCK_EX)
-    f.lock().map_err(|e| format!("locking the update state: {}", e))?;
-    Ok(Lock(f))
+    std::fs::File::open(path).map_err(io("opening the update lock"))
 }
 
 /// The build id of the running image (/etc/oos-build, the same text `pack --build` puts into the package).
@@ -281,7 +390,7 @@ fn install_locked(
     r.say(format!("image: '{}', loader id {} ok", info.name, &hex(&info.id)[..16]));
     card.check_layout()?;
     let mut st = State::load(state_path).map_err(io("reading the update state"))?;
-    let new = Entry { build: m.build.clone(), sha256: m.sha256, len: m.size };
+    let new = Entry::of(m);
 
     if let Some(cur) = st.current.as_ref().filter(|c| !c.build.starts_with("untracked")) {
         if cur.build_key() > new.build_key() && !opt.downgrade {
@@ -329,6 +438,7 @@ fn install_locked(
                 },
                 sha256: *sha,
                 len: b.len() as u64,
+                release: st.current.as_ref().filter(|c| c.sha256 == *sha).and_then(|c| c.release.clone()),
             };
             if st.previous.as_ref().is_some_and(|p| p.sha256 == *sha) && slot_holds(card, &e)? {
                 r.say(format!("rollback slot already holds build {}", short(&e.build)));
@@ -382,9 +492,9 @@ fn install_locked(
     let old = st.current.clone();
     // stock for the next power-on while recovery is not a valid image (`Card::disarm_oos`); armed again below
     card.disarm_oos()?;
-    // recorded before the write: a failed or cut write leaves a state that names the new image on trial (a rollback or a
-    // new install repairs it)
+    // recorded before the write: a cut write leaves the new image named on trial (a rollback or install repairs it)
     st.current = Some(new.clone());
+    st.recovery_id = Some((info.id, new.sha256));
     st.trial = Some(0);
     st.event = format!("writing build {}", short(&new.build));
     st.save(state_path).map_err(io("writing the update state"))?;
@@ -398,13 +508,28 @@ fn install_locked(
         short(&new.build),
         old.as_ref().map_or("an untracked image".into(), |o| short(&o.build).to_string())
     );
-    st.save(state_path).map_err(io("writing the update state"))?;
+    save_installed(&st, state_path).map_err(io("writing the update state"))?;
     r.say("recovery written and read back");
     match card.arm_oos() {
         Ok(_) => r.say(format!("power-cycle the scope to start build {} (on trial)", short(&new.build))),
         Err(e) => r.say(format!("WARNING: {}; start OOS with oos-boot-oos-again", e)),
     }
     Ok(r)
+}
+
+/// The state save after recovery was written and read back. Tests make it fail (`FAIL_INSTALLED_SAVE`).
+fn save_installed(st: &State, state_path: &Path) -> std::io::Result<()> {
+    #[cfg(test)]
+    if FAIL_INSTALLED_SAVE.with(|f| f.replace(false)) {
+        return Err(std::io::Error::other("injected failure"));
+    }
+    st.save(state_path)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The next `save_installed` of this thread fails.
+    static FAIL_INSTALLED_SAVE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// What a kexec start needs: kernel, initramfs (with the package or its signed header, key and device tree section
@@ -648,14 +773,19 @@ fn rollback_locked(
             short(&prev.build)
         ));
     }
-    check_image(&b)?;
+    let info = check_image(&b)?;
     // the card decides, not the state: a cut write may have left something else there
     let (_, in_recovery) = card.read_image(Region::Recovery, prev.len as usize).map_err(io("reading recovery"))?;
     if in_recovery == prev.sha256 {
         r.say(format!("recovery already holds build {}", short(&prev.build)));
         if execute && (st.trial.is_some() || st.current.as_ref().map(|c| c.sha256) != Some(prev.sha256)) {
             st.current = Some(prev.clone());
+            st.recovery_id = Some((info.id, prev.sha256));
             st.trial = None;
+            // a repeat after a cut between the write and its state save finishes that rollback
+            if st.event.starts_with(ROLLING_BACK) {
+                st.event = format!("rolled back to {}: {}", short(&prev.build), reason);
+            }
             st.save(state_path).map_err(io("writing the update state"))?;
         }
         return Ok(r);
@@ -667,12 +797,13 @@ fn rollback_locked(
         return Ok(r);
     }
     // the state keeps naming the image and its trial until the write is done: a cut write stays a rollback to repeat
-    st.event = format!("rolling back from {} to {}", from, short(&prev.build));
+    st.event = format!("{}{} to {}", ROLLING_BACK, from, short(&prev.build));
     st.save(state_path).map_err(io("writing the update state (nothing written to the card)"))?;
     card.disarm_oos()?;
     card.write_image(Region::Recovery, &b)?;
     r.written = true;
     st.current = Some(prev.clone());
+    st.recovery_id = Some((info.id, prev.sha256));
     st.trial = None;
     st.event = format!("rolled back from {} to {}: {}", from, short(&prev.build), reason);
     st.save(state_path).map_err(io("writing the update state"))?;

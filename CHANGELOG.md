@@ -1,5 +1,743 @@
 # Changes
 
+## 0.3.0
+
+Not released yet. The release candidates of 0.3.0 (the first: 0.3.0-rc.1) carry the changes below, a prerelease each,
+not the latest release; the release gives its date and a summary here (ADR 0119).
+
+Added:
+
+- Acquire: with Memory on Auto, **Auto memory** chooses the record: Extended (as before) or Screen, the screen and an
+  eighth at the same sample rate, for more records a second at slow time bases; also `:ACQuire:MDEPth:AUTO` and the
+  setup key `auto_depth`. Not yet tried on a scope ([First Steps](wiki/First-Steps.md#sample-rate)).
+- System > System info shows the boot card's bus timing and clock (`HS 50 MHz`, `SDR104`), amber when the card runs
+  slower than high speed, and `:SYSTem:CARD?` answers the same
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)). By default the timing comes from the kernel log, `HS (kernel log)`,
+  and the clock reads 0: the clock is shown only when debugfs is mounted, which OOS does not do. Without a timing the
+  line and the answer say why: the card off, removed, a log line the device tree contradicts (amber), the log still
+  being read, or the card still being identified.
+- `boot.watchdog = on` in `/oos/system.conf` (off by default) restarts the scope 10 s after a kernel panic and lets
+  the hardware watchdog reset one that hangs, only when the start restored the boot selection and verified it; after
+  three panic restarts within 10 minutes the next panic halts. An update's restart into the new build by kexec takes
+  the watchdog over from its kicker and pings it last before the jump
+  ([watchdog and panic restart](docs/boot.md#watchdog-and-panic-restart)).
+- `boot.card_bus = sdr104` in `/oos/system.conf` (off by default, not yet verified on hardware) tries the boot card in
+  SDR104 for one start: the scope restarts the installed build by kexec with SDR104 offered, and the installed image
+  stays at high speed. A trial that hangs is followed by the stock Android first (assumed, not yet verified); start
+  OOS again from there. After 2 failed trials of a build its starts stay at high speed until the setting changes.
+  System > System info shows `Card bus asked` next to what the card negotiated
+  ([the SDR104 trial](docs/boot.md#the-sdr104-trial-receipt)).
+- Display: a channel whose record reaches an end of the converter's range is named in red at the top of the plot
+  ("Clipping: CH1 · raise V/div or move the trace"), and `:CHANnel<n>:CLIPping?` answers 1 or 0
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- With the hardware watchdog switched on (`boot.watchdog = on`), the kernel's record of a panic or an oops is kept
+  in `/oos/crash` at the next start, counted once among the screen's crashes, and named on the start-up screen as
+  a **Crash record** ([crash archive](docs/boot.md#crash-archive)).
+- With the cursors on and the menu closed, **Multipurpose 1** and **2** each move one cursor, and a push switches
+  between vertical and horizontal cursors, as on the stock firmware. A Math FFT selected by a tap on its label is the
+  cursors' source: they read Hz and dBV or Vrms ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+- The data area `/oos` gets a journal when OOS formats it the first time, so a power-off while a setting is saved no
+  longer leaves it unmounted until it is repaired by hand. An area made by an earlier build keeps ext2 until you set
+  `data.journal = on` in `/oos/system.conf` (off by default, not yet verified on hardware); the next start then adds
+  the journal, keeps every file, and goes on if it is cut ([boot.md](docs/boot.md), "Journal").
+- The device bench tool notes the waveform type and compression factor each view drew with, lists views of two builds
+  that drew other work under `--compare`, and takes `--display DOTS|VECT|AUTO` for a like-for-like run
+  ([Device testing](docs/device-testing.md)).
+- Tools: `tools/device-bench.py` records the pipeline counters, the payload of the batch reads, their share of the link
+  and both blind-time estimates for each run, and `--compare` shows them
+  ([Device testing](docs/device-testing.md#waveform-performance)).
+- Tools: `tools/flicker-meter.py --gate` judges a run against the picture steadiness gate, the spread and the fewest of
+  the records a picture holds and the late steps, and prints a pass or fail verdict with every reason and the view it
+  judged ([Device testing](docs/device-testing.md#picture-steadiness)).
+- Use `tools/flicker-meter.py` to compare how steadily two builds deliver their pictures, without a camera: new,
+  kept and blank steps, the gaps between new pictures, and with screenshots the brightness of the trace from picture
+  to picture; it only asks the scope, and `--compare` shows the medians of several runs a side
+  ([Picture steadiness](docs/device-testing.md#picture-steadiness)).
+- Acquisition: with `acq.read_lead = on` in the settings the two frames of a long batch that are left out unseen
+  (frames 0 and 1, issue #5) are no longer played and read, so more records a second reach the picture where the read
+  takes most of the step (some 9 % more at 4 channels 10 us/div, 2 to 4 % at 1 channel 10 us/div expected; not yet
+  verified on a scope, off by default) ([Waveforms a second](wiki/First-Steps.md#waveforms-a-second)).
+- **System > Network > Remote services > HiSLIP** switches HiSLIP (TCP 4880, VISA `TCPIP::<scope>::hislip0::INSTR`)
+  on the scope on or off, independently of SCPI and VXI-11 (`remote.hislip`). It is off by default, so a scope
+  listens on 4880 only after its owner switches it on; then it is announced as `_hislip._tcp` and named in the LXI
+  identification, and `net.allow` limits it like the other services. Switched off, the port closes with its
+  sessions. A computer serves HiSLIP as before. Tested on a computer only, not yet on a scope
+  ([Remote Control](wiki/Remote-Control.md)).
+- Updates: a kexec start of an update keeps a short note on /oos (the last three, 48 KiB at most): sizes, the kexec
+  tool's output, a marker right before the jump, the watchdog handoff state, and a line from the new kernel once it
+  reached rcS. After a reset or a hang, `oos-update status` (line `last kexec`) and System > Update tell whether the
+  load failed, the start ended before the jump, or nothing was heard after it (not yet verified on hardware;
+  [update.md](docs/update.md#kexec-evidence)).
+- The Math FFT shows a band of your choice: **Span** and **Centre** in the Math menu, and `:MATH<n>:FFT:HSCale`,
+  `:HCENter`, `:FREQuency:STARt` and `:END` as on the stock firmware. **Full** keeps showing 0 to half the sample
+  rate. A peak such as a 64 kHz resonance no longer needs a slower time base to be seen
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- The Math FFT can show its level in **Vrms** as well as dBV: **Unit** in the Math menu, and `:MATH<n>:FFT:UNIT
+  DB|VRMS` as on the stock firmware. While the Math menu is open on an FFT, and always in a window of the FFT's own,
+  the grid is labelled in Hz along the bottom and in dBV or Vrms along the left
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- The Math FFT on the touch screen: a tap on its label selects it, and then one finger moves its centre or its
+  offset and two fingers its span (around the frequency under them) or its scale, as the time base and the volts are
+  moved for a channel. In a window of its own, or with its Math menu open, it takes the gestures without the tap
+  ([First Steps](wiki/First-Steps.md)).
+- System info shows the profile the board declares for the drawing pipeline: its cores and caches, a worker's cache
+  budget, and whether the kernel's view of the cores agrees ([Features](wiki/Features.md)). Nothing is sized from it
+  yet.
+- When neither the OOS screen nor its network answers: a table from what you see to the way back, what it needs and
+  how you know it worked ([Updates and Going Back](wiki/Updates-and-Going-Back.md#when-oos-cannot-be-reached)).
+- The files a release build makes, and the pinned source archives it read, come with a build-provenance attestation
+  of the release workflow at the release's tag (not the attached bundle and not the Ubuntu source packages, which are
+  added by hand); `gh attestation verify` or `tools/release-verify.py` checks a download against it
+  ([Installation](wiki/Installation.md)).
+- `oos-ui --safe` starts with the default setup and sets the card's saved setup aside as `oos-ui.setup.bad`
+  (the last three are kept); when it cannot, that start leaves the card's setup as it was
+  ([architecture](docs/architecture.md#automatic-startup-setup-storage)).
+- `tools/sdcard-clone.sh` runs on Linux too: `list`, `read`, `write`, `verify` and `fit` take the card as `sdX` or
+  `mmcblkN`, with the same safety as on macOS. Its check after a write reads the card itself, not what the computer
+  still holds of it, and stops while a partition of the card is mounted
+  ([Installation](wiki/Installation.md#backing-up-and-cloning-the-card)).
+- `:SYSTem:STATe?` tells whether the hardware confirmed a STOP (`acq stop observed`) or not (`unconfirmed`), and
+  whether the screen took the record of a completed SINGLE (`single takeover`); `:TRIGger:STATus?` answers STOP as
+  before ([SCPI](docs/scpi.md)). An unconfirmed STOP is logged at once, not only after the retries.
+- Use `device-bench.py --triggered` to measure waveform performance in Normal sweep and require acquired and used
+  records to advance in every repeat. Failed runs exit with an error and save an invalid result when `--out` is used
+  ([Waveform performance](docs/device-testing.md#waveform-performance)).
+- An update says whether it is a release of dekajoule/oos: the web page's answer and `oos-update install` name the
+  release, or that the package is not one, and the package's SHA-256; a package whose release statement does not hold
+  is refused, and `update.releases_only = on` takes only releases. System > Update says whether the installed build
+  is a checked release ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- WLAN with a TP-Link Archer T2U Nano (RTL8811AU) and other RTL8821AU/RTL8811AU sticks in the front USB port, on 2.4
+  and 5 GHz ([Remote Control](wiki/Remote-Control.md)).
+- WLAN joins WPA3-only (SAE) networks: the list marks them `WPA3`, a tap asks for the password, and the network joins
+  with protected management frames and is saved like the others. Mixed WPA2/WPA3 networks join as before
+  ([WLAN](docs/wlan.md)). Before going back to an older build, forget the WPA3-only network: older builds cannot read
+  it and start WLAN with no saved networks ([Updates and going back](wiki/Updates-and-Going-Back.md)).
+- WLAN: a password or network name with a `"` and a `#` after it is saved so that it reads back whole; before, the
+  saved list could read back short or be refused at the next start.
+- Acquisition: `xdma.msi = on` in the system settings makes a cold start load the DMA driver with MSI completion
+  instead of polling, as the stock system does, so one A53 core is no longer busy polling while the acquisition runs.
+  Off by default until it is verified on a DHO924S; a start after an installed update, and an FPGA endpoint the kernel
+  gives no MSI, keep polling ([FPGA boot](docs/protocols/fpga-boot.md#dma-completion-polling-msi-never-intx)).
+
+Interface:
+
+- The fourth field of `*IDN?` now names the image's build after the version
+  (`OOS,<model>,<serial>,oos-ui 0.2.5 build 20261201-100152`); the answer keeps four fields. A client that reads
+  the version from that field should take its second word. Without a build file (a computer) the field stays
+  `oos-ui <version>`. The maintainer waived the notice period of ADR 0099 (see [SCPI reference](docs/scpi.md)).
+- MCP screenshots on the scope capture the next eligible submitted panel frame, including when Graphics uses
+  the GPU. The MCP tool `screenshot` (stable) can now return JSON-RPC error `-32000` with message
+  `panel capture busy` or `panel capture unavailable` (both in HTTP 200).
+  See the [HTTP reference](docs/http.md#mcp-tool-screenshot).
+- `:SYSTem:PIPeline:STAGes?` (experimental) also answers how long the acquisition takes to read a batch and to take it
+  in, as median and 99th percentile of wall and CPU time, and how many batches it read with how many frames and
+  bytes, so reads per second and the bytes served per second follow from two answers
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- `:SYSTem:PIPeline:COUNt?` (experimental) also answers how many frames are still on their way to the picture and how
+  many acquisitions were lost to a failed read, whose number of frames is unknown. Read while nothing moves, acquired
+  equals drawn plus left out plus on their way, except for records the zone or protocol trigger refuses in software
+  and a dropped protocol trigger candidate, which are not counted yet ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- `:SYSTem:PIPeline:COUNt?` (experimental) answers how many frames were acquired, drawn and left out, and for each
+  left-out frame why ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- `:SYSTem:PIPeline:PICTures?` (experimental) also answers how many records the new pictures at minimum persistence
+  held: their number and the sums since the start (for the mean and the spread), and the smallest, median and largest
+  of the last 256 ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- `:SYSTem:PIPeline:PICTures?` (experimental) also answers the number and the record sums of the new pictures at
+  minimum persistence that were on time, so the spread of their records can be told without the few pictures of a
+  batch merged a step late ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- `:SYSTem:PIPeline:PICTures?` (experimental) answers how many of the screen's steps showed a new picture, kept the
+  last one (because the drawing of a batch was late, or because there was nothing new), showed no waveform, and how
+  long a batch took from being handed to the drawing workers until it was merged into the picture (acquisition,
+  rendering and putting it on the panel are outside that time), as median and 99th percentile
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- `:SYSTem:PIPeline:STAGes?` (experimental) answers how long the screen's step, its picture and putting it on the panel
+  take on the scope, in wall time and in CPU time, as median and 99th percentile
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+
+Changed:
+
+- With an empty **Allowed**, oos-ui's own check also takes updates, MCP, SCPI, VXI-11 and HiSLIP from this network
+  only, as the firewall does, so they stay closed to other addresses should the firewall fail to load. On a computer
+  (`--serve`, no firewall) they now answer the computer itself and its LAN, no longer every address
+  ([Remote Control](wiki/Remote-Control.md)).
+- An empty **Allowed** (System > Network > Remote services) now means this network only: the firewall lets in
+  link-local addresses, the networks the scope is on (IPv4 and IPv6) and the USB cable, no longer every address.
+  Before, with IPv6 on, the web remote, its update page, SCPI and VXI-11 answered from wherever the scope's IPv6
+  prefix is routed. To let every address in, enter `0.0.0.0/0 ::/0`; the Firewall row says `on: this network`
+  ([Remote Control](wiki/Remote-Control.md)).
+- Autoset always uses the recorded samples; the old optional levels route is ignored. A stored
+  `autoset.levels = unit` in `/oos/system.conf` (or `OOS_AUTOSET_LEVELS=unit`) no longer changes Auto, and oos-ui notes
+  it once in its log ([Features](wiki/Features.md)).
+- In the software Average, a batch of records waits for the screen to take the runs it has folded instead of being
+  read and left out (`<no buffer>` of `:SYSTem:PIPeline:COUNt?`), and is no longer than the room for its runs
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- Analysers > Bandwidth measures the record in the background: a deep record no longer slows the screen down, the
+  page shows the last result marked `updating` while a newer record's is computed, the last record is measured also
+  after STOP or a Single, and a changed setting stops the computation out. `:BANDwidth:ITEM?` of a record of more
+  than 65536 points is measured in the same background and answered within 3 s, `9.9E37` if it is not ready by then
+  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+- With many triggers, a batch of records follows what the drawing workers can still take: a fresh batch shrinks
+  while they are behind, and a batch is read only once a read-out buffer is free for it, instead of reading records
+  that would be left out. Records the screen does not take in one step stay queued for the next instead of being
+  dropped ([Features](wiki/Features.md)).
+- A batch of records the drawing workers take is admitted and given a read-out buffer before it is read, also a
+  short one at slow time bases, so its records are no longer sent to the screen's queue while the workers hold every
+  buffer. A read that still finds no buffer leaves the workers' share out once, counted under `<no buffer>` of
+  `:SYSTem:PIPeline:COUNt?`, and its newest record goes to the screen. Batches the workers do not take (no fast path,
+  one record, the hardware average) still go through the queue ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- The screen shows a batch whole: a picture holds the batches the workers have finished, and one still being drawn
+  shows one step later. While every scan-out buffer is in use the picture holds its batches for up to eight steps.
+- STOP counts the finished batches of the view it stopped at as used (in `:SYSTem:STATe?`, the measurement statistics
+  and the trigger statistics) instead of leaving them out as an obsolete view.
+- `tools/device-bench.py` leaves the scope as it found it: it queries the settings a run changes before the first
+  view and sets them again at the end, also after a failure or Ctrl-C, with the generator's output on again only if
+  it was on and the generator reads back as it was; a setting it cannot restore is named in the result file and the
+  run ends with 3; when the link is lost during the restore, it says so and names what was sent but not read back and
+  what was not sent
+  ([Device testing](docs/device-testing.md#waveform-performance)).
+- A self-calibration's results are kept as one complete set in `/oos/cal`, selected only once all its files are
+  written and read back: a run cut off by a power loss or a crash leaves either the calibration before it or the new
+  complete set in use, never a mix of two runs. Going back to an older release uses the calibration from before the
+  first set ([Self-calibration](docs/protocols/self-cal.md)).
+- A measurement of a clipped trace is no longer a number that looks valid: it shows `----` and SCPI answers `9.9E37`,
+  as on the stock firmware. Max goes when the top is clipped, Min when the bottom is, Pk-pk when either is, Mean and
+  RMS when both are, and every measurement when the trace is off the screen
+  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+- RUN logs a retained clock minimum above the requested floor when a receipt holds the earlier minimum
+  for restoration (log line).
+- Short records are compressed from factor 3 (before: 12), so 1 channel at about 1 us/div reads min/max pairs at
+  factor 3; large frames keep 7. One DHO924S at 1 channel, 1 us/div, Display Auto used 7,957 records/s at k 3
+  against 6,706 at k 1 (+19 %, unit, one run; Dots On stays raw).
+  The smallest factor can be set in `/oos/system.conf`: `acq.compress.k_min = N` for both,
+  `acq.compress.k_min_large = M` for large frames, N and M from 2 to 16383; `acq.compress.k_min = 12` with
+  `acq.compress.k_min_large = 7` gives the old floors ([live compression](docs/fork/compress.md)).
+- Live compression also covers views whose raw records are large but whose factor is small (4 channels at 10 us/div,
+  2 channels at 5 us/div: factor 7), so more records a second reach the screen there
+  ([live compression](docs/fork/compress.md)).
+- Live display compression is on by default: at 5 us/div and slower (10 us/div with two channels, 20 us/div with
+  three or four), in a view that allows it (Display Auto or Vectors, plain edge trigger, Normal acquisition, nothing
+  that needs every sample), the scope reads min/max pairs instead of every sample and keeps a higher waveform rate.
+  Faster time bases read every sample, where compression cost waveform rate, and so do slower ones where the record
+  length, not the read, limits the rate (with Auto depth from 100 us/div with one channel, 200 us/div with two, 500
+  us/div with three or four; records above 100 k points keep compressing). Measurements still come from full
+  records. Dots On reads every sample as before. `acq.compress = off` in `/oos/system.conf` switches it off
+  ([live compression](docs/fork/compress.md)).
+- CH1 alone at 100 us/div (Auto memory depth Extended or a fixed 100 k depth) reads its records as min/max pairs of
+  the played window (factor 15) instead of every sample: the batch then plays only the screen and its margins, about
+  78 % of the record. One DHO924S used 351-352 records/s there against 321-323 (+9 %, two runs). 200 us/div and
+  slower stay raw (cropped pairs gained nothing there on the same unit), and so do Dots On, `acq.play_window = off`
+  and Auto depth Screen, where the screen fills the record ([live compression](docs/fork/compress.md)).
+- The portable Lines band kernel can collect unit record counts with a bounded grant and report when it must fold
+  before accepting another record.
+- Display > Dots starts as Auto, as in the fork's release 0.2.2: a fresh set-up, Default and `*RST` draw lines, with
+  the samples marked once they lie 8 pixels apart, instead of a dot per sample; a saved setup keeps its choice
+  ([First Steps](wiki/First-Steps.md#display-settings)).
+- Display: with Dots on, the drawing workers take each point's row from a table over the raw record instead of
+  converting every channel to volts first; the picture is the same ([First Steps](wiki/First-Steps.md)).
+- Display: in Dots, the drawing threads share one picture per batch of records, as with lines, so memory no longer
+  grows with the number of threads.
+- Eye/Jitter analysis borrows retained input samples for synchronous analysis instead of copying whole records.
+- After a change of the channels drawn, of dots and lines, of the acquisition mode, of the picture's size or of the
+  zoom (on or off, its channels, its time base or its size), the first batch of
+  records is five records, and grows as soon as the drawing of the new view is measured; after other changes the
+  batch follows the drawing cost of the last view, scaled by the size of a record
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- Acquisition: the wait for the first record of a batch polls every 50 us around the earliest time the record can be
+  complete, instead of only every 500 us, so a batch can be read up to about 0.5 ms sooner
+  ([acquisition start](docs/protocols/acquisition-start.md)).
+- Display: with three or four channels on, the drawing workers read each record once for all channels instead of
+  converting every channel to volts first; the picture is the same ([First Steps](wiki/First-Steps.md)).
+- Acquisition: once the settings stand, a batch of up to 128 frames keeps its frames 0 and 1 where their edge is at
+  the trigger point instead of leaving them out unseen (issue #5), as the fork does: more of the records a second reach
+  the picture at slow time bases (1 channel 100 us/div 390 -> 445, 4 channels 10 us/div 704 -> 754, 1 channel 10 us/div
+  +3 %). `acq.frame0 = steady` in the settings does so for every batch, `acq.frame0 = drop` is the way back (unit)
+  ([Waveforms a second](wiki/First-Steps.md#waveforms-a-second)).
+- Trigger: at the full sample rate an edge trigger looks for its edge near the hardware trigger point only, raw or
+  compressed, so a record no longer jumps to a crossing of the level far from where the trigger fired, and the
+  drawing spends less time a frame ([Trigger unit](docs/protocols/trigger.md)).
+- The opt-in hardware mask test (`mask.hw = on`) puts the trigger 6.5 samples after the record's trigger point. With
+  one channel at 10k points its verdicts now agree with the software mask test at 20, 100 and 200 µs/div and 1 ms/div
+  (unit); other channel sets, depths and rates are not checked yet. `:SYSTem:DEBug:MASK:MAP skew=<samples>` changes
+  it. A unit blocked after a stall tries again once after 5 s
+  ([Hardware mask test](docs/fork/hwmask.md#rounds-19-and-20-the-trigger-skew)).
+- With `net.ipv6 = on` the scope keeps its IPv6 addresses across starts and updates on every image, not only on an
+  image built for one unit: the Ethernet driver takes the MAC address when it loads. Names resolve on a network
+  without IPv4, from the name servers in the router's advertisements (RDNSS). A copy of the card for another scope
+  needs `/oos/net/ipv6.secret` deleted ([Installation](wiki/Installation.md#backing-up-and-cloning-the-card)).
+- An install by kexec reports the size of what it loads (kernel, initramfs, device tree) and warns above 90 MiB, a
+  growth guard just above the payload the watchdog margin was measured with ([Updates](wiki/Updates-and-Going-Back.md)).
+- Capable signed updates stage their candidate in the rollback slot, reducing the kexec payload; a staged handoff
+  above 90 MiB is refused. Interrupted completion is reconciled before counting a trial.
+  Failed reconciliation is retried after a counted or confirmed trial, without falsely reporting a missed install.
+  Host-tested only; unit validation remains pending ([Updates](wiki/Updates-and-Going-Back.md)).
+
+- Preflight applies the install payload ceiling, and status identifies candidates in the staging slot.
+- Display: the one batch per screen refresh is kept only for the views where it shows as many records a second as
+  reading batches back to back; for the others, such as several channels at 1 us/div or one channel at 200 ns/div, the
+  scope measures both ways for about a second after a change of settings and reads back to back again, at the rate
+  it had before, unless reading back to back leaves more than one picture without its new records in the half
+  second it measures.
+- A math channel over a deep record that reads every channel of the record no longer copies them on each step, which
+  keeps the screen quicker at memory depths of 1M and more. One that reads only some of the channels still copies
+  those, so a record replaced while it is computed is not kept in memory.
+- `:MEASure:ITEM?` answers a channel's value only from a capture of the current settings: right after a setting
+  change in RUN, or with a Single armed, it waits up to 3 s for a capture of the new settings instead of answering
+  the value of the one before, and a deep record's value still being computed is waited for the same way; `9.9E37`
+  if none comes by then ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- Measurements: with a voltage measurement on (maximum, minimum, peak-peak, mean, RMS, standard deviation), the
+  drawing of long records reads the samples as they come from the acquisition, as without one, instead of converting
+  every channel to volts first. The values are the same
+  ([Measurements and analysers](wiki/Measurements-and-Analysers.md#statistics)).
+- Display: with a timed persistence the screen fades its picture in less time on every step: the empty parts of each
+  channel's picture are passed over after one check per block of pixels instead of one per pixel, and the parts a
+  trace has reached are faded without a check per pixel; the pictures are the same
+  ([First Steps](wiki/First-Steps.md)).
+- The frame counters of `:SYSTem:STATe?` (`acquired`, `used`, `dropped`) and `:SYSTem:PIPeline:COUNt?` now count roll
+  and scan pictures and hardware segments as acquired, no longer count the frame STOP reads again as drawn, and count
+  every frame the screen leaves out, so acquired equals drawn plus left out once nothing is in flight; reports of
+  earlier releases are not comparable ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- Display: the drawing workers put their pictures together and clear them for the next records only over the rows
+  the traces were drawn in, instead of over the whole picture; the picture is the same
+  ([First Steps](wiki/First-Steps.md)).
+- With channel 1 alone and dense traces, the newest record of each batch is drawn by the deposit workers together
+  with its batch instead of on the frame loop; the picture before it stays on screen until their batch joins it.
+- The threads of the scope's software run on fixed cores by default: the screen on one fast core, the acquisition on
+  the other, and the card's transfer interrupts on the slow cores (verified on a DHO924S: steps take less time, the
+  waveform rate is unchanged). `perf.place = off` in `/oos/system.conf` goes back to the old placement, where the
+  screen and the acquisition share both fast cores and the GPU helper may use every core.
+- With many triggers, a batch stops collecting records early when the screen refresh it is meant for needs them, so a
+  batch can hold fewer records than before ([Features](wiki/Features.md)).
+- The played window of the live compression is on by default: a batch read through the compression (see "live
+  compression") plays only the screen, an eighth of a screen on each side and the trigger point instead of the whole
+  record, so the scope reads about a fifth less per record at 10 us/div with one channel and keeps a higher waveform
+  rate (1 channel, 10 us/div: 973 to 1,236 records a second on a DHO924S). Samples outside that part are not read
+  for those pictures; STOP, Single, measurements, segments, average, the logic analyser, zoom and records above 1 M
+  points still use the whole record. `acq.play_window = off` in `/oos/system.conf` switches it off, a stored value
+  stays as it is ([live compression](docs/fork/compress.md)).
+- A compressed batch plays less of each record: the played window keeps the screen with the software trigger's near
+  window on each side instead of an eighth of a screen (at least 4096 samples). At 1 channel and 10 us/div a record
+  plays 67 k of its 100 k samples instead of 78 k, and 4 channels at 10 us/div, 1 channel at 5 us/div and the
+  compressed views at Auto memory depth Screen now play a crop too (95 % of the record), so more records are read a
+  second. A trigger edge of such a record farther from the hardware trigger point than that window is no longer
+  taken; the hardware point stands, as for a record read at the full rate. CH1 alone at 100 us/div with a large delay
+  (the trigger point held at the record's start or end: 8 div at Auto memory depth Extended or 100 k, 6 div at Auto
+  memory depth Screen, the like on the fine time base) now reads min/max pairs too, as without a delay
+  ([live compression](docs/fork/compress.md)).
+- With `analysis.background = on`, power analysis of a running acquisition is computed beside the screen, like the
+  spectrum. After a change of mode, source or setting the page stays empty until the new figures are there.
+- SCPI, VXI-11 and HiSLIP: their answers share the reply memory of the web remote. While other clients have long
+  answers they have not read yet, a long answer waits until they have read (a short one such as `*IDN?` still comes at
+  once); a message whose next answer finds no room for 2 s beside its earlier ones, and an answer larger than a client
+  may hold, give error -363. Each takes at most 8 connections and 6 from one computer (VXI-11: 16 links, 12 for one
+  computer; HiSLIP: 4 sessions, 3 from one computer); HiSLIP tells a refused connection so with its fatal error 4
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- RUN or SINGLE right after STOP starts only once the batch still being drawn at the STOP is drawn, so a buffer still
+  in use is never read into again; it is checked every 250 µs. While it waits, oos-ui logs "RUN waits for the stopped
+  run" on stderr once per STOP. After a normal STOP nothing changes.
+- The start shows the first text on the screen about 1.6 s sooner: the kernel's serial console on UART2 runs at
+  1500000 baud instead of 115200, readable from the first line on. A terminal on that port switches from 115200 to
+  1500000 after the loader's "Starting kernel" ([Troubleshooting](wiki/Troubleshooting.md)) (unit).
+- Acquisition: at 1 ms/div with 100 k points a batch no longer waits for a third record that cannot come before it
+  reads the two it has. About 58 records a second instead of 46 are expected on a DHO924S; not yet measured on a
+  unit.
+- Display: at short time bases (5 ns to 200 ns/div), in High res and in Peak below the full rate the drawing threads
+  fold only the rows a trace drew instead of every row of each channel's picture, for less work per batch at several
+  channels; the picture stays the same.
+- Display: at short time bases (below two samples a screen point) the interpolated points of a record are computed in
+  runs that share their sixteen samples, for less work per record; the points and the picture stay the same.
+- Display: the traces of short time bases (where a record is drawn from 3600 interpolated points) are drawn in less
+  time, most at four channels: the lines are worked out from a plan of the view instead of point by point for every
+  record, so the scope can draw more records a second there; the pictures are the same
+  ([First Steps](wiki/First-Steps.md)).
+- Display: at short time bases with lines (Dots Auto or Off) a record's trace is drawn with one rounding per screen
+  column instead of one per line segment, for less work per record; the picture stays the same.
+- With `analysis.background = on` in `/oos/system.conf`, the live spectrum is measured on its own thread on the slower
+  cores, one record at a time with the newest waiting
+  in one slot, at most one per frame and at most half of one core. The frame loop no longer waits for its FFTs.
+  Averaging builds up across the live records and any spectrum computed at once in between; a result of older
+  settings is not shown. Auto RBW preserves averaging across one-sample record jitter. If the thread disconnects,
+  the next update computes in the frame loop. This path is off by default and not yet verified on hardware.
+- The spectrum's peak list and the numbered peaks on its trace stay in place: sorted by level a marker keeps its number
+  when its row moves, a line that has gone is shown dim until it leaves, its row stays free so the facts under the list
+  do not move, and the distortion and limit facts show a dash until they are measured
+  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md#spectrum)).
+- The numbered peaks of the spectrum and the rows of its peak list no longer jump on a noisy spectrum: a new line is
+  listed after about 1 s, a line that is gone keeps its row for 1 s, and rows sorted by level change places only
+  beyond 1 dB ([Measurements and Analysers](wiki/Measurements-and-Analysers.md#spectrum)).
+- The Spectrum view and the spectrum pane read every record raw and switch live compression off while they show, so
+  the waveform rate can drop with them open. The Results pane keeps live compression and takes its lines from the raw
+  records that come now and then. On deep records in Run the spectrum stays that of the last raw read in between.
+- Startup settings replace the last working setup only after 10 seconds without edits after startup succeeds,
+  including starts without a startup screen. Slow saves run outside the frame loop. Switching off at the mains can
+  lose changes since the last stable save; steady editing restarts the ten-second wait with each change. Use the
+  power key to save current settings; it waits for storage to finish
+  ([Saving settings](wiki/Updates-and-Going-Back.md)).
+- Measurements: the statistics stay when only the screen changes: the settings of the Display menu and its Windows page
+  (persistence, intensity, grid brightness and frame, colour grade, dots, bottom bar, text size, HDMI, histogram, lower
+  pane), Labels on trace, a switch to a view of the same measurements over the same stretch of the record, and the
+  Bode commands over SCPI. Acquire > HW average and HW segments in the menu now start them again, as their commands did,
+  and so do the settings of the eye and power pages that the jitter and power measurements read (BER, Pn low and
+  high, NPJ, Notch, Highpass, Line f, Switch f)
+  ([Measurements and analysers](wiki/Measurements-and-Analysers.md#statistics)).
+- Bode: `:BODE:MODE` clears the points of the last sweep when the mode changes, as the menu's Mode does.
+- In STOP, while the records kept for the screen are at their bound in memory, a new view of the stopped record is
+  no longer read from the acquisition memory and thrown away every 20 ms: it is read once there is room, and the
+  record shown stays until then ([process memory containment](docs/memory.md)).
+- Power off and Restart first let a WLAN save, a self-calibration that is writing its files and a USB stick finish, for
+  at most 5 s (what is still out then does not start another write); nothing new is saved from the tap on (a
+  screenshot, a Save action, a running log and SSH keys included; a settings change stays in RAM), and the startup
+  setup gets the same 5 s. What did not finish, or a stick that had to be detached, is shown once at the next start,
+  and the card is not made writable again after such a close, also not by a failed kexec start of an update ([Closing
+  the card](docs/boot.md#closing-the-card)).
+- After three crashes of the scope screen since its last run of ten minutes, it is restarted after 10 s and then
+  30 s instead of every 2 s, and `/tmp/oos-ui.log` says why. During an update's trial start, restarts stay as before
+  ([process memory containment](docs/memory.md#exit-ledger)).
+- From the third crash of the scope screen since its last run of ten minutes on, it starts with default settings, so
+  a setup that makes it crash at start-up no longer keeps it in a crash loop. The saved setup is set aside as
+  `oos-ui.setup.bad` when the card is mounted writable and no update trial is pending; otherwise it stays on the card,
+  and that run keeps its settings in RAM only. During an update's trial start nothing changes
+  ([exit ledger](docs/memory.md#exit-ledger)).
+- The update checks a package's signature with the crate `ed25519-dalek` (strict verification) and its hashes with
+  `sha2`, and unpacks the image's ramdisk with `miniz_oxide`, in place of code of our own; a signature with a key or
+  an R of small order is now refused ([update.md](docs/update.md)).
+- Web remote: every request it does not take is answered and logged: a request head over 16 KiB gets 431, more than
+  eight requests at once (six from one client address) get 503 instead of a closed connection, and an answer the
+  scope has no room for gets 503 (409 when it is larger than 64 MiB, such as `/wave.bin` of a very long record). The
+  answers of the remote services share one memory budget apart from the acquisition's
+  ([Remote Control](wiki/Remote-Control.md)).
+- Back on a WLAN password or hidden-name keyboard returns to the existing network list, including an empty scan.
+- The WLAN list shows the last results at once and follows a background scan while it is open; scans merge and list
+  every network found, beyond the roughly 45 lines of a 4096-byte reply ([docs/wlan.md](docs/wlan.md)).
+- While the WLAN picker is open, existing rows keep their positions and new names go at the end.
+- Display: with the zoom on, the drawing workers draw the zoomed picture from the raw record as they draw the main
+  one, where the zoom shows at least two points per pixel column, instead of converting every channel to volts
+  first; the pictures are the same ([First Steps](wiki/First-Steps.md)).
+
+Fixed:
+
+- Trigger: with AC or LF-reject trigger coupling a trace no longer jumps now and then to a level crossing far from the
+  trigger point, and fewer records are left out at 5 to 50 us/div: the trigger point is refined near the point where
+  the hardware fired only ([First Steps](wiki/First-Steps.md)).
+- RAW export and Full record measurements keep the stopped capture after a far zoom.
+- Acquisition edits made in STOP apply at the next RUN.
+- A notice reports an unconfirmed STOP. Acquisition retries, then reconfigures to recover. A completed SINGLE also
+  reports a delayed display takeover without imposing a trigger deadline.
+- The scope can use a valid fallback ADC calibration when an earlier copy has a valid CRC but the wrong payload size
+  ([ADC calibration](docs/protocols/adc-mode.md)).
+- Acquire shows the applied memory depth when channels cap the request, including a hidden trigger channel
+  responsible for the cap ([First Steps](wiki/First-Steps.md)).
+  Roll and Scan keep the requested depth because their stream buffers are display windows.
+- Average (in software) draws a thin trace where the record holds several samples a screen point, from about 1 us/div
+  at Auto depth: each point is the sample at its place, so its noise falls with the count. Before, the points were the
+  minimum and maximum of their samples, and the average stayed a band as wide as the noise. A signal faster than half
+  the points' rate aliases in Average. That the stock firmware draws its Average the same way is assumed, not yet
+  verified on hardware ([Measurements and Analysers](wiki/Measurements-and-Analysers.md#average)).
+- In Average the measurements, `:WAVeform:DATA?` and a stopped picture read the average of the records' samples, as on
+  the stock firmware, not the newest record: on a noisy signal Pk-pk falls as the count grows. The memory depth in
+  Average is at most 1M; the menu and `:ACQuire:MDEPth?` show it
+  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md#average)).
+- In Average (in software) a new time base, horizontal position, zoom, vertical scale, offset or channel starts the
+  average over, and it starts as a plain mean of the records until the count is reached, as on the stock firmware. The
+  trace of the old view faded out over the new one for seconds, longer with a high count or at a slow time base. A new
+  trigger level keeps the average ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- In Average (in software), a screen that falls behind no longer lets the frames folded for it pile up in memory
+  without a limit: beyond a bound they are left out and counted under `<no buffer>` of `:SYSTem:PIPeline:COUNt?`
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- In Average (in software) with fast drawing, the average reaches its count after as many records as the count, also
+  at Average 512 or 1024; it took many more. Average, another mode and Average again while stopped starts the average
+  over at the next RUN, instead of blending into the old one ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- Changing the Bandwidth page source keeps an in-progress SCPI bandwidth query running on its original channel.
+- Bandwidth test: the retained raw record remains measurable when the time base or delay changes in STOP.
+- oos-ui ends within 2.5 s when it is stopped (an update's restart, a quit, the memory exit), also with a busy
+  worker or a stalled card write: a worker that does not stop in time is named in the log and left to the process
+  exit, and the panel is restored only once the GPU helper is gone ([boot](docs/boot.md#closing-oos-ui)).
+- The Bus view keeps its rows during a deep decode and counts completed bytes once, independently of drawing credit
+  and final STOP rereads with known identity
+  ([Protocol modules](docs/protocol-modules.md#the-view-and-its-memory)).
+- Failed self-calibration saves preserve live files, stage all results first, and report failed restoration
+  ([Self-calibration](docs/protocols/self-cal.md)).
+- Card aliases and custom update targets now receive the same device identity checks
+  ([Installation](wiki/Installation.md)).
+- Host card installation, restore and boot selection keep using the validated card if its path changes during the
+  operation ([Boot medium](docs/boot.md#medium)).
+  With `--execute`, the installer and boot selector need write access to the target from the start, even when
+  nothing would be written.
+- Catalog measurement statistics count a delivered waveform even when its picture is still being drawn.
+  A STOP reread preserves the last waveform’s contribution while its measurement is queued or running.
+- Selected reference measurements no longer remain Computing while fresh live captures continually replace pending
+  measurement statistics.
+- AC coupling and the 20 MHz limit on one channel keep the fast display path and drawing workers available for all
+  hardware channels ([First Steps](wiki/First-Steps.md)).
+- After oos-ui restarts, STOP restores the CPU and GPU clock minima set before RUN, including user-selected minima
+  equal to an acquisition or GPU helper floor.
+- When the screen program stops during a Power off or Restart and starts again without a close behind it, USB sticks
+  are mounted again; when a close that failed is behind it, sticks stay unmounted and the card takes no writes until
+  the next start, and the start-up message says so ([Closing the card](docs/boot.md#closing-the-card)).
+- A power loss during the very first start of OOS, while it formats its data area, no longer leaves persistent OOS
+  storage unavailable for good: the next start finishes the format. Anything in the area that the format did not
+  write is still left alone ([Boot](docs/boot.md#oos-start-up-after-the-kernel-rcs)).
+- Startup leaves persistent OOS storage unavailable if the filesystem check fails or an automatic repair cannot
+  be verified, and shows a Data storage warning ([Boot](docs/boot.md#oos-start-up-after-the-kernel-rcs)).
+- Startup no longer takes an incomplete read of the OOS data area for an empty one and formats it. After a failed or
+  short read, persistent OOS storage stays unavailable and the Data storage warning is shown
+  ([Boot](docs/boot.md#oos-start-up-after-the-kernel-rcs)).
+- Mean, RMS, Std dev and Area of deep records show values where the raw window around the screen did not fit the 24 MB
+  a read may take: two to four channels at 10 M and 1 ms/div, one channel at 25 M and more at 1 ms/div. The window
+  is read with narrower margins now. A larger window is read less often (1 s per 2 MB, about every 12 s at 24 MB),
+  so the values update that often ([deep measurements](docs/fork/deep-meas.md#two-lanes-at-10-m-narrower-margins)).
+- A `device-test.py --sim` run checks right after the start that the simulator on its ports is the one it started
+  (its `*IDN?` and the web port's identification). When another program holds a port, or takes the connection and
+  never answers, the run starts once more on other free ports, and fails when that does not help either; the report
+  names the port and the foreign answer, and the foreign simulator gets nothing but `*IDN?`. A run stopped by Ctrl-C
+  now ends with 130 (SIGTERM: 143) instead of 0, and stops the simulator it was starting
+  ([Device testing](docs/device-testing.md#the-report-and-a-run-without-a-scope)).
+- Each `device-test.py --sim` run gets its own report directory and its own simulator ports by default, so runs at
+  the same time no longer test one simulator or overwrite each other's results ([Host tools](tools/README.md)).
+- DHCP DNS servers update on renewals that keep the address and disappear when their lease is lost. Ethernet and
+  WLAN keep separate leases so simultaneous updates preserve both sets of servers.
+- Stalled acquisition reads stop and poll STOPPED at most ten times before capture work resumes. STOP remains
+  responsive while persistent failures back off. Optional LA and raw re-read failures retain analog frames
+  ([acquisition recovery](docs/protocols/acquisition-start.md#recovery-after-a-failed-c2h-read)).
+- Display > Dots > Auto marks the samples of a deskewed channel on its line, not beside it where the record lies
+  without the deskew ([First Steps](wiki/First-Steps.md)).
+- With live compression on, Dots On reads live batches raw for records up to 1 M points, preserving sample positions
+  in earlier records as well as the newest. The waveform rate can drop. Display > Dots Off or Auto (the default) keep
+  compression in eligible views. Deeper records keep their deep-memory read.
+- Eye shows the missing-input notice while stopped even before the first completed result.
+  Automatic and large-record readings are unavailable when the selected rail is missing;
+  small manual records can still show readings without the rail
+  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+- Eye/Jitter names a missing source or clock in manual and automatic analysis alike, tells an enabled channel without
+  samples from a channel that is off, and marks the last result Held until the input returns. Current remote Eye
+  readings report unavailable during the gap
+  ([Eye and Jitter](docs/reference-analysis.md#one-tap-eyejitter)).
+- FFT gives Nyquist its correct amplitude, reports finite-window RBW, and rejects records with missing samples
+  instead of compressing their time axis
+  ([FFT definitions](docs/reference-analysis.md#fft-amplitude-and-sample-validity)).
+- Live compression: with the fine time base (for example 2.1 us/div) the trace keeps its
+  detail; the compression factor follows the time/div on screen instead of the step above it, so each screen column
+  again gets two min/max pairs ([live compression](docs/fork/compress.md)).
+- The firewall stays in force when the prefix of the USB network on the rear port cannot be read; before, the scope
+  then ran without a firewall ([Remote Control](wiki/Remote-Control.md)).
+- Force captures no longer inflate the trigger interval estimate or delay the return to WAIT
+  ([First Steps](wiki/First-Steps.md)).
+- `oos-fpgad --compress k` with a read-out window (`--n`, `--at`) no longer stalls the read: a window whose first point
+  lies on the 8 x k grid plays its own compressed points, any other is read as the whole record
+  ([record-play.md](docs/protocols/record-play.md)).
+- `tools/frontpanel.py` sets the panel's 1.5 Mbaud on macOS and the BSDs too, and `FRONTPANEL_DEV` names a USB
+  serial adapter on the panel's UART, so the tool also runs on a computer ([tools](tools/README.md)).
+- GPIO failures reach the fallible gear and logic-probe callers. Existing infallible bus adapters log failures
+  instead of silently ignoring them ([Troubleshooting](wiki/Troubleshooting.md)).
+- System > Graphics = GPU: the screen and remote commands no longer stop while the GPU helper starts. The CPU draws
+  until the helper answers, and a helper that does not answer within 10 s is ended and the CPU keeps drawing.
+- Graphics = GPU keeps up with four channels at minimum persistence: the phosphor maps upload in about 2 ms
+  instead of 12 to 24 ms a frame, so pictures no longer come late ([The GPU picture](gpu/README.md)) (unit).
+- Changing the graticule in the Display menu or with `:DISPlay:GRID` preserves accumulated measurement statistics
+  ([Display settings](wiki/First-Steps.md#display-settings)).
+- On a computer, HiSLIP releases both connection slots when the synchronous connection finishes closing. Accepted
+  replies still drain in order after the client closes its write side, and closing the asynchronous connection first
+  leaves the synchronous connection usable.
+- History: hold the back or forward panel key to browse stored records continuously, with increasing speed (#752).
+- The host scripts (`ui/tools/layout-check.sh`, `tools/deps-check.sh`, `tools/device-deploy.sh`,
+  `tools/scope-binaries.sh`, the build scripts) take the hash tool the computer has, so they also find one on OpenBSD
+  and NetBSD, which have neither `sha256sum` nor `shasum`; `tools/deps-check.sh` no longer needs `sort -V`, which
+  their sort lacks. The digests are the same as before. The idea comes from the fork yottabytesolutions/oos (0.2.2)
+  ([Building](wiki/Building.md)).
+- After a settings change, the hardware trigger status, the mask test and the zone test no longer act on a reading
+  of a batch taken under the settings before: the trigger lamp shows the software status until a reading of the new
+  settings comes (with `trig.hw_status = on`), a zone reading of the old settings is left out, and a mask failure
+  counted under the old settings no longer stops the acquisition on Stop on fail. At fast time bases such a failure
+  can still stop the acquisition one batch late (#974) ([trigger lock-in](docs/fork/trigger-lockin.md)).
+- I2C software data triggers honor Read, Write and Either direction for any-byte and multi-byte matches
+  ([First Steps](wiki/First-Steps.md)).
+- IPv6 off (`net.ipv6`, the default) now really switches IPv6 off: the scope takes no IPv6 address on Ethernet, WLAN
+  or the USB cable. Before, off only kept the services on IPv4, and the scope still took IPv6 addresses from the
+  router that were made from its MAC address and with it carried an identifier of the SD card
+  ([Remote Control](wiki/Remote-Control.md#ethernet)).
+- Boot startup now accepts the same kexec install flags as the updater. Unknown, repeated or malformed flags
+  no longer suppress ordinary startup.
+- Update: when an install by kexec start wrote and read back the new build but could not save the update state
+  afterwards, the build is no longer written over with the previous one. The receiver settles it as the next start
+  does: the complete build stays, the rollback slot stays
+  ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- An update no longer prints a WARNING about the boot logo's memory in its log; the logo's area (200 to 430 KiB,
+  depending on the unit) is given back to the system at every start, since the panel never shows the kernel's logo
+  ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- Updates: the kexec trial start of an update, and the start of the boot card's SDR104 trial, no longer checksum the
+  whole new kernel and initramfs again after the jump, a slow step that a running hardware watchdog
+  (`boot.watchdog = on`) could cut short with a reset at a large package. An update's package is still verified before
+  the start and again by the started build; the SDR104 trial checks the image in `recovery` before it loads it (not
+  yet verified on hardware here; [update.md](docs/update.md#purgatory-digest)).
+- When the kexec start of an update fails, every step that puts the scope back (network links, routes, display,
+  oos-ui, `/oos` writable, the update state) is tried even after one of them fails, and each failure is named in the
+  update log and in the notice instead of being dropped ([trial start by kexec](docs/update.md#trial-start-by-kexec)).
+- Updates stop the FPGA link before kexec, then wait for a power cycle after installation before starting acquisition.
+  With `update.warm_restart = on`, they restart warm automatically (off by default until verified on hardware). The
+  next start begins the ordinary update trial ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- Every kexec install ends before the experimental ADC clock check, so it leaves no clock-trial marker. A failed
+  restart after stopping the FPGA link is retried once with `reboot -f`.
+- Display: at minimum persistence the trace no longer flickers between thin and full pictures at fast time bases: the
+  scope now reads one batch of records per screen refresh, at the same moment in each, its records set by the time
+  the refresh leaves, so pictures hold about the same number of records at the scope's full rate
+  ([First Steps](wiki/First-Steps.md)).
+- The LXI identification (`/lxi/identification`) names the version of the oos-ui that runs, `oos-ui 0.2.3` for
+  example, instead of `oos-ui 0.0.0` ([HTTP interface](docs/http.md)); so do the discovery records of a computer
+  running `oos-ui --serve`.
+- The Math FFT no longer blinks or vanishes at a memory depth of 1M and more: it asks for the raw samples of deep
+  records, as the Spectrum does, and keeps its last spectrum while records of min/max pairs come in between and while
+  a new one is computed. It then follows the signal at the rate of the raw reads.
+- oos-ui builds on FreeBSD, DragonFly, OpenBSD and NetBSD computers: its mDNS responder reads where each packet went
+  (the interface, and whether it was sent to the group or to the computer itself) from the two messages these
+  systems send instead of the one of Linux and macOS
+  ([network.md](docs/network.md#41-the-scope-by-name-mdns-and-dns-sd)).
+- The mDNS worker wakes immediately for settings changes and shutdown when its network sockets are idle.
+- `:RUN` right after a settings change made in STOP, then `:MEASure:ITEM?`, no longer answers a channel's value from
+  the stopped capture of the settings before: RUN waits for a capture of the new settings, within the 3 s of the
+  query's wait, else `9.9E37` ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- With deep records of two channels measured in full (a phase or delay row between them, or the counter) while the
+  scope runs, the second channel showed no values at all: the background measurement now takes the channels in turn.
+- While the scope runs with more than 262144 points in a channel's gate, the value a row shows and a query answers
+  until the record's own is measured is the one made at the set reference levels and over the set gate; on the scope
+  it was the frame loop's own, at 10 and 90 % over the screen, so Rise at 20 and 80 % read the 10–90 % time. A held
+  deep or compressed record still reads the frame loop's own
+  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+- SCPI `:MEASure:CLEar ITEM<n>` removes only the numbered measurement. Empty arguments and `ALL` still clear all
+  measurements. Invalid indices preserve the selection ([SCPI](wiki/SCPI-and-VXI-11.md)).
+- High process memory (RSS) stops acquisition and holds RUN while RSS rises; stable retained RSS permits RUN again.
+  Stable retained records never cause an exit. Continued growth above the hard limit for five seconds causes a
+  clean restart, with acquisition stopped until RUN or Single ([process memory containment](docs/memory.md)).
+- The Allowed picker marks the saved address list when its label is shortened
+  ([Remote control](wiki/Remote-Control.md#web-remote)).
+- Display: a different monitor view no longer resets the peak tracking rows of the spectrum shown on the panel.
+- The Name picker marks the chosen name even if the picker label is shortened or the Name row shows
+  the `.local` address, including the announced name after a conflict.
+- Trigger: with AC or LF-reject coupling a record whose only crossing of the level lies far from the hardware trigger
+  point stays at that point instead of jumping to the crossing, also on the short time bases and in STOP; the picture
+  and the record of a capture look for that crossing in the same window around the point (16 screen columns), so the
+  trace no longer moves when stopped. The raw window of a deep record looks for its edge near the trigger point only,
+  which keeps the screen responsive; without an edge there it keeps the trigger point and counts as triggered, with DC
+  coupling too (a flat source in Auto) ([Trigger unit](docs/protocols/trigger.md)).
+- Measurements: with CH1 alone the statistics of the quick measurements (maximum, minimum, peak-peak, mean, RMS,
+  deviation) count each acquired frame once; the newest record of a batch was counted two or three times, the frames
+  shown right after a statistics reset were left out, and a row added in Run counted only one frame a screen
+  ([Measurements and analysers](wiki/Measurements-and-Analysers.md#statistics)).
+- Request the rated PCIe Gen1 speed for FPGA bring-up on the DHO800/DHO900 at
+  [cold boot](docs/protocols/cold-boot.md#11-before-the-register-steps-fpga-bootmd-pllmd).
+- A capture stopped in Peak detect keeps its minimum and maximum pairs when it is drawn again after a switch to
+  another mode (a new delay, the zoom): a one-sample glitch keeps its full height at fast time bases too, and a capture
+  stopped in Normal with fewer than two samples a point gets no pairs after a switch to Peak detect (a denser one has
+  pairs by its density, in any mode).
+- The phase measurements (RRPHase, FFPHase, RFPHase, FRPHase) read from -180 to 180 degrees, as on the stock
+  firmware; the same phase read -66 or +294 degrees depending on where the edges fell in the record
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- Image builds retry failed source transfers and replace damaged cache entries with checksum-verified downloads
+  ([Downloaded sources of the image](docs/fork/deps.md)).
+- A stalled pinned source download times out so the image build can retry. Each attempt allows 20 seconds to
+  connect and 15 minutes for the whole transfer ([Downloaded sources](docs/fork/deps.md)).
+- Acquisition batches armed ahead follow increases and decreases in drawing capacity, instead of retaining an
+  earlier batch size ([acquisition](docs/protocols/acquisition-start.md#frame-grants-when-arming-ahead)).
+- On a computer (`--serve`, or oos-ui without the scope), **System > Network > Remote services** shows VXI-11 and
+  HiSLIP as they are there: HiSLIP on with its port, VXI-11 off. Before, both rows showed their switches, so HiSLIP
+  read Off while it listened and VXI-11 On while it was closed; those two switches now leave the setting alone there
+  and say why. Nothing changes on a scope ([Remote Control](wiki/Remote-Control.md)).
+- Roll stops its stream at STOP and keeps only the newest queued picture, preventing a growing backlog after
+  SINGLE. RUN and SINGLE start with fresh analog and logic data ([First steps](wiki/First-Steps.md)).
+- RUN after a STOP is a new acquisition also when no setting changed: a record of the run before that arrives after
+  the RUN is no longer shown as its first record, and `:RUN` then `:MEASure:ITEM?` waits for a capture of the new run
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- A monitor on HDMI no longer shows its picture blacked out for a moment when the picture's size changes: the black
+  bars are drawn into a buffer before it is shown, never into the one on the screen
+  ([draw pipeline](docs/draw-pipeline-plan.md)).
+- When the display refuses a new picture (its page flip and the mode set after it both fail), the picture before it
+  stays on the screen.
+- When every screen buffer is still in use (a page flip that completes late), the screen keeps its picture for that
+  step instead of drawing into a buffer that is still shown; a monitor whose picture the GPU makes keeps its picture
+  too, and a screenshot waits for the next picture that is shown.
+- `tools/sdcard-clone.sh read` and `fit` no longer stop on Linux with "Illegal number" when the free space next to the
+  image or the size of the file system is above 2 GiB: mawk wrote those sizes as `1.48428e+11` (#4)
+  ([SD card backup](docs/sdcard-backup.md)).
+- RUN and SINGLE leave history and segment playback, even when segmented recording is off.
+- Self-calibration rejects incomplete vertical tables before saving any calibration files
+  ([Self-calibration](docs/protocols/self-cal.md#26-saving-vertical-results)).
+- A self-calibration started after another one was saved from the command line measures against that newest set;
+  before, it ran on the tables oos-ui had read at its start, and its result was refused only at the end. From the
+  second press of Start until the run's first progress, the top bar shows CAL and Status shows `starting ...`
+  ([Self-calibration](wiki/First-Steps.md)).
+- Long self-calibration failure messages fit the Status row instead of overflowing the menu. The full result
+  remains available through SCPI.
+- SSH and the firewall follow the settings made on the screen when the data partition is missing (for example left
+  unmounted after a failed check): the scripts of the image now read the settings kept in RAM then, as the screen
+  does, so SSH no longer stays `off` with its switch on ([network](docs/network.md)). The update's
+  `update.releases_only` is read from those settings too, and from `/oos/system.conf` whenever that file is there
+  ([update](docs/update.md#release-statement)).
+- The settings are written to the card again when a write there failed, so the next start does not come up with
+  older ones; a set-up or mask saved to a slot is reported as saved only once the card or stick has it for good
+  ([First Steps](wiki/First-Steps.md)).
+- The automatic ADC core trim (`cal.core_offset = tight`) no longer runs after a completed SINGLE while its record is
+  shown; it waits for the next RUN or SINGLE, as in STOP.
+- In Auto, a slow signal of about 5 Hz at 0.2 and 0.5 ms/div no longer leaves the screen in WAIT with no trace: the
+  triggered record is drawn (#656, unit).
+- CH1 + CH2 and CH1 + CH3 at 1 ns/div no longer stall the acquisition: the smallest read-out asks the FPGA for 128
+  samples in all and reads every one of them ([record -> play](docs/protocols/record-play.md)).
+- Visible spectrum panes request raw samples and explain when min/max or Peak data prevents FFT or stepped Bode
+  analysis.
+  HiRes provenance stays with the record, and free-sweep envelopes remain amplitude only
+  ([Analysers](wiki/Measurements-and-Analysers.md#spectrum)).
+- Spectrum noise floor and integrated power use Welch power density independently of Peak display detection.
+  Average uses linear power, and DC display skirts add no extra channel power
+  ([Noise and power](docs/reference-analysis.md#spectrum-noise-and-integrated-power)).
+- Clean quit and the power key now log when the latest eligible startup setup was skipped because the storage worker
+  was unavailable ([Automatic startup setup storage](docs/architecture.md#automatic-startup-setup-storage)).
+- Measurements: statistics that begin again after a settings change no longer start with the value of a record from
+  before the change, which was still being measured beside the screen when the change came
+  ([Measurements and analysers](wiki/Measurements-and-Analysers.md#statistics)).
+- Measurements: the quick measurements made on every drawn frame keep the frames drawn just before a change of the
+  screen alone (Dots, the lower pane and the other settings that keep the statistics) in their statistics, and no
+  longer bring frames acquired before a Reset statistics or a change of the scale into the new ones
+  ([Measurements and analysers](wiki/Measurements-and-Analysers.md#statistics)).
+- STOP: a stopped deep record is drawn by the acquisition mode it was taken in also after zooming, when the mode was
+  changed in STOP: a Peak capture below the full sample rate keeps its minimum/maximum pairs after a switch to
+  Normal, a Normal capture gets no pairs after a switch to Peak, and an Average capture keeps its point samples
+  after a switch to Normal, except a record read through the compression, where the mode now still decides
+  ([First Steps](wiki/First-Steps.md)).
+- In STOP, a view read again from the stopped record is shown only for the time base, delay and settings it was read
+  for. After a quick change of view, a settings change or a Clear, the record read for the view before no longer
+  replaces the view shown; until the view shown is read, the stopped record stays drawn at the new time base
+  ([STOP on the hardware](docs/fork/stop-exact.md)).
+- Boot selection changes only its four bytes, and all raw writes check the card layout and byte limits.
+  `card-install.py --arm` now selects OOS through those bytes instead of writing an ineffective `misc` command.
+  One-shot disarm keeps a guarded shell fallback if the updater is missing or fails.
+  One-shot disarm and data mounting wait up to ten seconds for their card node
+  ([Updates](wiki/Updates-and-Going-Back.md)).
+- Trigger: choosing another trigger source in the menu (Source, Source A and B, Data and Clock, Level of) starts the
+  measurement statistics over, as `:TRIGger:...:SOURce` and `:TRIGger:SOURce2` did; before, the statistics went on
+  over records of the old source and the new
+  ([Measurements and analysers](wiki/Measurements-and-Analysers.md#statistics)).
+- Power off, Restart and a new update are no longer refused now and then with the note that an update is running
+  when none is: the lock of the update state was only closed, not unlocked, and stayed held for a moment when the
+  scope started another program just then
+  ([Updates and going back](wiki/Updates-and-Going-Back.md)).
+- Updates finish their storage and recovery steps even when the progress reader closes
+  ([Updates](docs/update.md)).
+- Updates: after the USB stick install from the stock system wrote another build, OOS no longer treats the card as
+  holding the build it installed last: the next start marks the build in recovery as untracked and says so in the
+  log, a rollback cut by a power loss after its write is completed, and `oos-update leave` clears what OOS remembers
+  about its updates before another system takes over the card
+  ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- USB decoding with D+ alone preserves a complete packet when the capture ends inside the next packet's SYNC
+  ([Features](wiki/Features.md)).
+- Disabling VXI-11 now releases unread replies and pending commands along with its connections
+  ([Remote Control](wiki/Remote-Control.md)).
+- Simultaneous WLAN control requests keep separate reply addresses, so one client cannot take another's reply.
+- Saved WLAN networks survive a power cut during a save and a start that failed because of the stick; a saved file
+  that wpa_supplicant cannot read no longer keeps WLAN from starting ([Remote Control](wiki/Remote-Control.md)).
+- Image builds require Docker Buildx and reject cached build images with the wrong requested architecture.
+  The arm64 emulation hint points to the binfmt setup rather than the distribution QEMU package.
+- Firewall, SSH and GPU host tests report a skip when the host is not arm64.
+- Acquisition: with `xdma.params = poll_mode=0` (MSI completion) a start after an installed update no longer times
+  out on every record: a kernel started by kexec always loads xdma with polling and says so in the log
+  ([FPGA boot](docs/protocols/fpga-boot.md)).
+
 ## 0.2.3
 
 Released on 2026-11-27. Waveforms a second at slow time bases and reliability. From 2 ms/div on, the acquisition

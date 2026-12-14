@@ -9,11 +9,15 @@
 //! SCPI its Off also sets the fine factor back to 1, in the menu and a setup it does not) and the zoom (switching it
 //! over SCPI sets the zoom's scale and delay).
 
-use super::{CustomIo, Scpi, Setting, Ty, Val};
+use super::{CustomIo, Resets, Scpi, Setting, Ty, Val};
 use crate::model::HExpand;
 
 /// Both slices, in the order of the docs table.
 pub const SLICES: [&[Setting]; 2] = [&HREF, &ROLL];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise: the time base decides what a
+/// record holds.
+const RESETS: Resets = Resets::Statistics;
 
 /// Written after `v_expand_gnd`.
 pub const HREF: [Setting; 1] = [Setting {
@@ -24,6 +28,7 @@ pub const HREF: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "The point a change of the time scale keeps in place: the centre of the screen, its left or right edge, or \
           the trigger.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Index(HEXPANDS.iter().position(|&h| h == m.h_expand).unwrap_or(0)),
@@ -39,6 +44,7 @@ pub const ROLL: [Setting; 1] = [Setting {
     #[cfg(test)]
     doc: "Rolls the trace at slow time scales while this is on; the acquisition source can still keep it from \
           rolling.",
+    resets: RESETS,
     accept: None,
     step: None,
     get: |m, _| Val::Bool(m.auto_roll),

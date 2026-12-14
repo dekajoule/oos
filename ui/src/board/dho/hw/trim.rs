@@ -210,12 +210,18 @@ impl TrimRun {
         });
     }
 
+    /// A core trim still waits (tests).
+    #[cfg(test)]
+    pub(super) fn pending(&self) -> bool {
+        self.pending.is_some()
+    }
+
     /// The core trim of the current configuration, with nothing armed, once it is due; not while roll or scan runs
     /// (`mode`), a hardware segment recording (`seg_recording`) or the generator (`gen_on`).
     pub(super) fn step<B: oos_hal::dho::bus::Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
         io: super::slow::Io<'_, B, R, C>,
-        armed: &mut Option<(oos_hal::dho::seq::Settings, u64)>,
+        armed: &mut super::plan::Armed,
         cal_adc: Option<&mut oos_hal::dho::adc::CalAdc>,
         mode: crate::board::Slow,
         seg_recording: bool,
@@ -229,6 +235,9 @@ impl TrimRun {
             if !gen_on && t.mode == state.mode.min(10) {
                 if let Some(c) = cal_adc {
                     super::plan::disarm(armed, state, bar, c2h, clock);
+                    if armed.unconfirmed {
+                        return;
+                    }
                     self.tries[t.mode] += 1;
                     self.done[t.mode] = core_trim(bar, clock, state, c, &mut self.overlay, t.mask);
                 }

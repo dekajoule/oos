@@ -20,6 +20,7 @@ pub mod dho;
 pub mod mho;
 pub mod pipe;
 pub mod policy;
+pub mod profile;
 
 use crate::model::{Coupling, GenCh, Model, NCH, NGEN};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -101,6 +102,13 @@ pub trait Board: Sync + 'static {
     /// `oos-dsp` for a board that brings none.
     fn kernels(&self) -> &'static oos_dsp::kernels::Kernels {
         &oos_dsp::kernels::REFERENCE
+    }
+
+    /// The hardware and service profile the draw pipeline is to size its hot structures and its plan against (ADR
+    /// 0088 decision 9). `profile::SAFE` for a board that brings none. Declared and shown on System info so far; no
+    /// scheduling or sizing reads it yet.
+    fn profile(&self) -> &'static profile::Profile {
+        &profile::SAFE
     }
 
     // ---- acquisition
@@ -280,6 +288,11 @@ pub struct Frame {
     pub acq: (f64, usize),
     /// `Shared::stamp` in force when the generator and the settings behind this frame were applied
     pub stamp: u64,
+    /// a view read again in STOP (`fixed_ti`): the `stamp` of the batch whose record its samples are (kept with the
+    /// record, `Armed::retained`). Its `stamp` is that of the view asked for (`Replay`), which a held settings change
+    /// moves while the samples stay those of the settings before. None on every other frame: its samples are of
+    /// `stamp` (`capture_stamp`)
+    pub captured: Option<u64>,
     /// Full-frame summaries computed before publication; callers must still
     /// apply the physical measurement gate before using them for a screen read.
     pub basic: [BasicStats; NCH],
@@ -295,6 +308,40 @@ pub struct Frame {
     pub fixed_ti: Option<f64>,
     /// the FPGA averaged this frame (Average mode with `Board::avg_hw`): the software average leaves it alone
     pub hw_avg: bool,
+    /// read once more from a record already acquired (STOP's raw read of the newest frame): no new acquisition, so
+    /// the pipeline's counters count it neither acquired, nor used, nor dropped (ADR 0088 decision 7)
+    pub reread: bool,
+    /// a `reread` frame: the number (`seq`) its record had when its batch delivered it, where the board knows it; `seq`
+    /// stays the read's own (raw data, caches). None on every other frame. The acquisition it names has its own
+    /// outcome, counted once where it happened (used by the screen or the workers, or left out under its cause),
+    /// whether the screen saw it or not, or none yet where the zone or protocol trigger refused it in software
+    /// (docs/scpi.md); the read again adds nothing to it (draw-pipeline plan, step 2a)
+    pub origin: Option<u64>,
+    /// the deposit workers draw this record inside its batch (ADR 0098: the newest drawing joins its batch): set by the
+    /// board's producer from its one admission before it feeds the batch (`pipe::Workers::admits_newest`), whose view
+    /// generation goes with the batch (`pipe::Feed::newest`), and never changed after; the screen hands this copy to
+    /// the other readers without drawing or crediting it again. False on every other frame (scan, roll, decoded, test
+    /// fixtures)
+    pub drawn: bool,
+    /// read at the full ADC rate of the channel set (no decimation): the record's samples as they are, or the live
+    /// compression's min/max pairs of them (`envelope`). Its `pre` is the sample the trigger fired on, or its pair
+    /// (trigger.md 7), so the software edge trigger looks only near it (`wave::trig_near_only`). False on a decimated
+    /// read and wherever no record of the ADC stands behind the frame (roll, scan, demo, replay, capture memory)
+    pub full_rate: bool,
+}
+
+impl Frame {
+    /// The queue to the screen counts this frame where it holds it or leaves it out (ADR 0088 decision 7): not a frame
+    /// read once more (`reread`), and not a record the deposit workers count with their batch (`drawn`).
+    pub fn queue_counts(&self) -> bool {
+        !self.reread && !self.drawn
+    }
+
+    /// The stamp of the settings this frame's samples were captured under: `captured` where a view read again in
+    /// STOP has it, else `stamp`.
+    pub fn capture_stamp(&self) -> u64 {
+        self.captured.unwrap_or(self.stamp)
+    }
 }
 
 /// Acquisition mode for slow time bases (roll-mode.md 1.2).
@@ -426,16 +473,16 @@ pub struct Shared {
     pub rearm: bool,
     /// the latest frame (auto set-up and the replay of the screen look at it)
     pub frame: Frame,
-    /// frames not drawn yet, oldest first (one batch delivers many)
-    pub queue: std::collections::VecDeque<Frame>,
+    /// frames not drawn yet, oldest first (one batch delivers many), each charged while it is queued
+    pub queue: Queue,
     /// STOP: the view the UI shows (time per div, delay); the thread acquires nothing and reads the last record again
-    /// for it when it changes, into `replay` (`hw::stop_window`)
+    /// for it when it changes, into `replay` (`hw::stop_window`), charged until the screen takes it or RUN drops it
     pub stop_view: Option<(f64, f64)>,
-    pub replay: Option<Frame>,
+    pub replay: Option<Replay>,
     /// frames decoded, and those dropped from the queue unseen because the screen fell behind (`:SYSTem:STATe?`)
     pub decoded: u64,
     pub dropped: u64,
-    /// frames the screen takes at most (`Ui::fast_max` and the record, 0 = all): the thread decodes no more of the
+    /// frames the screen takes at most (`QUEUE_MAX` and the record, 0 = all): the thread decodes no more of the
     /// newest frames of a batch, the older ones count as dropped without costing the fast cores their decoding
     pub take: usize,
     /// the offsets of the ADC cores taken off the frames (`Model::cores`, `dho::cores`)
@@ -494,6 +541,9 @@ pub struct Shared {
     /// `trig.hw_status = on`: what triggered the last batch, from the SCU status (number of the reading; Some(true)
     /// the TPU fired, Some(false) only forced acquisitions (auto timeout), None nothing accepted)
     pub trig_fired: Option<(u64, Option<bool>)>,
+    /// the settings stamp (`stamp`) of the batch the unit readings `trig_fired`, `mask` and `zone` are of: the UI takes
+    /// them only while it is its own (`Source::hw_trig_fired`, `hw_mask`, `hw_zone`)
+    pub readings_stamp: u64,
     /// signal levels from the FPGA's measure unit, for the auto set-up: wanted (request number, the settings stamp
     /// they need, runs of 1.7 ms) and the answer (request number, per channel; None where the unit gave nothing usable)
     pub levels_want: Option<(u64, u64, u32)>,
@@ -552,13 +602,230 @@ pub struct HwSeg {
     pub shown: Option<(u32, Frame)>,
 }
 
-/// Frames kept for the UI; older ones are dropped when the screen cannot keep up. The screen itself takes no more
-/// than its time budget allows (`Ui::fast_max`), so the queue only has to hold a few screens' worth.
+/// Frames kept for the UI; older ones are dropped when the screen cannot keep up (`QueueFull`). The screen takes up to
+/// this many a step and leaves the rest queued for the next (`Source::drain_newest`).
 pub const QUEUE_MAX: usize = 256;
 /// Samples (all channels) the queue holds at most: deep frames are hundreds of MB each.
 pub const QUEUE_SAMPLES: usize = 32 << 20;
 
 pub type HwShared = Arc<Mutex<Shared>>;
+
+/// A record the board keeps beyond its batch (ADR 0098: a retained input), with its charge in the workers' ledger
+/// (`pipe::retain`): the charge goes back when the record leaves, taken, dropped or left out, whatever the step,
+/// the settings or a STOP did meanwhile. Cost per record, both while the `Shared` lock is held (the board queues and
+/// the screen takes under it): to keep it, the registered getter and a dynamic call (`Workers::retain`), an atomic
+/// update of the ledger, its reference count taken and the charge boxed (one allocation); to let it go, a dynamic
+/// call (`Held::release`), an atomic update, the reference count dropped and the box freed. Nothing per sample.
+pub struct Kept {
+    frame: Frame,
+    held: Option<Box<dyn pipe::Held>>,
+}
+
+impl Kept {
+    /// `frame` kept, charged first; None when the ledger refuses it. The thread charges a record before it reads it
+    /// (`reserve`).
+    #[cfg(test)]
+    pub fn new(frame: Frame) -> Option<Kept> {
+        Kept::reserve().map(|r| r.keep(frame))
+    }
+
+    /// The charge of a record not read yet (`Reserved`), so a refusal costs no read; None when the ledger refuses it
+    /// (the retained records are at their bound).
+    pub fn reserve() -> Option<Reserved> {
+        match pipe::retain() {
+            pipe::Retain::Charged(held) => Some(Reserved(Some(held))),
+            pipe::Retain::Free => Some(Reserved(None)),
+            pipe::Retain::Refused(_) => None,
+        }
+    }
+
+    #[cfg(test)]
+    pub fn frame(&self) -> &Frame {
+        &self.frame
+    }
+
+    /// The record, its charge given back.
+    pub fn into_frame(mut self) -> Frame {
+        std::mem::take(&mut self.frame)
+    }
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            held.release();
+        }
+    }
+}
+
+/// A record read again from the stored record for the view of a STOP (`Shared::replay`), kept charged, with the view
+/// (time per div, delay) and the settings stamp it was read for: the screen takes it only for the view and stamp it
+/// holds (`Source::hw_stop`).
+pub struct Replay {
+    pub view: (f64, f64),
+    pub stamp: u64,
+    kept: Kept,
+}
+
+impl Replay {
+    pub fn new(view: (f64, f64), stamp: u64, kept: Kept) -> Replay {
+        Replay { view, stamp, kept }
+    }
+
+    #[cfg(test)]
+    pub fn frame(&self) -> &Frame {
+        self.kept.frame()
+    }
+
+    /// The record, its charge given back.
+    pub fn into_frame(self) -> Frame {
+        self.kept.into_frame()
+    }
+}
+
+/// A retained record's charge taken before the record is read (`Kept::reserve`): `keep` hands it to the record; dropped
+/// without it (the read failed), the charge goes back.
+pub struct Reserved(Option<Box<dyn pipe::Held>>);
+
+impl Reserved {
+    /// `frame` kept under this charge.
+    pub fn keep(mut self, frame: Frame) -> Kept {
+        Kept { frame, held: self.0.take() }
+    }
+}
+
+impl Drop for Reserved {
+    fn drop(&mut self) {
+        if let Some(held) = self.0.take() {
+            held.release();
+        }
+    }
+}
+
+/// The frames for the screen, oldest first, each one `Kept`: a frame is charged before it is queued; when the ledger
+/// refuses, the oldest make room as in a full queue (`pipe::Cause::QueueFull`, `full`), the newest last.
+#[derive(Default)]
+pub struct Queue {
+    items: std::collections::VecDeque<Kept>,
+    /// frames left out because the ledger refused a charge (in the counters under `QueueFull`, not in `dropped`)
+    pub full: u64,
+}
+
+impl Queue {
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+    pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Frame> + ExactSizeIterator {
+        self.items.iter().map(|k| &k.frame)
+    }
+    #[cfg(test)]
+    pub fn front(&self) -> Option<&Frame> {
+        self.items.front().map(|k| &k.frame)
+    }
+    pub fn back(&self) -> Option<&Frame> {
+        self.items.back().map(|k| &k.frame)
+    }
+    pub fn pop_front(&mut self) -> Option<Frame> {
+        self.items.pop_front().map(Kept::into_frame)
+    }
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+    pub fn retain(&mut self, mut keep: impl FnMut(&Frame) -> bool) {
+        self.items.retain(|k| keep(&k.frame));
+    }
+    pub fn drain(&mut self, r: impl std::ops::RangeBounds<usize>) -> impl Iterator<Item = Frame> + '_ {
+        self.items.drain(r).map(Kept::into_frame)
+    }
+
+    /// `f` queued under `held`, the charge funded for it with its batch (`pipe::Reservation::retained`); without one,
+    /// charged now (`push_back`).
+    pub fn push_back_held(&mut self, f: Frame, held: Option<Box<dyn pipe::Held>>) {
+        match held {
+            Some(held) => self.items.push_back(Kept { frame: f, held: Some(held) }),
+            None => self.push_back(f),
+        }
+    }
+
+    /// `f` queued, charged first. Refused, the oldest frame makes room (counted under `QueueFull` but a re-read one)
+    /// and the charge is asked again; with none left, `f` itself is left out.
+    pub fn push_back(&mut self, f: Frame) {
+        loop {
+            let counters = match pipe::retain() {
+                pipe::Retain::Charged(held) => return self.items.push_back(Kept { frame: f, held: Some(held) }),
+                pipe::Retain::Free => return self.items.push_back(Kept { frame: f, held: None }),
+                pipe::Retain::Refused(counters) => counters,
+            };
+            let gone = self.items.pop_front();
+            if gone.as_ref().map_or(f.queue_counts(), |k| k.frame.queue_counts()) {
+                self.full += 1;
+                counters.exclude(pipe::Cause::QueueFull, 1);
+            }
+            if gone.is_none() {
+                return;
+            }
+        }
+    }
+}
+
+impl Extend<Frame> for Queue {
+    fn extend<I: IntoIterator<Item = Frame>>(&mut self, frames: I) {
+        frames.into_iter().for_each(|f| self.push_back(f));
+    }
+}
+
+impl std::ops::Index<usize> for Queue {
+    type Output = Frame;
+    fn index(&self, i: usize) -> &Frame {
+        &self.items[i].frame
+    }
+}
+
+impl Shared {
+    /// The queued frames in flight (`pipe::InFlight::queue`): all but the re-read ones, never an acquisition.
+    pub fn queued(&self) -> u64 {
+        self.queue.iter().filter(|f| f.queue_counts()).count() as u64
+    }
+
+    /// `f`, read again from the stored record for the view of a STOP, becomes the record for the screen (`replay`),
+    /// charged first (`Kept`), read for the view and stamp the screen holds now. False when the ledger refuses it: the
+    /// record before it stays, and `f` is counted only as a refused charge (`Ledger::refused`), never as a frame left
+    /// out: a view read again is no acquisition of its own (ADR 0088 decision 7). The thread charges a view before it
+    /// reads it (`Kept::reserve`, `hw::stop`).
+    #[cfg(test)]
+    pub fn keep_replay(&mut self, f: Frame) -> bool {
+        let Some(k) = Kept::new(f) else { return false };
+        self.replay = Some(Replay::new(self.stop_view.unwrap_or_default(), self.stamp, k));
+        true
+    }
+
+    /// Leaves every queued frame out: counted in `dropped` and in the pipeline's counters `c` under `cause`, except
+    /// a re-read frame, which was never an acquisition of its own.
+    pub fn discard_queue(&mut self, cause: pipe::Cause, c: &pipe::Counters) {
+        let n = self.queued();
+        self.queue.clear();
+        self.dropped += n;
+        c.exclude(cause, n);
+    }
+
+    /// The oldest queued frame of settings stamp `stamp`; frames of other stamps before it are left out, counted as
+    /// an obsolete view (a re-read one not at all).
+    pub fn pop_current(&mut self, stamp: u64, c: &pipe::Counters) -> Option<Frame> {
+        while let Some(f) = self.queue.pop_front() {
+            if f.stamp == stamp {
+                return Some(f);
+            }
+            if f.queue_counts() {
+                self.dropped += 1;
+                c.exclude(pipe::Cause::ObsoleteView, 1);
+            }
+        }
+        None
+    }
+}
 
 /// A state shared with a thread of the board (`HwShared` of the acquisition thread, `LiveShared` of the read-out of
 /// `--fpga-live`, the board's own cells), locked: the one place for every reader and writer of it, the threads' and the
@@ -567,6 +834,51 @@ pub type HwShared = Arc<Mutex<Shared>>;
 /// screen goes on with such a state.
 pub fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().expect("a holder of the shared state panicked while holding it: the state may be half written")
+}
+
+#[cfg(test)]
+mod queue_counts {
+    use super::pipe::{Cause, Counters};
+    use super::*;
+
+    /// Every frame taken off the queue without being used is counted once, under its cause; a re-read frame, never an
+    /// acquisition of its own, is not counted at all (ADR 0088 decision 7).
+    #[test]
+    fn frames_left_out_of_the_queue_are_counted_once() {
+        let c = Counters::default();
+        let mut g = Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, reread| Frame { stamp, reread, ..Default::default() };
+        g.queue.extend([frame(1, false), frame(1, true), frame(2, false), frame(2, false)]);
+        // the oldest current frame: the stale one before it is an obsolete view, the stale re-read nothing
+        let f = g.pop_current(2, &c).unwrap();
+        assert_eq!((f.stamp, g.queue.len()), (2, 1));
+        assert_eq!((c.by_cause().0[Cause::ObsoleteView as usize], g.dropped), (1, 1));
+        // the rest discarded for a cause, a re-read among them not counted
+        g.queue.push_back(frame(2, true));
+        g.discard_queue(Cause::NotTaken, &c);
+        assert!(g.queue.is_empty());
+        assert_eq!((c.by_cause().0[Cause::NotTaken as usize], g.dropped), (1, 2));
+        assert_eq!(c.by_cause().1, 2);
+        assert!(g.pop_current(2, &c).is_none());
+    }
+
+    // Break it catches (draw-pipeline plan, step 2a): a record the deposit workers count with their batch
+    // (`Frame::drawn`) counted again by the queue: in flight there, an obsolete view on the way to the current frame,
+    // or discarded.
+    #[test]
+    fn the_workers_records_are_not_counted_by_the_queue() {
+        let c = Counters::default();
+        let mut g = Shared { stamp: 2, ..Default::default() };
+        let frame = |stamp, drawn| Frame { stamp, drawn, ..Default::default() };
+        g.queue.extend([frame(1, true), frame(1, false), frame(2, true), frame(2, false)]);
+        assert_eq!(g.queued(), 2);
+        let f = g.pop_current(2, &c).unwrap();
+        assert!(f.drawn && f.stamp == 2);
+        assert_eq!((c.by_cause().0[Cause::ObsoleteView as usize], g.dropped), (1, 1));
+        g.queue.push_back(frame(2, true));
+        g.discard_queue(Cause::ObsoleteView, &c);
+        assert_eq!((c.by_cause().1, g.dropped, g.queued()), (2, 2, 0));
+    }
 }
 
 #[cfg(test)]

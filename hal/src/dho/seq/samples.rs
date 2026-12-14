@@ -70,7 +70,8 @@ pub fn decode_volts_into(bytes: &[u8], mask: u32, cal: [(f64, f64); 4], out: &mu
 }
 
 /// Where a read-out holds each channel without decoding it (fork, docs/fork/perf-plan.md "codes"): words per group,
-/// the word of each channel in its group (`decode_volts_into`'s mapping) and `volt_code`'s (volts per code, offset).
+/// the word of each channel in its group (`decode_volts_into`'s mapping) and its (volts per code, offset) in f32: a
+/// code x is `(x - readout::MID) * a - offset` volts, as `decode_volts_into` computes it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CodeMap {
     pub ratio: usize,
@@ -89,30 +90,6 @@ pub fn code_map(mask: u32, cal: [(f64, f64); 4]) -> CodeMap {
         }
     }
     CodeMap { ratio, word, affine: cal.map(affine) }
-}
-
-/// The volts `decode_volts_into` gives for read-out word `x` of a channel with `affine` (the same f32 operations).
-#[inline]
-pub fn volt_code(x: u16, (a, off): (f32, f32)) -> f32 {
-    volt32(x, a, off)
-}
-
-/// Volts of samples `a..b` of the channel at `word` of every group of `ratio` words in `bytes`, into `out` (cleared
-/// first): `volt_code` of each, in one loop.
-pub fn lane_volts_into(
-    bytes: &[u8],
-    ratio: usize,
-    word: usize,
-    a: usize,
-    b: usize,
-    (sa, off): (f32, f32),
-    out: &mut Vec<f32>,
-) {
-    out.clear();
-    out.extend((a..b).map(|i| {
-        let j = 2 * (i * ratio + word);
-        volt32(u16::from_le_bytes([bytes[j], bytes[j + 1]]), sa, off)
-    }));
 }
 
 /// Slot k of a group of `ratio` words goes to channel `slot[k]` (deinterleave's mapping): ratio 1 and 2 = the enabled

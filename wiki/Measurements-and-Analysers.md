@@ -114,9 +114,19 @@ with the others.
 
 ![Statistics](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/meas-stats.png)
 
-The statistics begin again when a measurement is added or removed, the gate changes, a setting of the scope changes
-(time base, scale, trigger, most settings in a menu, Statistics itself; **Dock** not), or the display is cleared with
-**Clear**. So set up first, then let the statistics run.
+The statistics begin again when a measurement is added or removed, the gate changes, a setting changes what is
+measured (time base, scale, trigger, the Acquire, Channel, Horizontal, Math, DVM and counter, Mask and LA menus, and
+the settings of the eye and power pages that the jitter and power measurements read: BER, Pn low and high, NPJ,
+Notch, Highpass, Line f and Switch f), or the display is cleared with **Clear**; a record still measured beside the
+screen at that moment is not counted in them. So set up first, then let the statistics run.
+
+A change of how the screen shows it keeps them: the settings of the **Display** menu (persistence, intensity, grid,
+grid brightness and frame, colour grade, dots, bottom bar, text size, HDMI, the histogram) and of its **Windows** page
+(density, lower pane), **Labels on trace** and **Dock** in the Measure settings, the bus on the plot, the other
+settings of the Bode, spectrum, eye and power pages (which start their own results again), and a switch to another
+view that shows the same measurements over the same window (a view of other measurements, or of another zoom window
+while they read the screen, begins them again). Over SCPI the same settings do the same, `:HISTogram:ENABle` as the
+menu's Histogram. Each setting says this once, in its row of `ui/model/src/settings/`.
 
 Minimum, maximum and count stand in the **Results** pane, a table with one row per measurement:
 
@@ -132,6 +142,13 @@ see [[SCPI and VXI-11]].
 **Labels on trace** in the Measure settings draws what each measurement means, with level lines and arrows:
 
 ![Labels](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/labels.png)
+
+## Cursors
+
+The cursors read the selected trace: a channel or reference you tap, or a Math FFT whose label at the top right you
+tap (then in Hz and in dBV or Vrms, Track at its level). With the cursors on and the menu closed, **Multipurpose 1**
+moves the first cursor and **Multipurpose 2** the second; a push on either switches between vertical and horizontal
+cursors (in XY, between the two pairs).
 
 ## Frequency counter
 
@@ -165,6 +182,20 @@ at the top right, which lead to **Exit**, **Settings** and what fits the view.
 
 If the source of an analyser is switched off, choose another one in its Settings. From 0.1.1 on it takes the first channel that is on by itself.
 
+The bandwidth test measures the whole record of its source in the background, at most twice a second, so a deep record
+does not slow the screen down. While the result of a newer record is computed or waits, the page shows the last one
+with `updating` beside its title; after STOP or a Single the last record is measured too. In STOP, changing the time
+base or delay keeps measuring the same retained raw capture with its original timing as long as replay remains
+eligible. Changing the test's bins or hint requests a new measurement. Retention ends on RUN, clearing the capture,
+a roll or scan time base, switching on the logic analyser, segmented recording, or showing a history record.
+Bandwidth then measures the record shown. Over SCPI, `:BANDwidth:ITEM?` measures a record of more than 65536 points
+in the same background, page open or not, and answers within 3 s (set your client's timeout above that).
+
+With the optional `analysis.background = on` in `/oos/system.conf` (off by default, not yet verified on hardware),
+Power analysis of a running acquisition is computed in the background, like the spectrum. After a change of mode,
+source or a setting the page stays empty until the new figures are there. `:POWer` queries over SCPI still measure
+the record at once.
+
 The Bode plot shows the gain above and the phase below over the frequency. **Sweep** (Lin or Log) spaces the
 frequencies of the sweep in equal steps or at an equal ratio, and the frequency axis follows it: linear with lines at
 round steps, or logarithmic with a line per decade. **Gain unit** shows the gain in dB or as the linear ratio V/V,
@@ -172,7 +203,7 @@ whatever the mode measures; the phase is always in degrees. An output of 0 has n
 curve. Both axes carry their values at round steps; the title line of each half names its whole range. Once a
 sweep has points, **Save CSV** in the Bode menu writes them where **Storage > Save to** points, as `bode-....csv`:
 frequency in Hz, gain in dB (or Vout/Vin) and phase in degrees, one line a point. Over SCPI `:BODE:DATA?` returns the
-same points. With the menu closed, the **Multipurpose 2** knob moves the cursor from point to point, so the menu
+same points. A new **Mode**, in the menu or by `:BODE:MODE`, clears the points of the last sweep. With the menu closed, the **Multipurpose 2** knob moves the cursor from point to point, so the menu
 does not cover the plot while you read it.
 
 ### Bode with an external generator
@@ -239,6 +270,21 @@ The optional background spectrum worker is off by default and not yet verified o
 
 Harmonics in the Spectrum menu sets how far the view follows the signal, All shows the whole band. For exact amplitudes choose the Flattop window. The default Blackman window resolves more.
 
+The numbered peaks and the rows of the peak list stay put on a noisy spectrum. A line that comes up is listed after it
+has been seen for about 1 s, and a listed line that is no longer found keeps its row and its last values for 1 s before
+it goes. A line is the same line from one spectrum to the next when it lies within two points of the trace or half the
+RBW. Sorted by level, two rows change places only when their levels differ by more than 1 dB. The values in the rows
+are those of the newest spectrum. A new source, span or view lists the lines of its first spectrum at once; after Stop
+or Single the list settles on the last spectrum within a second.
+
+A held line is drawn dim, in the list, on the trace and beside the Results table. Sorted by frequency the numbers count
+the rows from the top and change only when a line is listed or goes; sorted by level a line keeps its number while it is
+listed, also when its row moves, so a marker stays with its line. A new line takes the smallest free number. A row stays
+in the list, empty, when its line has gone, so the facts under the list (ACPR, noise floor, band and the others) keep
+their places until the source, span or view changes; a change in the Spectrum menu drops the empty rows. The facts
+depend on the settings only: with Distortion or a limit line on, their rows are there from the start and show a dash
+until a value is measured.
+
 FFT and stepped Bode need uniformly timed samples. A min/max or Peak record shows why analysis is unavailable.
 The Spectrum and Results panes request raw data when visible and available. HiRes uses its averaged points; free-sweep min/max
 data provides amplitude only. A reference saved to a file and loaded again counts as samples: the file does not
@@ -255,8 +301,11 @@ See [noise and power definitions](../docs/reference-analysis.md#spectrum-noise-a
 
 ![Eye](https://raw.githubusercontent.com/dekajoule/oos/main/docs/images/eye.png)
 
-White figures are measured, amber ones come from a model. Where data is missing the page says what it needs. A bit
-rate that the record holds under two samples a bit for (one kept from a faster time base) is found again from the
+White figures are measured, amber ones come from a model. Where data is missing the page says what it needs. When the
+source or clock goes missing, the last plot and figures stay on the page marked Held until the input returns. Remote
+Eye readings report unavailable (`9.9E37`) during that gap. A missing selected rail invalidates automatic analysis and
+large-record analysis (also in manual mode). Only small manual analysis can proceed without rail measurements.
+A bit rate that the record holds under two samples a bit for (one kept from a faster time base) is found again from the
 record when it came from one; a rate that was set stays, and the page asks for a faster time base.
 
 ## Average
@@ -266,6 +315,10 @@ the count grows. The memory depth is at most 1M in Average; a deeper choice show
 starts the average over. Once the count is reached the measurements follow a change of the signal later than the
 picture: only the records the screen takes one by one feed their average, so they settle in about the count divided
 by the screen's frame rate, tens of seconds at 1024.
+The trace is a thin line also where the record holds several samples a screen point (from about 1 us/div at Auto
+depth): each point is the sample at its place, so the noise falls with the count. A signal faster than half the
+points' rate aliases in Average; Normal or Peak detect show it as a band. The stock firmware is assumed to draw its
+Average the same way; that is not yet verified on hardware.
 
 ## High resolution
 

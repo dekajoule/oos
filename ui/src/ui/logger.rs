@@ -49,6 +49,9 @@ impl Ui {
     }
 
     pub(super) fn log_start(&mut self) {
+        if self.close_refuses("log not started") {
+            return;
+        }
         if self.meas_rows().is_empty() {
             return self.toast("No measurements: tap Measure");
         }
@@ -69,7 +72,11 @@ impl Ui {
     }
 
     /// One row when it is due. The measurements are the latest there are: a stopped scope logs the same values on.
+    /// Close ends the log (`close_begin`); a row never follows it.
     pub(super) fn log_tick(&mut self) {
+        if self.closing() {
+            return self.log_stop("Shutting down: log ended");
+        }
         let Some(p) = self.log.file.clone() else { return };
         if self.now < self.log.next {
             return;

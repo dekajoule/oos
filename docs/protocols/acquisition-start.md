@@ -183,6 +183,16 @@ The live path runs the stop sequence a second time before `set_run` (`record-pla
 So **done = 0x4080 bit30 set**, polled every ~9 ms. The number of frames is 0x4010 - 0x4014 + 1 (the FPGA updates the
 0x4010 read-back to the last written frame). The stop sequence clears it again (info clear, 0x4080 bit31 pulse).
 
+OOS polls bit 30 every 500 us (`hal/src/dho/seq/exec.rs`, `poll_step`). For the first record of a batch it first
+sleeps until the earliest time that record can be complete: the arm (or `prearm`) plus memsel - pre samples at the
+sample rate, at most 10 ms ahead. Around that time it reads every 50 us for 200 us, then goes on with the 500 us
+polls, timed from the estimate or, if that is already past, from the start of the poll. An estimate less than 200 us
+old still gets the rest of its window; an older one changes nothing. That adds at most five reads per batch, and a
+stop request is still seen after 20 coarse polls (a port from fork release v0.2.2). On the unit (DHO924S,
+2026-12-06) a RAM build ran nine views of `tools/device-bench.py` with the same pictures and records a second as the
+installed build and no DMA timeout, with the auto trigger and no signal; the gain with a triggered signal is not
+measured yet.
+
 ### Per-frame cycle in RUN (summary)
 
 ```
@@ -338,15 +348,166 @@ A-D only use 0x1000, 0x4004, 0x4008, 0x400c, 0x4010-0x4018, 0x4068, 0x406c, 0x40
 
 ## Frame grants when arming ahead
 
-The acquisition follows ADR 0081: a long batch arms at most the deposit workers' grant, with the existing minimum
-of five frames for the validity checks. An already armed batch keeps its count through the wait and read-out.
-Its successor starts from the uncapped batch plan for the configured settings and refreshes the workers' grant
-immediately before prearm. Both a larger and a smaller grant therefore reach the next arm, without changing the
-count or decoding settings of the batch just read. STOP disarms the successor; RUN and changed settings plan anew.
+A long batch arms at most what the deposit workers admit (ADR 0088 decision 2), with the existing minimum of five
+frames for the validity checks: what they draw in seven eighths of a screen step less the frames they have yet to
+claim (a whole batch takes time besides its drawing: its fill, its read and the wait for its slowest drawer; a batch
+that took longer than a step would leave steps without a new picture). A short
+batch the workers take (two to four frames, at slow time bases or deep records) is admitted too and keeps its planned
+count: it is funded as a long one, so the read-out buffer the workers take it in is there when it has been read. The
+admission is a reservation of the read-out buffer the batch is lent in, funded before the batch is read: a fresh
+batch before its arm, the successor armed ahead before its read. An already armed batch keeps its count and its
+reservation through the wait and read-out. Its successor starts from the uncapped batch plan for the configured
+settings and is admitted again immediately before prearm. Its grant does not subtract the frames the workers still
+have to claim: its read is funded only when a reader place is free, so at that read the workers hold at most the
+batch read before it, and with its own at most two grants are in flight. Both a larger and a smaller grant
+therefore reach the next arm, without
+changing the count or decoding settings of the batch just read, and the arm overlaps the drawing of the batch
+before as it did. STOP disarms the successor and gives its reservation back; RUN and changed settings plan anew.
+Where no batch is armed ahead for a record (live compression and a screen window of a deep record keep the ring for
+the read again at STOP, or arming ahead is off), every batch is armed fresh after the one before was fed, in the
+place of a successor armed ahead: its grant does not subtract the frames still to claim either, as its funding
+before the arm takes a reader place under the same bound. Subtracting the batch fed just before it, still being
+drawn, made every other batch short under live compression. Verified on the host against the simulated unit
+(compression 4 and arming ahead off ask in place, a first fresh arm before a prearm does not); not yet verified on
+hardware.
 
-This fixes grant adaptation within ADR 0081's rule; it introduces no new hardware operation. Verified on the host
-against the simulated unit (ADR 0053), including the frame count written to 0x4018 and the read-out range. This fix
-is not yet verified on hardware.
+The read waits for the funding, drawing frames for the workers meanwhile, at most 200 ms (`ADMIT_WAIT_US`), as the
+wait for a free buffer did before. When none comes, that pass reads nothing: a fresh batch is not armed, a batch
+armed ahead stays armed for the next pass; the opportunity is counted as blocked, and the batch read last stays the
+one a STOP reads again. The successor itself is not declined: with no backlog in its grant, the workers admit at
+least the minimum of five. New settings or a STOP end the wait at once, as before.
+
+The funding of a batch takes, before its read, every place it needs or none: its read-out buffer with the readers,
+the place of its newest record in the queue to the screen and, in the software Average, the places of its runs the
+screen has not taken; an Average batch is no longer than those runs allow. A batch whose funding is refused is not
+armed (fresh) or not read (armed ahead), as for a buffer. Verified on the host against the simulated unit; not yet
+verified on hardware.
+
+With each admission OOS also gives the workers the plan of the batch's source: how long one record lasts, all its points
+at its sample rate (a fixed depth can last far longer than the screen), and how long the read of one record takes as
+measured on the batches before it under the same settings (the play and DMA read after the fill, a record's share; 2 ms
+a batch until one is measured), and the bytes of one record as read; the fill itself is not planned in, as it ends at
+the batch's slot (see below); a fresh arm and an arm ahead alike take them from the configured record (with the LA and
+an analog channel shown at half the nominal rate, `la::prep`). The first batch of a view whose drawing is of another
+kind than the last measured (other channels, dots or lines, another acquisition mode, another picture size, the zoom
+switched or its channels, time base or size changed) arms the minimum of five frames; a view of the same kind is granted
+from the last cost scaled by the bytes of a record. Not yet verified on hardware. The workers apply the source plan to
+the frames they grant, not the ones planned, and freeze the screen step the batch is meant for from it; the frame count
+is not changed by it. When a batch has been read, OOS marks its source complete in the workers' record of it, without a
+register access, and seals the records the read delivered: the places armed that no record filled are given back to the
+workers' admission at once and counted nowhere, before the next batch is armed ahead, so its admission does not count
+them. A batch the workers take goes to them whole: none of its records goes to the screen's queue but its newest, so the
+screen never draws part of a batch on its own. The workers draw that newest record with its batch in every view they
+draw (not the software Average, whose newest record the screen blends into the average); the copy in the queue, or the
+newest frame's raw read where live compression or the deep window reads one, is the record for the screen's measurements
+and other readers; the screen draws it only as the stand-in for its batch, in a step whose merge brings no batch while
+the workers still draw it (minimum persistence, one channel shown; draw-pipeline plan, step 3c). Before that, a step
+whose merge would bring nothing while a batch due in it is still drawn waits for that batch, asleep, within the step's
+room and one flip at most, and shows it in that step. Verified on the host against the simulated unit (a batch of
+compression 4: its newest in the workers' range, the raw read queued and marked); not yet verified on hardware. Every
+such batch is funded before its read and so has a read-out buffer free to read the next one into; one read without
+(workers without a ledger of their own) leaves the records it would have lent to them out, counted once under
+`NoBuffer`, and its newest goes to the screen. Verified on the host against the simulated unit (ten armed, one read; a
+short batch of two funded; a batch of twenty without a buffer); not yet verified on hardware. A batch with nothing for
+the workers (every frame before its newest left out by the checks of frame 0 and frame 1, and its newest not drawn
+inside the batch, as in a batch of two with frame 1 off the trigger point) is not handed to them: it keeps its read-out
+buffer, its admission goes back unused, and its records are counted as they were. Verified on the host against the
+simulated unit (two of ten read, both off the trigger point); not yet verified on hardware. This is a plan, not a
+measurement: the arm, the read and a slower trigger come on top. Not yet verified on hardware.
+
+The wait for further records after the first is planned against the screen step a batch is meant for (the locked
+cadence, #998): its admission froze a target step, at least the step after the one the batch before was meant for, so
+every step is meant for one batch (or for K, each a K-th of a step apart, where one batch's records are bound by the
+read; below), and the deadline of its source, the step's start less the drawing's lead (smoothed from batch to batch).
+OOS takes that deadline once, on the acquisition thread's own clock, when the acquisition is called, and plans the fill
+when the first record is there (`seq::acquire_batch_planned`, `plan::planned_fill`): the time left to the deadline less
+the read of the records in the ring as measured (`plan::ReadCost`: a record's share of the reads of the same settings,
+from the end of the fill to the end of the read-out, the mean and twice the mean deviation), taken off as the records
+come (`seq::Fill::end_us`), at least 4 ms, the deadline at most 50 ms after the first record, or one screen step where a
+step is longer (a panel below some 60 Hz), so that a batch aimed a step ahead takes at least that step and the aim of
+one step a batch does not run ahead of the steps. A read is as long as its records: raw, their bytes over the C2H
+stream; compressed, the play of every sample, so that a batch of some hundred compressed 70 k records at 5 us/div reads
+for longer than a 30.8 ms step (assumed from the unit's Dots Auto: 110 records a batch at 16.5 batches a second with the
+25 ms fill, not measured alone). A read planned as the last batch's, whatever the records the fill then gathers, aimed
+such batches two steps ahead and gave pictures of 66 to 264 records at 13.8 a second (DHO924S, 2026-12-08). The fill is
+held to that time also when the ring holds every frame armed sooner, so the read-out starts at the same place in every
+step (the batch's slot) and the batch holds the records of one step's time, fewer than armed where the ring is full. A
+first record that comes late shortens the fill; the read keeps its slot. Without a target (no admission, no published
+step clock) or where one record lasts 25 ms or more, the rule as before: 25 ms after the first record, none for such a
+record, not held.
+With `acq.flow = on` (opt-in, ADR 0121), where the lock is on and the read bounds a batch (the workers grant, and its
+plan allows, more records than the read leaves room for in a step), the fill is planned the same way but not held: a
+ring that holds every record armed ends it, and the batch arms what its way, fill and read take in fifteen sixteenths of
+a step, so batches read back to back end in every step; the next batch is armed right after the read (batches of the
+live compression too in the Auto sweep, the periodic raw read of the newest frame taken first), and each is aimed at the
+step its own read makes, a quarter of a step to spare, two at times at one step. No new register write: the arm, the
+frame count and the read-out are those of arming ahead. A STOP with a batch of the live compression armed ahead reads
+that batch first and holds after it; a STOP published with new settings in the same pass disarms it instead, and the
+record before loses its ring (no raw final frame, no view read again after that STOP). Verified on the unit (DHO924S,
+2026-12-11, `bench/gate.py`, three runs a view; the build of the pull request's head before the review, off and on in
+one session 10:26-10:31): 4 ch 10 us/div 894 to 895 records a second against 761 to 765 off, 1 ch 10 us/div 1,625 to
+1,633 against 1,569 to 1,576 and 1 ch 100 us/div 480 to 482 against 443 to 446 (the same build, sessions of
+09:25-09:55), 4 ch 1 us/div unchanged (the workers bound it), no late picture where there was none off.
+The rule's fill (not a held one) ends early where no further record can complete in what is left of it
+(`seq::Fill::can_come`). **Assumed, not measured alone:** two frames of a batch are at least one record apart, since
+the FPGA fills the pre-trigger samples of each again whatever the trigger rate (it fits the records a second of this
+tree and of the fork's release v0.2.2 at 100 us/div and 1 ms/div). The frame after the `n` in the ring is then due `n`
+records after the first one was complete. When the first record was waited for, that is the fill's start. A batch armed
+ahead and read late, whose first record was there at once, counts from the earliest it could have been complete (a
+record after the arm), so the records that came meanwhile do not end the fill before the next one that is due in it. A
+frame due within 1 ms of the fill's end is still waited for. At 1 ms/div and 100 k points (a record of 16 ms) the second
+record is in the ring 16 ms after the first and a third is due at 32 ms, so the wait to 25 ms was dead time of every
+batch: some 41 ms and the read for two records, 46 a second, where 32 ms and the read make 58 (arithmetic from the 46 a
+second measured on the unit, with a read and arm of 2.5 ms a batch; **not yet verified on hardware**). Records of 12.5
+to 25 ms gain the wait past their last possible record, records of 8 ms at most 1 ms; short records (1 ch 5 ns/div:
+nanoseconds a record, or any record whose frames fill the ring) are not affected, the bound is never reached.
+While a held fill runs the acquisition thread draws frames of the batch before for the workers, one at
+a look at the ring and only while one (at the workers' measured cost) fits the time left of the fill, and hands on what
+it drew as soon as none fits, so the read keeps its slot and the batch before is not held open through this one's read
+(`plan::helps`); it hands on what it drew while it waited for their funding before the read. The admission counts that
+drawing in a locked grant: the thread's time for a batch's fill and read in a step, as the batches before took it (at
+most the step, less twice the least fill), less the read of the records granted (`Ask::help_ns`, `ledger::ceiling`). In
+the cadence model 1 ch 5 ns/div reads 487 records a step against 403 without it; views bound by their read keep the
+workers' grant; not yet verified on hardware. Verified on the host against the simulated unit on its own clock (ten
+granted, a trigger every 5 ms, the first 4.3 ms after the call: the read-out the planned read before a deadline 40 ms
+after the call, beyond the rule's 25 ms; five granted at a trigger every millisecond, held to a deadline 20 ms after the
+call; a deadline already past: 4 ms of records), and in a model of the unit's view (`cadence_tests.rs`: one read a step,
+records a picture with a relative SD of 1.6 %, against 1.6 reads a step and 10 % with the fill before; Dots Auto with a
+read of 1 ms and 0.28 ms a record: one read a step, 54 records a picture with an SD under 1 %); not yet verified on
+hardware with the read a record. Where the grant bounds the batch (the ring full long before the slot) the lock reads
+one grant a step: with seven eighths of the workers' step granted, Dots On at the reference view 26 records, 844 a
+second on the DHO924S against 1,194 with the fill before (2026-12-08). A batch aimed at a step of its own is therefore
+granted the workers' whole step (`ledger::LOCKED_SHARE`; its fill and read run while the batch before is drawn), and its
+read ends an eighth of a step before the workers' deadline (`ledger::way_ns`: the intake, which that deadline does not
+plan, and the drawing's scatter). In the cadence model: Dots On 28 a step (the 4 MB read), a view the workers bound 14 %
+more records, none late; not yet verified on hardware. Where one batch's records are bound by the 4 MB read (Dots On at the reference view: 26 a batch, 844 a second locked on
+the DHO924S against 1,194 unlocked; 1 ch 1 us/div 140 a batch, 4,541 against 5,923 to 6,763), one batch a step reads
+fewer than main. The settings are therefore cut once, after eight clean held reads (`ReadCost::split`): K batches a
+step a K-th of a step apart (`Ask::per_step`, `Ledger::step_for`), shown together or not at all (`drawpipe/later.rs`),
+each of R records: those whose read at the mean read, and whose way after the read before (to the ring's start, its
+fill and the read; the HAL tells the frames in the ring at each look of a held fill), fit a K-th of the step with a
+thirty-second to spare, at most a K-th of what the workers grant a step; K above one only where it carries an eighth
+more. Once cut, a locked batch may arm up to the frame ring and 1000 per ratio (`plan::lifted`), read in parts of
+`bus::MAX_READ` as one large frame. R only moves down: by a short grant, or by four reads a quarter of a step past their
+slot within the first 32 reads after the cut; later the cut stands, so the pictures of a settled view keep their count.
+A cut batch keeps its count: its fill waits past its slot until the ring holds R (`seq::Fill::full_us`, at most the
+longest fill after the first record), and such a read is measured like every other, its fill's end from the looks at
+the ring past the slot (`seq::Fill::LOOK_US`). Its picture is shown one step after the step its read is aimed at
+(`plan::HELD_STEPS`: the source planned a step longer, the read a step before the workers' deadline): 30.8 ms more
+latency, and a read or a drawing late by less than a step still makes its picture. In a model of the unit with the read
+and drawing scatter fitted to `f6d54bbd3`, cad8 and main: every picture the same records, late at most 0.3 %; the
+reference view Dots On 33 a picture (12 % below main), Dots Auto 53 (7 % below), 1 ch 1 us/div Auto 196 (5.8 % below)
+and Dots 171 (6.2 % below); without the held step 13 to 17 % of the steps late. Not yet verified on hardware. Records of 25 ms or more are not aimed at a step:
+their fill is the rule's, never held, so their read is never measured for a slot.
+
+No new hardware operation: the 0x4018 frame count and the read-out range follow the admitted count as before.
+Verified on the host against the simulated unit (ADR 0053), including the frame count written to 0x4018, the
+read-out range, no write while a batch is unfunded, a prearm on every pass while the workers draw the batch before,
+and the raw read again at STOP after an unfunded pass. Verified on the unit, 2026-12-07: arm and fill overlap the
+drawing again, records a second at the level before the admission in the dense CH1 views and with four channels at
+1 us/div, the raw read again at STOP under load, and no growth of the records left out for want of a buffer while
+the screen lags. Not yet verified on hardware: a STOP inside the funding wait (not observable on the unit) and a
+pass that reads nothing after the 200 ms wait.
 
 ## Write spacing of the batch sequences
 
@@ -397,6 +558,54 @@ and 1 kpts (6.25 MSa/s). The trigger is an edge on CH1, rising at 0 V, in Normal
     records each) showed no trace off the trigger point; 10 us/div kept its 29 screens a second.
   - The batch path (then chosen with `acq.pipeline = batch`) used to hand it to the deposit workers.
   - With batches on, 1 of 7,075 logged frames was off the trigger, and that one was frame 0.
+  - **Opt-in, `acq.read_lead = on` in system.conf (or `OOS_READ_LEAD=1`), off by default (ADR 0010).** A long batch
+    (more than `FRAME0_CHECK_MAX_FRAMES` = 4 frames, `seq::UNREAD_OVER`) leaves frames 0 and 1 out unseen, so its
+    read-out then does not play them either: the type-4 play starts at frame 2 (`0x4010` and `0x4014` = 2, `0x4018` =
+    count - 1, `seq::unread_lead`, `Settings::lead_unread`), and the read holds count - 2 frames. The same write of
+    those registers reads a stored frame again (STOP, the raw newest frame of the live compression) and the frames of a
+    hardware segmented record, which ran on the unit; a play of several frames from a frame other than 0 in a live batch
+    is **not yet verified on hardware**. Reason: the FPGA plays every sample of every frame and the link carries it,
+    which at 4 ch 10 us/div under the live compression (k 7, some 0.96 ms a frame played, DHO924S 2026-12-10) is 1.9 ms
+    of the 30.8 ms step for two frames nobody uses; 65 of the 767 records a second acquired there were those two, one
+    batch of 23.6 a step. The frames are still acquired and counted left out (`Filtered`), and numbered as before. Not
+    with the hardware average (its average sits on the play side), play-last, a frame header, the LA, or the mask and
+    zone unit; batches of up to four frames are read whole for their edge checks.
+  - **Once the settings stand, frames 0 and 1 of a batch of up to 128 frames are checked, not left out unseen** (on by
+    default since 2026-12-10, ADR 0118, `hw::plan::STEADY_MOST`; `acq.frame0 = steady`, the opt-in of #1120, checks them
+    in a batch of any size, `acq.frame0 = drop` in none, the way back). Above 128 frames the two are under 1.6 % of a
+    batch and a longer batch reads as with `drop` (1 ch 5 and 50 ns/div, 2 ch 1 us/div: some 265 frames a batch on the
+    DHO924S, where repeated sessions scattered +-10 % with nothing to gain). Once the batch before was read whole under
+    the same stamp and settings (the frame count aside), with no configuration and no stop of an armed range since, a
+    long batch is judged as a short one (`hw::plan::judged_as`): frames 0 and 1 get the edge checks below and are kept
+    where the edge is at the trigger point. The first batch after a change of settings, a new stamp (a RUN after a
+    STOP), a configuration (also of the same settings: the self-calibration, a recovery), a stop of an armed range (a
+    job of the generator or of a measurement between two batches, a failed prearm) or a failed read keeps the rule
+    above, and so does every batch whose trigger the check cannot judge (another trigger type, AC or LF reject
+    coupling), whose record is longer than the check decodes (100 k points read), SINGLE, the hardware average and the
+    mask or zone unit. `acq.read_lead` acts only with `acq.frame0 = drop`, as the frames a batch records are known only
+    after its fill. The fork yottabytesolutions/oos (release v0.2.2) keeps frames 0 and 1 this way by default once its
+    settings stand.
+    **Verified on the unit** (DHO924S, 2026-12-10, RAM builds, perf configuration, Display Auto, the generator's 100 kHz
+    square on CH1; records used a second, three windows of 11 s each). The default (a build of 632a7ede0; the heads
+    after it change documentation, tests and comments only) against `acq.frame0 = drop` on the same build: 1 ch 100
+    us/div 442-445 against 388-389 (the fork's release 451), 4 ch 10 us/div 756-759 against 701-708 (887), 1 ch 10
+    us/div 1,561-1,571 against 1,524-1,530 (1,582), 4 ch 1 us/div 4,519-4,531 against 4,453-4,550; records left out a
+    second 0 against 45 to 84 in these views, late pictures 0 to 0.5 % either way. Views whose batches are longer than
+    128 frames leave out frames 0 and 1 of every batch as before (some 110 a second at 1 ch 5 ns/div). Stray frames: 60
+    s of infinite persistence each at 4 ch 10 us/div and 1 ch 100 us/div with the checks (builds of #1120, e533350d9 and
+    ba27d483a, `acq.frame0 = steady`): no frame left out by the checks, no trace off the edges of the signal's grid; a
+    100 kHz square cannot show the step of 2026-11-19, though. That set-up (1 kpts, 10 us/div, Normal, infinite
+    persistence): (a) the 1 kHz square of 0 to 3.3 V with the edge at 1.65 V, the checks on every batch (ba27d483a,
+    armed ahead, as a record of 1 kpts is not compressed), 6 minutes, 351,047 records; (b) the 1 kHz square of 2 Vpp
+    around 0 V with the edge rising at 0 V as on 2026-11-16 and 11-19, the default with `acq.prearm = off`, so armed
+    after the read as the compressed views are (the build of 632a7ede0), 6 minutes, 350,109 records; (c) the control of
+    (b) with `acq.frame0 = keep` (frame 0 unchecked), 3 minutes, 176,646 records. In all three no frame was left out by
+    the checks and the screen at the start, the middle and the end showed one clean step at the trigger point, nothing
+    at -38 us or elsewhere. The step of 2026-11-19 did not reproduce on this build, not even with `keep`: so these runs
+    show no stray trace with the checks, but not that the checks would catch one. The risk stays the one frames 0 and 1
+    have (above and below): frame 0 joined with older memory, and a pre-trigger part of older memory in frame 1 behind
+    an edge at the trigger point, pass the edge check. With other signals, depths and models that is **not yet verified
+    on hardware**.
 - **Frame 1**, the first trigger after the arm, now and then holds a piece of older memory.
   - Without frame 0, every frame found off the trigger was frame 1: 27 of 330,000 frames (about 12,700 batches). With
     the trigger point 60 us to the right (pre 125 instead of 500), it was 61 of 350,000.
@@ -461,6 +670,55 @@ record through the compression. Verified on the unit 2026-11-13: CH1, 10 M point
 square; stopped at 100 ns/div, then 10 us/div, 1 ms/div (the whole record, -4..4 ms), 1 us/div and 1 us/div at a
 delay of 3 ms (the edge at 3 ms at every sample). Any arm overwrites the ring from frame `first` on, so the stored
 record is only good until the next RUN.
+
+### Retained slots and STOP confirmation
+
+Host policy, not yet verified on hardware: `hw::plan::Armed` owns the retained ring slot and the successor's
+programmed write range. An armed successor can write every slot in that range before disarm. Every disarm, including
+generator, DVM, levels and trim work, invalidates a retained slot in that range, regardless of DONE or the observed
+fill count. A retained slot outside the range remains eligible for reread. A cancelled first-trigger wait disarms
+before another hardware operation. Calibration invalidates the retained slot too.
+
+The existing status definition above identifies 0x4034 bit 13 as STOPPED. After the stop writes, OOS checks that bit
+for up to 30 ms on the acquisition clock. Failure is an unconfirmed stop; it cannot acknowledge the UI's final-frame
+request. After three failed attempts, OOS reports the failure once, discards every retained ring slot and retries
+through the full configuration path before any further acquisition work. Failed configurations keep this recovery
+pending. While held, recovery reapplies the last applied settings, leaving edits pending until RUN. Only a confirmed
+disarm or a successful recovery configuration clears the failure. These software policies are host-tested and not
+yet verified on hardware.
+
+The screen's STOP and the hardware's are kept apart (`board::policy::capture::Stop`). A STOP held by the screen is
+`observed` when a stop pulse went out (the STOP's own, or the one of a trigger wait the STOP cut) and STOPPED was
+seen, on the first poll or a retry; `unarmed` when nothing was armed, so no pulse went out and STOPPED was not polled;
+`unconfirmed` when a pulse went out and STOPPED was not seen within the poll's bound. An unconfirmed STOP is logged
+at its first failed poll (`STOP not confirmed: ...`), not only after the retries; a retry that sees STOPPED logs
+`STOP observed after a retry`. A recovery that reconfigures ends the retries and acknowledges the STOP, which stays
+`unconfirmed`, as STOPPED was never seen. Roll, scan and hardware segments are not tracked as armed, so a STOP there is
+`unarmed`; so is a STOP that comes while a RUN still waits for the stopped run (nothing was armed since). The state
+ends at the next RUN or SINGLE the thread takes, in every mode.
+`:TRIGger:STATus?` answers `STOP` in all three, as the stock firmware does for the screen's run state;
+`:SYSTem:STATe?` tells them apart (`acq stop running|observed|unarmed|unconfirmed`, [scpi.md](../scpi.md)). Host
+policy, not yet verified on hardware.
+
+While held, ordinary acquisition edits wait for RUN. DVM and level requests use the applied configuration before
+any stopped-view reread. With no applied configuration after calibration, the held loop configures once. Automatic
+ADC trim waits for RUN. These are software policies, covered by virtual-time tests.
+
+RUN publishes settings, stamp, drawing view and hold under one shared lock. A changed stamp cancels a batch wait
+even when settings are identical. Queue readers and background measurement keys reject older identities. Atomic
+publication keeps software Average workers out until the requested initial count is filled; a changed view starts
+that count over. Clear invalidates in-flight work immediately, including a final raw read already underway.
+
+`Ui::stop.raw` retains the accepted capture independently of stopped-view windows. RAW export and full-record
+measurements use it, and RUN restores it until a new eligible record arrives. A completed SINGLE gets a three-second
+diagnostic deadline for UI takeover without a deadline for an absent trigger. Its queued record stays available and
+it stays unarmed after the diagnostic. Every pass the screen holds ends the deadline, also one that only reads a view
+again, so a hold released under the same press reports nothing. `:SYSTem:STATe?` shows the takeover as
+`single takeover none|waiting|taken|missed`; a late hold keeps `missed`. A request that no longer shows the completed
+SINGLE (a RUN, a SINGLE, or an edit that publishes a new stamp while held, such as CLEAR) ends the takeover and its
+deadline, in every mode, so a STOP after `:SINGle;:RUN` is no takeover and a held edit leaves no `waiting` behind.
+The automatic ADC core trim writes offsets, so it waits while a completed SINGLE's record is the one shown, as it does
+in STOP, until the next RUN or SINGLE. These policies are host-tested, not yet verified on hardware.
 
 ## Memory depth beyond 50 M on the unit
 

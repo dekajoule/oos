@@ -20,6 +20,16 @@ use crate::gfx::Canvas;
 use crate::model::*;
 use crate::ui::Ui;
 
+/// The fourth field of `*IDN?` (ADR 0099): `oos-ui <version> build <build>` with the build of the running image
+/// (`oos_system::system::running_build`: the first word of `/etc/oos-build`, letters, digits and `-._`, read once), so
+/// the answer keeps four fields; `oos-ui <version>` without a build (a computer, a test).
+pub(super) fn idn_software(version: &str, build: Option<&str>) -> String {
+    match build {
+        Some(b) => format!("oos-ui {version} build {b}"),
+        None => format!("oos-ui {version}"),
+    }
+}
+
 impl Scpi {
     pub(super) fn exec_cmd(&mut self, ui: &mut Ui, cv: &Canvas, cmd: &str) -> Option<Vec<u8>> {
         if cmd.is_empty() {
@@ -55,6 +65,19 @@ impl Scpi {
         }
         if nodes.first().is_some_and(|n| kw(n, "TIMebase")) {
             return self.timebase_cmd(ui, &nodes, query, arg);
+        }
+        // OOS: :CHANnel<n>:CLIPping? answers whether the record reaches an end of the converter's range (query only)
+        if let [n0, n1] = nodes[..] {
+            let (k0, sfx) = suffix(n0);
+            if kw(k0, "CHANnel") && kw(n1, "CLIPping") {
+                if let Some(c) = sfx.and_then(|n| n.checked_sub(1)).filter(|&c| c < NCH) {
+                    if !query {
+                        self.push_err(format!("-113,\"Undefined header\" {}", cmd));
+                        return None;
+                    }
+                    return t(if ui.channel_clipping(c) { "1" } else { "0" });
+                }
+            }
         }
         // a value `model_cmd` refused queued its error and set nothing, so nothing is marked changed
         let errors = self.error_serial;
@@ -132,10 +155,10 @@ impl Scpi {
             "*IDN" => {
                 let p = oos_hal::model::platform();
                 return Some(t(&format!(
-                    "OOS,{},{},oos-ui {}",
+                    "OOS,{},{},{}",
                     p.caps.name,
                     p.serial.as_deref().unwrap_or("0"),
-                    env!("CARGO_PKG_VERSION")
+                    idn_software(env!("CARGO_PKG_VERSION"), oos_system::system::running_build())
                 )));
             }
             "*OPC" if !query => {
@@ -660,9 +683,13 @@ impl Scpi {
             if kw(nodes[1], "DATA") && query {
                 return Some(t(&ui.bode_text()));
             }
-            // the mode of the settings table (settings/bode.rs)
+            // the rows of the settings table (settings/bode.rs); a new mode clears the points of the last sweep, as
+            // its menu row does
             if let Some(row) = crate::settings::command(&crate::settings::bode::SLICES, &nodes[1..]) {
-                return Some(self.setting_cmd(ui, row, query, arg));
+                let mode = ui.m.bode_mode;
+                let answer = self.setting_cmd(ui, row, query, arg);
+                ui.bode_mode_changed_from(mode);
+                return Some(answer);
             }
             if kw(nodes[1], "GENerator") {
                 // "usb": the generator on the USB-A port; anything else is its LAN address (kept while on USB)

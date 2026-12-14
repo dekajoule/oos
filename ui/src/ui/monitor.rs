@@ -72,7 +72,7 @@ impl Ui {
         if m.view == self.m.view && m.pane == self.m.pane {
             return;
         }
-        self.with_monitor_view(|u| u.analyzer_update());
+        self.with_monitor_view(|u| u.analyzer_update_view(analysis::AnalyzerView::Monitor));
     }
 
     // ------------------------------------------------------------------------------------------------ the menu item

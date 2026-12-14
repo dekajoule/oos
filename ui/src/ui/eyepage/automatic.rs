@@ -48,9 +48,9 @@ struct Job {
     context: Key,
     captures: Vec<CaptureTag>,
     source_name: String,
-    data: WaveSamp,
-    clock: Option<WaveSamp>,
-    rail: Option<WaveSamp>,
+    data: EyeWave<EyeSamples<'static>>,
+    clock: Option<EyeWave<EyeSamples<'static>>>,
+    rail: Option<EyeWave<EyeSamples<'static>>>,
     requested_rate: Option<f64>,
     settings: FactSettings,
 }
@@ -84,7 +84,8 @@ impl Job {
 pub(in crate::ui) struct State {
     pub enabled: bool,
     pub summary: Option<Summary>,
-    wanted: Option<Key>,
+    // The single worker slot stays busy until polled, even after its job is invalidated.
+    pending_valid: bool,
     applied: Option<Key>,
     applied_context: Option<Key>,
     completed_captures: Vec<CaptureTag>,
@@ -97,13 +98,19 @@ pub(in crate::ui) struct State {
 
 impl State {
     pub fn invalidate(&mut self) {
-        self.wanted = None;
+        self.pending_valid = false;
         self.applied = None;
         self.applied_context = None;
         self.completed_captures.clear();
         self.updating = false;
         self.summary = None;
         self.failed = false;
+    }
+
+    /// A required input is missing: work in flight is discarded, the displayed result stays.
+    pub(super) fn input_gap(&mut self) {
+        self.pending_valid = false;
+        self.updating = false;
     }
 
     pub(in crate::ui) fn snapshot_caption(&self) -> Option<String> {
@@ -145,7 +152,7 @@ fn show_quality(page: &mut Page, summary: &Summary) {
     }
 }
 
-fn compute(mut job: Job) -> Result<Computed, String> {
+fn compute(job: Job) -> Result<Computed, String> {
     #[cfg(test)]
     let profile_start = std::time::Instant::now();
     macro_rules! checkpoint {
@@ -156,15 +163,15 @@ fn compute(mut job: Job) -> Result<Computed, String> {
             }
         }};
     }
-    checkpoint!(format!("start points={} raster={}x{}", job.data.v.len(), DENSITY_WIDTH, DENSITY_HEIGHT));
+    checkpoint!(format!("start points={} raster={}x{}", job.data.v.as_ref().len(), DENSITY_WIDTH, DENSITY_HEIGHT));
     let (dt, t0, n) = if let Some(clock) = &job.clock {
         eye_common_grid(&job.data, clock).ok_or("Eye data and clock have no overlapping sample interval")?
     } else {
-        (job.data.dt, job.data.t0, job.data.v.len())
+        (job.data.dt, job.data.t0, job.data.v.as_ref().len())
     };
-    let data = eye_on_grid(job.data, t0, dt, n);
-    let clock_wave = job.clock.take().map(|clock| eye_on_grid(clock, t0, dt, n));
-    let rail_wave = job.rail.take().map(|rail| eye_on_grid(rail, t0, dt, n));
+    let data = eye_on_grid(job.data.view(), t0, dt, n);
+    let clock_wave = job.clock.as_ref().map(|clock| eye_on_grid(clock.view(), t0, dt, n));
+    let rail_wave = job.rail.as_ref().map(|rail| eye_on_grid(rail.view(), t0, dt, n));
     checkpoint!("aligned");
     let recovery_wave = clock_wave.as_deref().unwrap_or(&data);
     let (summary, clock) = infer(recovery_wave, dt, job.requested_rate, clock_wave.is_some())?;
@@ -236,8 +243,8 @@ fn compute(mut job: Job) -> Result<Computed, String> {
         &mut page,
         job.settings,
         FactInput { clk: &clock, tie: &tie, trend: &trend, j: &jitter, meas: &meas, wave: &data, dt, means: &means },
-        rail_wave.as_ref().map(|wave| (wave.as_slice(), dt)),
-        clock_wave.as_ref().map(|wave| (data.as_slice(), wave.as_slice(), dt)),
+        rail_wave.as_ref().map(|wave| (wave.as_ref(), dt)),
+        clock_wave.as_ref().map(|wave| (data.as_ref(), wave.as_ref(), dt)),
     );
     page.measured.extend(measured);
     page.model.extend(model);
@@ -255,7 +262,7 @@ impl Ui {
     fn auto_eye_identity(&self, id: WaveId, out: &mut Vec<u64>, snapshot: bool) -> bool {
         match id {
             WaveId::Ref(i) => {
-                let Some(r) = self.refs.get(i).and_then(Option::as_ref) else { return false };
+                let Some(r) = self.eye_reference(i) else { return false };
                 let sim = self.session_is_sim && i == self.m.sim_slot;
                 out.extend([
                     1,
@@ -346,6 +353,7 @@ impl Ui {
         if !self.auto_eye_identity(self.m.eye_src, &mut key, snapshot) {
             return None;
         }
+        // A selected rail is optional for timing but part of the automatic/background analysis identity.
         for companion in [self.m.eye_b, self.m.eye_rail] {
             key.push(companion.is_some() as u64);
             if let Some(id) = companion {
@@ -368,11 +376,14 @@ impl Ui {
     }
 
     pub(super) fn auto_eye_large(&self) -> bool {
+        self.eye_large_record(self.last[0].as_ref())
+    }
+
+    pub(super) fn eye_large_record(&self, rec: Option<&Record>) -> bool {
         self.auto_eye_inputs().any(|id| match id {
             WaveId::Ref(i) => self.refs.get(i).and_then(Option::as_ref).is_some_and(|r| r.v.len() > BACKGROUND_POINTS),
-            WaveId::Ch(c) => self.last[0]
-                .as_ref()
-                .and_then(|rec| self.eye_channel_samples(rec, c))
+            WaveId::Ch(c) => rec
+                .and_then(|rec| self.eye_retained_channel_samples(rec, c))
                 .is_some_and(|(values, _, _)| values.len() > BACKGROUND_POINTS),
         })
     }
@@ -423,12 +434,24 @@ impl Ui {
     }
 
     pub(in crate::ui) fn eye_auto_poll(&mut self) {
+        // Observe a stopped channel gap even when no record is delivered.
+        if self.eye_open() && self.azr.eye_auto.pending_valid {
+            if let Some(missing) = self.eye_current_missing() {
+                self.azr.page.missing = Some(self.eye_missing_notice(missing));
+                self.azr.eye_auto.input_gap();
+            }
+        }
+        self.eye_auto_complete();
+    }
+
+    fn eye_auto_complete(&mut self) {
         let finished = self.azr.eye_auto.worker.as_mut().and_then(|worker| worker.poll().ok());
         let Some(finished) = finished else { return };
+        let pending_valid = std::mem::take(&mut self.azr.eye_auto.pending_valid);
         if !self.eye_open() || (!self.azr.eye_auto.enabled && !self.auto_eye_large()) {
             return;
         }
-        if self.auto_eye_context_key().as_ref() != Some(&finished.context) {
+        if !pending_valid || self.auto_eye_context_key().as_ref() != Some(&finished.context) {
             #[cfg(test)]
             if std::env::var_os("OOS_EYE_PROFILE").is_some() {
                 eprintln!(
@@ -440,7 +463,10 @@ impl Ui {
             }
             // Keep only metadata while old work finishes, then submit the latest
             // source/settings without requiring another click or acquisition.
-            self.analyzer_update();
+            // Do not let the generic analyser update switch away from a missing channel.
+            if self.eye_current_missing().is_none() {
+                self.analyzer_update();
+            }
             return;
         }
         let newer_capture = self.auto_eye_key().as_ref() != Some(&finished.key);
@@ -469,11 +495,11 @@ impl Ui {
 
     /// Returns true when the async path or an explicit failure owns this update.
     pub(in crate::ui) fn eye_auto_update(&mut self, rec: &Record) -> bool {
-        let large = self.auto_eye_large();
+        let large = self.eye_large_record(Some(rec));
         if !self.azr.eye_auto.enabled && !large {
             return false;
         }
-        self.eye_auto_poll();
+        self.eye_auto_complete();
         let Some(key) = self.auto_eye_key() else {
             self.auto_eye_failure("No samples on the selected source; choose a loaded or active source".into());
             return true;
@@ -489,7 +515,6 @@ impl Ui {
             // panning or repainting request analysis of those same samples.
             return large || matches!(self.m.eye_src, WaveId::Ch(_)) || self.azr.eye_auto.failed;
         }
-        self.azr.eye_auto.wanted = Some(key.clone());
         // the rate set or found, unless it is of a faster record (`eye_rate_of_record`); a found rate is found again
         let requested = |ui: &mut Self, dt: f64| {
             let rate = ui.eye_rate_of_record(dt)?;
@@ -504,10 +529,10 @@ impl Ui {
                 self.auto_eye_waiting(&context, &captures);
                 return true;
             }
-            let Some(data) = self.eye_samples(rec, self.m.eye_src) else { return true };
+            let Some(data) = self.eye_snapshot(rec, self.m.eye_src) else { return true };
             let Some(requested) = requested(self, data.dt) else { return true };
-            let clock = self.m.eye_b.and_then(|id| self.eye_samples(rec, id));
-            let rail = self.m.eye_rail.and_then(|id| self.eye_samples(rec, id));
+            let clock = self.m.eye_b.and_then(|id| self.eye_snapshot(rec, id));
+            let rail = self.m.eye_rail.and_then(|id| self.eye_snapshot(rec, id));
             let job = Job {
                 key,
                 context: context.clone(),
@@ -520,6 +545,7 @@ impl Ui {
                 settings: FactSettings::from(&self.m),
             };
             if self.azr.eye_auto.worker.as_mut().is_some_and(|worker| worker.submit(job).is_ok()) {
+                self.azr.eye_auto.pending_valid = true;
                 self.azr.eye_auto.submitted += 1;
             }
             self.auto_eye_waiting(&context, &captures);
@@ -527,7 +553,7 @@ impl Ui {
         }
         let Some(wave) = self.eye_samples(rec, self.m.eye_b.unwrap_or(self.m.eye_src)) else { return true };
         let Some(requested) = requested(self, wave.dt) else { return true };
-        match infer(&wave.v, wave.dt, requested, self.m.eye_b.is_some()) {
+        match infer(wave.v.as_ref(), wave.dt, requested, self.m.eye_b.is_some()) {
             Ok((mut summary, _)) => {
                 if self.m.eye_from_record {
                     // Noise changes the fitted mean slightly between captures;
@@ -593,6 +619,152 @@ mod performance_and_timing_tests {
     }
 
     #[test]
+    fn missing_required_inputs_keep_the_result_in_each_analysis_path() {
+        let (mut ui, requests, results) = controlled(1);
+        ui.eye_make();
+        results.send(requests.try_recv().unwrap().finish()).unwrap();
+        ui.eye_auto_poll();
+        let period = ui.azr.eye_res.as_ref().unwrap().2;
+        let published_status = ui.azr.page.status.clone();
+        assert!(ui.azr.page.missing.is_none());
+        let blank = Ui::blank_record();
+
+        for (background, automatic) in [(false, false), (false, true), (true, false)] {
+            let source = if background { 0 } else { 1 };
+            for (id, role) in [(WaveId::Ref(2), "source"), (WaveId::Ref(3), "clock")] {
+                ui.azr.eye_auto.enabled = automatic;
+                ui.m.eye_src = if role == "source" { id } else { WaveId::Ref(source) };
+                ui.m.eye_b = Some(if role == "clock" { id } else { WaveId::Ref(source) });
+                ui.eye_update(&blank);
+                assert_eq!(ui.azr.page.missing, Some([missing_wave(id), format!("Switch the {role} on")]));
+                assert_eq!(ui.azr.page.status, published_status);
+                assert!(!ui.azr.page.readings.is_empty());
+                assert!(ui.eye_readings().is_empty());
+                assert!(ui.azr.eye.is_some());
+                assert_eq!(ui.azr.eye_res.as_ref().unwrap().2, period);
+                assert!(ui.azr.eye_auto.summary.is_some());
+                assert!(requests.try_recv().is_err());
+            }
+        }
+        ui.m.eye_src = WaveId::Ref(0);
+        ui.m.eye_b = None;
+        ui.eye_update(&blank);
+        assert_eq!(ui.azr.page.status, published_status);
+        assert!(ui.azr.page.missing.is_none());
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn stopped_eye_rail_availability_matches_analysis_path() {
+        use crate::ui::testkit::q;
+
+        for (automatic, large) in [(true, false), (false, true), (false, false)] {
+            let (mut ui, requests, results) = controlled(1);
+            let samples = ui.refs[0].as_ref().unwrap().v[..20_000].to_vec();
+            ui.refs[0] = Some(reference(samples, 1e-12, 0.0));
+            ui.m.run = RunState::Stop;
+            ui.m.view = AView::Eye;
+            ui.m.eye_rail = Some(WaveId::Ch(1));
+            ui.m.ch[1].on = true;
+            ui.m.eye_from_record = true;
+            ui.azr.eye_auto.enabled = automatic;
+            let mut rec = Ui::blank_record();
+            rec.dt = 1e-12;
+            rec.ch[1] = vec![1.0; if large { BACKGROUND_POINTS + 1 } else { 20_000 }];
+            ui.last[0] = Some(rec.clone());
+            ui.relayout();
+            ui.eye_update(&rec);
+            if large {
+                results.send(requests.try_recv().unwrap().finish()).unwrap();
+                ui.eye_auto_poll();
+            }
+            let mut scpi = crate::scpi::Scpi::open(0);
+            let cv = Canvas::new(PANEL_W, PANEL_H);
+            let before = q(&mut scpi, &mut ui, &cv, ":EYE:ITEM? UI");
+            assert_ne!(before, "9.9E37");
+            let records = ui.azr.page.records;
+            let status = ui.azr.page.status.clone();
+            ui.m.ch[1].on = false;
+            let required = automatic || large;
+            assert_eq!(ui.eye_current_missing(), required.then_some((WaveId::Ch(1), "rail")));
+            let expected = if required { "9.9E37" } else { &before };
+            assert_eq!(q(&mut scpi, &mut ui, &cv, ":EYE:ITEM? UI"), expected);
+            assert_eq!(ui.azr.page.records, records);
+            assert_eq!(ui.azr.page.status, status);
+            assert!(!ui.azr.page.readings.is_empty());
+            assert!(ui.azr.eye.is_some());
+            ui.m.ch[1].on = true;
+            assert!(ui.eye_current_missing().is_none());
+            assert_eq!(q(&mut scpi, &mut ui, &cv, ":EYE:ITEM? UI"), before);
+        }
+    }
+
+    #[test]
+    fn a_page_reset_during_an_input_gap_drops_the_notice_with_the_result() {
+        let (mut ui, requests, results) = controlled(1);
+        ui.eye_make();
+        results.send(requests.try_recv().unwrap().finish()).unwrap();
+        ui.eye_auto_poll();
+        let blank = Ui::blank_record();
+        ui.m.eye_b = Some(WaveId::Ref(3));
+        ui.eye_update(&blank);
+        assert!(ui.azr.page.missing.is_some());
+        ui.azr.page = Page::default();
+        ui.m.eye_b = None;
+        ui.eye_update(&blank);
+        assert!(ui.azr.page.missing.is_none());
+        assert!(!ui.azr.page.status[0].contains("Auto NRZ"), "{:?}", ui.azr.page.status);
+    }
+
+    #[test]
+    fn an_enabled_channel_without_samples_is_not_reported_off() {
+        let (mut ui, requests, _results) = controlled(1);
+        ui.last[0] = None;
+        ui.m.ch[0].on = true;
+        ui.m.eye_src = WaveId::Ch(0);
+        for automatic in [false, true] {
+            ui.azr.eye_auto.enabled = automatic;
+            ui.eye_update(&Ui::blank_record());
+            assert_eq!(
+                ui.azr.page.missing,
+                Some(["CH1 has no samples".into(), "Wait for a record on the source".into()])
+            );
+            assert!(requests.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn invalidation_rejects_pending_work_even_with_the_same_reference_identity() {
+        let (mut ui, requests, results) = controlled(1);
+        ui.eye_make();
+        let old = requests.try_recv().unwrap();
+        let context = ui.auto_eye_context_key();
+        let saved = ui.refs[0].take();
+        ui.eye_update(&Ui::blank_record());
+        ui.refs[0] = saved;
+        assert_eq!(ui.auto_eye_context_key(), context);
+        ui.eye_update(&Ui::blank_record());
+        results.send(old.finish()).unwrap();
+        ui.eye_auto_poll();
+        assert_eq!(ui.azr.eye_auto.applied_results, 0);
+        assert!(ui.azr.eye_res.is_none());
+
+        // Replacing a reference explicitly discards its result and any pending work.
+        let old = requests.try_recv().unwrap();
+        let replacement = ui.refs[0].as_ref().unwrap().v.to_vec();
+        ui.refs[0] = Some(reference(replacement, 1e-12, 0.0));
+        ui.invalidate_reference_eye();
+        results.send(old.finish()).unwrap();
+        ui.eye_auto_poll();
+        assert_eq!(ui.azr.eye_auto.applied_results, 0);
+        assert!(ui.azr.eye_res.is_none());
+        results.send(requests.try_recv().unwrap().finish()).unwrap();
+        ui.eye_auto_poll();
+        assert_eq!(ui.azr.eye_auto.applied_results, 1);
+        assert!(ui.azr.eye_res.is_some());
+    }
+
+    #[test]
     fn unrelated_sim_revisions_do_not_stale_a_pending_immutable_reference_eye() {
         let (mut ui, requests, results) = controlled(1);
         ui.eye_make();
@@ -622,8 +794,10 @@ mod performance_and_timing_tests {
         assert!(ui.auto_eye_large());
         ui.eye_make();
         let job = requests.try_recv().unwrap();
-        assert_eq!(job.data.v.len(), 300_000, "the full accepted record enters the worker");
-        let snapshot_sample = job.data.v[0];
+        assert_eq!(job.data.v.as_ref().len(), 300_000, "the full accepted record enters the worker");
+        let EyeSamples::Reference(owner) = &job.data.v else { panic!("expected reference owner") };
+        assert!(Arc::ptr_eq(owner, &ui.refs[0].as_ref().unwrap().v));
+        let snapshot_sample = job.data.v.as_ref()[0];
         for revision in 2..40 {
             ui.replay.sim_revision = revision;
             std::sync::Arc::make_mut(&mut ui.refs[0].as_mut().unwrap().v)[0] =
@@ -633,7 +807,11 @@ mod performance_and_timing_tests {
             assert!(ui.azr.eye_auto.summary.is_none(), "no synchronous full-record infer/fold ran on the UI path");
             assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
-        assert_eq!(job.data.v[0], snapshot_sample, "fresh captures cannot mutate the accepted worker snapshot");
+        assert_eq!(
+            job.data.v.as_ref()[0],
+            snapshot_sample,
+            "fresh captures cannot mutate the accepted worker snapshot"
+        );
         results.send(job.finish()).unwrap();
         ui.eye_auto_poll();
         assert_eq!(
@@ -741,7 +919,7 @@ mod performance_and_timing_tests {
             seq: 17,
             dt: 5e-12,
             pre: NATIVE_POINTS / 2,
-            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            ch: [values, vec![0.25; NATIVE_POINTS], Vec::new(), Vec::new()],
             ..Default::default()
         });
         let origin = -2.5e-6;
@@ -761,6 +939,7 @@ mod performance_and_timing_tests {
             }),
             pairs: false,
             peak: false,
+            point_sampled: false,
             input: Default::default(),
         };
         ui.last[0] = Some(record);
@@ -769,13 +948,21 @@ mod performance_and_timing_tests {
         ui.select_workspace_source(WaveId::Ch(0));
         ui.m.eye_src = WaveId::Ch(0);
         let sampled = ui.eye_samples(ui.last[0].as_ref().unwrap(), WaveId::Ch(0)).unwrap();
-        assert_eq!((sampled.v.len(), sampled.dt), (NATIVE_POINTS, 5e-12));
+        assert_eq!((sampled.v.as_ref().len(), sampled.dt), (NATIVE_POINTS, 5e-12));
         assert!((sampled.t0 - (origin - 2e-12)).abs() < 1e-21);
+        assert_eq!(sampled.v.as_ref().as_ptr(), frame.ch[0].as_ptr());
+        let sampled_t0 = sampled.t0;
         let (worker, requests, results) = Worker::manual();
         ui.azr.eye_auto.worker = Some(worker);
         ui.eye_make();
         let job = requests.try_recv().unwrap();
-        assert_eq!((job.data.v.len(), job.data.dt), (NATIVE_POINTS, 5e-12));
+        assert_eq!((job.data.v.as_ref().len(), job.data.dt), (NATIVE_POINTS, 5e-12));
+        let EyeSamples::Native { frame: owner, channel } = &job.data.v else { panic!("expected native owner") };
+        assert!(Arc::ptr_eq(owner, &frame));
+        assert_eq!(*channel, 0);
+        assert_eq!(owner.ch[1].len(), NATIVE_POINTS, "the owner also retains unselected channels");
+        assert_eq!(job.data.v.as_ref(), frame.ch[0]);
+        assert_eq!(job.data.t0, sampled_t0);
         let key = ui.auto_eye_key();
         for pan in 0..20 {
             let screen = ui.last[0].as_mut().unwrap();
@@ -791,6 +978,10 @@ mod performance_and_timing_tests {
             assert_eq!(ui.azr.eye_auto.submitted, 1);
             assert!(matches!(requests.try_recv(), Err(mpsc::TryRecvError::Empty)));
         }
+        let screen = ui.last[0].as_mut().unwrap();
+        let latest = Arc::make_mut(&mut screen.raw.as_mut().unwrap().frame);
+        latest.ch[0][0] = -0.75;
+        assert_eq!(job.data.v.as_ref()[0], -1.0, "replacing the native frame leaves the job immutable");
         ui.m.ch[0].bw = BW_20M;
         ui.step(0.01);
         results.send(job.finish()).unwrap();
@@ -798,6 +989,7 @@ mod performance_and_timing_tests {
         assert_eq!(ui.azr.eye_auto.applied_results, 0, "changed CH conditioning rejects the older native job");
         let current = requests.try_recv().unwrap();
         assert_eq!(ui.azr.eye_auto.submitted, 2);
+        assert_eq!(current.data.v.as_ref()[0], -0.75);
         results.send(current.finish()).unwrap();
         ui.eye_auto_poll();
         assert_eq!(ui.azr.page.edges, expected_edges as u64);
@@ -809,6 +1001,8 @@ mod performance_and_timing_tests {
         ui.eye_update(&record);
         assert!(ui.azr.eye_res.is_none() && ui.azr.page.status[1].contains("HiRes"));
         assert!(ui.eye_samples(&record, WaveId::Ch(0)).is_none());
+        // the plot notice names the acquisition as the cause, not a missing record
+        assert_eq!(ui.eye_missing_notice(ui.eye_current_missing().unwrap()), ui.azr.page.status);
         ui.m.acq = AcqMode::Normal;
         let mut envelope = record;
         std::sync::Arc::make_mut(&mut envelope.raw.as_mut().unwrap().frame).envelope = true;
@@ -940,6 +1134,78 @@ mod performance_and_timing_tests {
     }
 
     #[test]
+    fn large_job_preserves_processed_data_and_independently_timed_companions() {
+        let (mut ui, requests, _) = controlled(1);
+        let mut rec = Ui::blank_record();
+        rec.dt = 2e-12;
+        rec.t0 = -20e-12;
+        rec.ch[0] = (0..150_100).map(|i| (i % 5) as f32).collect();
+        ui.last[0] = Some(rec.clone());
+        ui.m.ch[0].on = true;
+        ui.m.deskew_ch[0] = 3e-12;
+        ui.m.view = AView::Eye;
+        ui.m.eye_src = WaveId::Ch(0);
+        ui.m.eye_b = Some(WaveId::Ref(0));
+        ui.m.eye_rail = Some(WaveId::Ref(2));
+        ui.m.deskew_ref[0] = 2e-12;
+        ui.m.deskew_ref[2] = 5e-12;
+        ui.refs[2] = Some(reference(vec![0.1, 0.2, f32::NAN, 0.3], 3e-12, 4e-12));
+        ui.eye_update(&rec);
+        let job = requests.try_recv().expect("the long clock sends all inputs to the worker");
+        let EyeSamples::Processed(values) = &job.data.v else { panic!("expected owned processed samples") };
+        assert_eq!(values, &rec.ch[0]);
+        assert_ne!(values.as_ptr(), rec.ch[0].as_ptr());
+        let clock = job.clock.as_ref().unwrap();
+        let rail = job.rail.as_ref().unwrap();
+        for (wave, slot) in [(clock, 0), (rail, 2)] {
+            let EyeSamples::Reference(owner) = &wave.v else { panic!("expected reference owner") };
+            assert!(Arc::ptr_eq(owner, &ui.refs[slot].as_ref().unwrap().v));
+        }
+        let source = ui.eye_samples(&rec, ui.m.eye_src).unwrap();
+        let clock_input = ui.eye_samples(&rec, ui.m.eye_b.unwrap()).unwrap();
+        let (data, old_clock, dt, t0) = Ui::eye_pair(&source, &clock_input).unwrap();
+        let n = data.len();
+        assert_eq!(eye_common_grid(&job.data, clock), Some((dt, t0, n)));
+        assert_eq!(eye_on_grid(job.data.view(), t0, dt, n).as_ref(), data.as_ref());
+        let aligned_clock = eye_on_grid(clock.view(), t0, dt, n);
+        assert_eq!(aligned_clock.as_ref(), old_clock.as_ref());
+        assert_eq!(old_clock.as_ptr(), ui.refs[0].as_ref().unwrap().v.as_ptr());
+        assert_eq!(aligned_clock.as_ptr(), clock.v.as_ref().as_ptr(), "a matching grid borrows the clock");
+        let old_rail = ui.eye_samples(&rec, ui.m.eye_rail.unwrap()).unwrap();
+        let old_rail = eye_on_grid(old_rail.view(), t0, dt, n);
+        let aligned_rail = eye_on_grid(rail.view(), t0, dt, n);
+        assert!(aligned_rail.iter().any(|v| v.is_finite()) && aligned_rail[n - 1].is_nan());
+        assert!(aligned_rail.iter().zip(old_rail.iter()).all(|(a, b)| a.to_bits() == b.to_bits()));
+    }
+
+    #[test]
+    fn synchronous_eye_borrows_reference_and_processed_inputs() {
+        let (mut ui, requests, _) = controlled(1);
+        let mut rec = Ui::blank_record();
+        rec.dt = 1e-12;
+        rec.ch[0] = (0..4000).map(|i| if i / 50 % 2 == 0 { -1.0 } else { 1.0 }).collect();
+        ui.refs[0] = Some(reference(rec.ch[0].clone(), rec.dt, rec.t0));
+        ui.m.ch[0].on = true;
+        ui.m.view = AView::Eye;
+        ui.m.eye_src = WaveId::Ref(0);
+        ui.m.eye_b = Some(WaveId::Ch(0));
+        ui.last[0] = Some(rec.clone());
+        let source = ui.eye_samples(&rec, WaveId::Ref(0)).unwrap();
+        let clock = ui.eye_samples(&rec, WaveId::Ch(0)).unwrap();
+        let (data, clock, _, _) = Ui::eye_pair(&source, &clock).unwrap();
+        assert_eq!(data.as_ptr(), ui.refs[0].as_ref().unwrap().v.as_ptr());
+        assert_eq!(clock.as_ptr(), rec.ch[0].as_ptr());
+        assert_eq!(data.as_ref(), clock.as_ref());
+        ui.azr.eye_auto.enabled = true;
+        ui.m.eye_from_record = true;
+        ui.eye_update(&rec);
+        assert!(ui.azr.eye_auto.summary.is_some());
+        assert!(ui.azr.eye_res.is_some());
+        assert!(requests.try_recv().is_err());
+        assert_eq!(ui.azr.eye_auto.submitted, 0);
+    }
+
+    #[test]
     fn companion_clock_and_rail_deskew_change_identity_and_align_only_the_physical_overlap() {
         let mut ui = crate::ui::testkit::demo_ui();
         ui.refs[0] = Some(reference((0..50).map(|v| v as f32).collect(), 1e-9, 10e-9));
@@ -955,17 +1221,20 @@ mod performance_and_timing_tests {
         ui.m.deskew_ref[2] = 5e-9;
         assert_ne!(ui.auto_eye_key(), clock_changed);
         let blank = Ui::blank_record();
-        let (data, clock, dt, t0) = ui.eye_pair(&blank, WaveId::Ref(0), WaveId::Ref(1)).unwrap();
+        let source = ui.eye_samples(&blank, WaveId::Ref(0)).unwrap();
+        let clock_input = ui.eye_samples(&blank, WaveId::Ref(1)).unwrap();
+        let (data, clock, dt, t0) = Ui::eye_pair(&source, &clock_input).unwrap();
         assert!((t0 - 11e-9).abs() < 1e-22 && (dt - 1e-9).abs() < 1e-22);
         assert_eq!(data.len(), 49);
         assert_eq!(clock.len(), 49);
         assert!((data[0] - 1.0).abs() < 1e-5 && (clock[0] - 100.0).abs() < 1e-5);
         assert!((data[48] - 49.0).abs() < 1e-5 && (clock[48] - 124.0).abs() < 1e-5);
         let rail = ui.eye_samples(&blank, WaveId::Ref(2)).unwrap();
-        let aligned = eye_on_grid(rail, t0, dt, data.len());
+        let aligned = eye_on_grid(rail.view(), t0, dt, data.len());
+        assert!(matches!(aligned, Cow::Owned(_)));
         assert!((aligned[0] - 6.0).abs() < 1e-5 && aligned[48].is_nan());
         assert_eq!(ui.refs[1].as_ref().unwrap().t0, 14e-9, "native metadata is immutable");
         ui.m.deskew_ref[1] = 1000e-9;
-        assert!(ui.eye_pair(&blank, WaveId::Ref(0), WaveId::Ref(1)).is_none());
+        assert!(Ui::eye_pair(&source, &ui.eye_samples(&blank, WaveId::Ref(1)).unwrap()).is_none());
     }
 }

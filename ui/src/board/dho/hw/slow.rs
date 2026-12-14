@@ -77,7 +77,7 @@ impl SlowRun {
         }
         let hold = g.hold;
         if !hold {
-            g.queue.clear();
+            g.discard_queue(crate::board::pipe::Cause::ObsoleteView, crate::board::pipe::counters());
         }
         if hold {
             g.final_ack = g.final_req;
@@ -98,8 +98,11 @@ impl SlowRun {
             return;
         }
         *n += 1;
+        // each published picture is an acquisition; one it replaces before the screen took it is left out unseen
+        let c = crate::board::pipe::counters();
+        crate::board::pipe::Counters::add(&c.acquired, 1);
         if f.roll || g.queue.back().is_none_or(|b| b.partial) {
-            g.queue.clear();
+            g.discard_queue(crate::board::pipe::Cause::NotTaken, c);
         }
         g.queue.push_back(f.clone());
         g.frame = f;
@@ -313,6 +316,10 @@ impl SlowRun {
                 dt: la_dt,
             });
             Frame {
+                reread: false,
+                origin: None,
+                drawn: false,
+                full_rate: false,
                 seq: n,
                 dt,
                 pre: 0,
@@ -323,6 +330,7 @@ impl SlowRun {
                 partial: !done,
                 acq: (0.0, 0),
                 stamp,
+                captured: None,
                 la,
                 fixed_ti: None,
                 hw_avg: false,
@@ -340,6 +348,10 @@ impl SlowRun {
                 dt: la_dt,
             });
             Frame {
+                reread: false,
+                origin: None,
+                drawn: false,
+                full_rate: false,
                 seq: n,
                 dt,
                 pre,
@@ -350,6 +362,7 @@ impl SlowRun {
                 partial: len < keep,
                 acq: (0.0, 0),
                 stamp,
+                captured: None,
                 la,
                 fixed_ti: None,
                 hw_avg: false,
@@ -382,5 +395,24 @@ pub(super) fn scan_gap(pic: &mut [Vec<f32>; NCH], at: usize, gap: usize) {
         for i in 0..gap.min(w) {
             v[(at + i) % w] = f32::NAN;
         }
+    }
+}
+
+#[cfg(test)]
+mod mark_tests {
+    use super::*;
+
+    // Break it catches (draw-pipeline plan, step 2a): a roll or scan picture that says the deposit workers drew it in
+    // a batch, or that carries the number of a record read again.
+    #[test]
+    fn roll_and_scan_pictures_are_neither_drawn_nor_read_again() {
+        let s = super::super::settings::settings(&crate::model::Model::default(), false);
+        let run = SlowRun::new(0);
+        for scan in [None, Some(false), Some(true)] {
+            let f = run.frame(&s, scan, false, (1e-3, 1e-3, 100), 7, 1);
+            assert_eq!((f.roll || f.scan, f.drawn, f.reread, f.origin), (true, false, false, None), "{:?}", scan);
+        }
+        let f = Frame::default();
+        assert_eq!((f.drawn, f.origin), (false, None));
     }
 }

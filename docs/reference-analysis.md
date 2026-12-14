@@ -163,13 +163,21 @@ Choose Auto Eye/Jitter in the analysis menu/settings. The action
 uses the selected source, clears stale companion/notch settings, estimates NRZ
 rate/threshold/hysteresis, opens the full Eye page with optional Side/Under panes, TIE trend, histogram,
 spectrum and bathtub plots, and closes setup. Long immutable records run in a
-background worker. Small accepted live/SIM captures accumulate. Large captures
-use completed native-record snapshots: the last result remains visible while the
+background worker. Each job shares the selected immutable references and the
+native frame, including any unselected channels in that frame. A processed
+channel without a native frame still needs its own sample copy. At most one
+job retains these inputs. The worker borrows samples already on the analysis
+grid and aligns other inputs there. Small accepted live/SIM captures accumulate.
+Large captures use completed native-record snapshots: the last result remains visible while the
 next snapshot is being analyzed, and the page labels that capture explicitly.
-Source or analysis-setting changes reject obsolete work. Moving the pane or
-panning a stopped record does not manufacture new captures or repeat the full
-analysis. Drawing uses a bounded raster while timing recovery retains native
-samples and edges.
+Source or analysis-setting changes reject obsolete work. In manual and automatic analysis, a missing source or clock
+is named on the page. The last plot and figures stay visible, marked Held; current remote Eye readings are unavailable
+(`9.9E37`). Work in flight across the gap is discarded, so a late completion cannot replace what is shown. A clear,
+a source step or a new reference during the gap drops the retained result and the notice together. A selected rail is
+part of the analysis identity for automatic analysis and large records (analysed in the background, even in manual
+mode). Its absence invalidates those results. Only small manual analysis can proceed without rail measurements.
+Moving the pane or panning a stopped record does not manufacture new captures or repeat the full analysis. Drawing
+uses a bounded raster while timing recovery retains native samples and edges.
 
 An immutable reference's full-record Eye remains a snapshot of that file.
 Replaying successive viewports does not create independent full-record BER
@@ -257,3 +265,10 @@ stored references, menu changes and SCPI compute at once and fold into the same 
 the live ones average together. Auto RBW keeps the trace state when trigger jitter changes the record by one sample.
 If the thread disconnects, the next update computes in the frame loop. Without the thread (the default, host tests
 and the demo) every update computes at once.
+
+The live power rows use the same thread, job slot and budget (not yet verified on hardware). The frame loop copies
+the record's columns, the thread computes the rows (`power_rows`, the function the frame loop uses without the
+thread), and the frame loop shows them. A result is shown only while the mode, sources, reference voltage, line and
+switching frequency, channel settings, deskew, reference contents and capture are unchanged and no other rows were
+written since. The next record of a running acquisition is the same capture, so a result one record old is shown.
+A missing source clears the readings at once. `:POWer` queries measure the record itself.

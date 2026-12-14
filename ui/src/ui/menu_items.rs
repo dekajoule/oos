@@ -93,7 +93,7 @@ impl Ui {
         v
     }
 
-    /// The acquire menu: mode, average, depth, segments, cores, alias.
+    /// The acquire menu: mode, average, depth and the record of Auto depth, segments, cores, alias.
     pub(super) fn acquire_items(&self) -> Vec<Item> {
         let mut v = vec![Item::AcqMode];
         if self.m.acq == AcqMode::Average {
@@ -103,6 +103,10 @@ impl Ui {
             }
         }
         v.push(Item::AcqDepth);
+        // the record of Auto depth is the hardware's (`board::dho::hw::settings`)
+        if mdepths()[self.m.mdepth].1 == 0 && self.src.is_hw() {
+            v.push(Item::AcqAutoDepth);
+        }
         v.push(Item::AcqSeg);
         if self.m.segments > 0 {
             v.push(Item::AcqSegHw);
@@ -393,7 +397,7 @@ impl Ui {
             }
             v.extend([Item::MathScale, Item::MathOffset]);
             if self.m.math == MathOp::Fft {
-                v.extend([Item::FftWin, Item::FftSpan]);
+                v.extend([Item::FftWin, Item::FftUnit, Item::FftSpan]);
                 if self.m.fft_span > 0.0 {
                     v.push(Item::FftCenter);
                 }
@@ -414,6 +418,8 @@ impl Ui {
         if self.history.pos.is_some() {
             disp.extend([NavBack, NavFwd]);
         }
+        // a line holds six: the screenshot is of the display, Report a problem takes its place under System
+        disp.push(Shot);
         // System > Features: what is left out is not offered
         let ana: Vec<Item> = analysers::ANALYSERS
             .iter()
@@ -452,7 +458,7 @@ impl Ui {
             ("Analysers", ana),
             ("Instruments", ins),
             ("Display", disp),
-            ("System", vec![Open(MenuId::Utility), Open(MenuId::Storage), Shot, QuickRun, LockAct, PowerAct]),
+            ("System", vec![Open(MenuId::Utility), Open(MenuId::Storage), ReportAct, QuickRun, LockAct, PowerAct]),
         ];
         g.retain(|x| !x.1.is_empty());
         g

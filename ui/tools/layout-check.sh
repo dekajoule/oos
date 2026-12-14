@@ -11,6 +11,7 @@
 # give the same pictures. Run `record` before a change and `check` after it: a pure refactoring must report nothing.
 set -e
 cd "$(dirname "$0")/.."
+. ../tools/lib/portable.sh
 export PATH="$HOME/.cargo/bin:$PATH"
 mode=${1:-check}
 base=${2:-target/layout-base}
@@ -46,9 +47,8 @@ for ts in normal large larger; do
 		fi
 	done
 done
-# shasum where Perl brings it (macOS, most Linux), else sha1sum of coreutils: the same sums, the same lines (#67)
-(cd "$out" && find . -type f | sort | if command -v shasum >/dev/null 2>&1; then xargs shasum; else xargs sha1sum; fi) \
-	>"$out.sums"
+# SHA-1 in the lines of shasum, whatever tool the computer has: tools/compare-base.sh compares them with kept sums
+(cd "$out" && find . -type f | sort | oos_sums sha1) >"$out.sums"
 n=$(grep -c '\.ppm$' "$out.sums")
 m=$(grep -vc '\.ppm$' "$out.sums" || true)
 if [ "$mode" = record ]; then

@@ -19,20 +19,27 @@ AGENT = "dekajoule-oos-agent[bot]"
 FAKE_GH = r'''#!/bin/sh
 [ "$1" = api ] || exit 9
 shift
-path= ; expr= ; method=GET
+path= ; expr= ; method=GET ; context=
 while [ $# -gt 0 ]; do
 	case $1 in
 	--paginate) ;;
 	--jq) expr=$2; shift ;;
 	--method) method=$2; shift ;;
 	--input) shift ;;
-	-f) shift ;;
+	-f) case $2 in context=*) context=${2#context=} ;; esac; shift ;;
 	*) path=$1 ;;
 	esac
 	shift
 done
-# a call that changes something: written to $FAKE_GH/calls, answered with nothing
-[ "$method" = GET ] || { echo "$method $path" >> "$FAKE_GH/calls"; echo '{}'; exit 0; }
+# a status GitHub does not take: the marker $FAKE_GH/refuse_CONTEXT
+[ -n "$context" ] && [ -f "$FAKE_GH/refuse_$context" ] && {
+	echo "gh: Validation failed: This SHA and context has reached the maximum number of statuses." >&2; exit 1; }
+# a call that changes something: written to $FAKE_GH/calls (a status: its context to $FAKE_GH/contexts too), answered
+# with nothing
+[ "$method" = GET ] || {
+	echo "$method $path" >> "$FAKE_GH/calls"
+	[ -z "$context" ] || echo "$context" >> "$FAKE_GH/contexts"
+	echo '{}'; exit 0; }
 case $path in graphql) path="graphql_$(printf '%s' "$expr" | tr -dc 'a-z' | cut -c1-12)" ;; esac
 file="$FAKE_GH/$(printf '%s' "$path" | tr '/?=' '___').json"
 # a call that fails once: the marker goes with the first call
@@ -47,7 +54,6 @@ def ago(hours):
     return t.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-@unittest.skipUnless(shutil.which("jq"), "needs jq")
 def alternatives(pattern):
     """The single patterns an extended regular expression of literals, groups and `|` stands for:
     `^(a/|b/(c|d)\\.rs$)` gives `^a/`, `^b/c\\.rs$`, `^b/d\\.rs$`."""
@@ -86,6 +92,7 @@ def alternatives(pattern):
     return expand(pattern)
 
 
+@unittest.skipUnless(shutil.which("jq"), "needs jq")
 class PullRequests(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="oos-pr-"))
@@ -141,16 +148,20 @@ class PullRequests(unittest.TestCase):
                                                          ("compare-calibrated", calibrated),
                                                          ("compare-live", live)) if keep]}))
 
-    def run_tool(self, tool, tries="1", ok=True, dry=True):
+    def run_tool(self, tool, tries="1", ok=True, dry=True, args=None, co=None):
         env = dict(os.environ, PATH=f"{self.dir / 'bin'}:{os.environ['PATH']}", FAKE_GH=str(self.dir),
                    OOS_REPO="owner/oos", OOS_API_TRIES=tries, OOS_API_WAIT="0")
-        args = ["--dry", "7"] if dry else ["7"]
+        env.pop("OOS_CO_MAINTAINERS", None)
+        if co is not None:
+            env["OOS_CO_MAINTAINERS"] = co
+        args = args or (["--dry", "7"] if dry else ["7"])
         out = subprocess.run(["sh", str(ROOT / "tools" / tool), *args], env=env, capture_output=True, text=True)
         self.assertEqual(out.returncode == 0, ok, out.stderr)
+        self.stderr = out.stderr
         return out.stdout
 
-    def gate(self):
-        return {l.split()[0]: l.split()[1] for l in self.run_tool("pr-gate.sh").splitlines()}
+    def gate(self, co=None):
+        return {l.split()[0]: l.split()[1] for l in self.run_tool("pr-gate.sh", co=co).splitlines()}
 
     def labels(self):
         return set(self.run_tool("pr-labels.sh").split(":", 1)[1].split())
@@ -213,6 +224,67 @@ class PullRequests(unittest.TestCase):
         gate = {l.split()[0]: l.split()[1] for l in self.run_tool("pr-gate.sh", tries="2").splitlines()}
         self.assertEqual(gate["review"], "success", "the second try reads the pull request")
 
+    def written(self):
+        """The contexts of the statuses written since the last call, in order."""
+        contexts = self.dir / "contexts"
+        out = contexts.read_text().split() if contexts.exists() else []
+        contexts.unlink(missing_ok=True)
+        return out
+
+    def shown(self, change=None, text=None):
+        """The commit abc shows the four answers of --dry as its statuses, with `change` {context: state} and `text`
+        {context: description} on top."""
+        statuses = []
+        for line in self.run_tool("pr-gate.sh").splitlines():
+            context, state, desc = line.split(None, 2)
+            statuses.append({"context": context, "state": (change or {}).get(context, state),
+                             "description": (text or {}).get(context, desc)})
+        path = "repos_owner_oos_commits_abc_status_per_page_100.json"
+        (self.dir / path).write_text(json.dumps({"state": "pending", "statuses": statuses}))
+
+    def test_a_status_is_written_only_when_it_changes(self):
+        # GitHub takes at most 1000 statuses per commit and context: the runs of --all must not use them up
+        self.pull(["ui/src/ui.rs"])
+        self.copilot("### Looks good\n\n**No open issues** 🎉\n")
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), ["waited", "owner", "review", "unit"], "the commit shows nothing yet")
+        self.shown()
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), [], "the commit shows the four answers already")
+        self.shown({"review": "pending"})
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), ["review"], "only the answer that changed")
+        self.shown(text={"owner": "an older text"})
+        self.run_tool("pr-gate.sh", dry=False)
+        self.assertEqual(self.written(), ["owner"], "the same state with another text is written too")
+
+    def test_a_text_does_not_change_while_its_answer_does_not(self):
+        # a text that changed on every run would write a status on every run, up to GitHub's 1000
+        self.pull(["ui/src/ui.rs"], author="someone", hours=25)
+        first = self.run_tool("pr-gate.sh")
+        self.pull(["ui/src/ui.rs"], author="someone", hours=60)
+        self.assertEqual(self.run_tool("pr-gate.sh"), first, "the wait is over: no clock in the text")
+
+    def test_a_status_github_does_not_take(self):
+        self.pull(["ui/src/ui.rs"], labels=["hold"])
+        self.shown({"owner": "success"})
+        (self.dir / "refuse_owner").write_text("")
+        self.run_tool("pr-gate.sh", dry=False, ok=False)
+        self.assertEqual(self.written(), [], "the other three are shown already")
+        self.assertIn("::error::#7: GitHub took no status owner = pending", self.stderr)
+        self.assertIn("it still shows success", self.stderr, "a success that no longer holds is named")
+        # --all: neither that nor a pull request that cannot be read keeps the others from being answered
+        (self.dir / "repos_owner_oos_pulls_state_open.json").write_text(json.dumps([{"number": 8}, {"number": 7}]))
+        (self.dir / "repos_owner_oos_commits_abc_status_per_page_100.json").unlink()
+        self.run_tool("pr-gate.sh", ok=False, args=["--all"])
+        self.assertEqual(self.written(), ["waited", "review", "unit"], "pull request 7 after 8 failed")
+        self.assertIn("the gate is not up to date for #8 #7", self.stderr)
+        self.assertIn("it still shows unknown", self.stderr, "statuses that could not be read are not nothing")
+        (self.dir / "refuse_owner").unlink()
+        self.run_tool("pr-gate.sh", ok=False, args=["--all"])
+        self.assertEqual(self.written(), ["waited", "owner", "review", "unit"])
+        self.assertIn("the gate is not up to date for #8\n", self.stderr)
+
     def test_the_review(self):
         self.pull(["ui/src/ui.rs"], draft=True)
         self.assertEqual(self.gate()["review"], "pending", "a draft has no review yet")
@@ -261,6 +333,81 @@ class PullRequests(unittest.TestCase):
         self.pull(["ui/src/ui.rs"], author="Copilot", bot=True)
         self.assertEqual(self.gate()["owner"], "pending", "a bot that is not Dependabot")
 
+    def test_a_co_maintainers_own_pull_request(self):
+        co = "helper, Mate"
+        self.pull(["hal/src/dho/seq.rs", ".github/workflows/ci.yml"], author="mate")
+        gate = self.gate(co)
+        self.assertEqual(gate["owner"], "success", "a co-maintainer's own")
+        self.assertIn("pull request of a co-maintainer (OOS_CO_MAINTAINERS)", self.run_tool("pr-gate.sh", co=co))
+        self.assertEqual((gate["waited"], gate["unit"], gate["review"]), ("pending", "pending", "pending"),
+                         "the wait, the unit and Copilot's review stay as for anybody")
+        self.assertEqual(self.gate("helper,MATE")["owner"], "success", "logins without regard to case")
+        self.assertEqual(self.gate(" helper\tmate ")["owner"], "success", "separated by spaces")
+        self.pull(["ui/src/ui.rs"], author="Mate", labels=["hold"])
+        self.assertEqual(self.gate(co)["owner"], "pending", "held")
+        self.pull(["ui/src/ui.rs"], author="mate", fork=True)
+        self.assertEqual(self.gate(co)["owner"], "pending", "from a fork, whatever the name")
+        self.pull(["ui/src/ui.rs"], author="mate", reviews=[("owner", "CHANGES_REQUESTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "the maintainer asked for changes of this commit")
+        self.pull(["ui/src/ui.rs"], author="someone")
+        self.assertEqual(self.gate(co)["owner"], "pending", "somebody not listed")
+        for name in ("mat", "mate2", "matey", "helper-mate"):
+            self.pull(["ui/src/ui.rs"], author=name)
+            self.assertEqual(self.gate(co)["owner"], "pending", f"{name}: the whole login, not a part")
+        self.pull(["ui/src/ui.rs"], author="mate")
+        for value in (None, "", " , ", ",\t,\n"):  # no login: the answer and its text are those without the variable
+            self.assertIn("owner   pending  needs the maintainer's approving review of this commit\n",
+                          self.run_tool("pr-gate.sh", co=value), repr(value))
+
+    def test_the_blocked_text_names_who_can_have_asked(self):
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("owner", "CHANGES_REQUESTED", "abc")])
+        for value in (None, "", " , ", ",\t,\n"):  # no co-maintainer listed: the maintainer alone, still pending
+            out = self.run_tool("pr-gate.sh", co=value)
+            self.assertIn("owner   pending  changes requested on this commit by the maintainer\n", out, repr(value))
+            self.assertEqual(self.gate(value)["owner"], "pending", repr(value))
+        for value in ("mate", "helper, Mate"):
+            out = self.run_tool("pr-gate.sh", co=value)
+            self.assertIn("owner   pending  changes requested on this commit by the maintainer or a co-maintainer\n",
+                          out, repr(value))
+            self.assertEqual(self.gate(value)["owner"], "pending", repr(value))
+
+    def test_a_co_maintainers_approval(self):
+        co = "mate"
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("Mate", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "success", "a co-maintainer approved this commit")
+        self.assertIn("approved by a co-maintainer (OOS_CO_MAINTAINERS)", self.run_tool("pr-gate.sh", co=co))
+        self.assertEqual(self.gate()["owner"], "pending", "not without the variable")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("mate", "APPROVED", "older")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "an approval of an older commit")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, reviews=[("helper", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "an approval by somebody not listed")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "APPROVED", "abc"), ("owner", "CHANGES_REQUESTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "the maintainer asked for changes of this commit")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("owner", "APPROVED", "abc"), ("mate", "CHANGES_REQUESTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "a co-maintainer asked for changes of this commit")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "CHANGES_REQUESTED", "abc"), ("mate", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "success", "the last review counts")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "APPROVED", "abc"), ("mate", "COMMENTED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "success", "a reply to a thread after the approval (#333)")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True,
+                  reviews=[("mate", "APPROVED", "abc"), ("mate", "DISMISSED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "a dismissed approval")
+        self.pull(["ui/src/ui.rs"], author="someone", fork=True, labels=["hold"], reviews=[("mate", "APPROVED", "abc")])
+        self.assertEqual(self.gate(co)["owner"], "pending", "held")
+
+    def test_the_gate_workflows_pass_the_co_maintainers(self):
+        # a run without them would set `owner` back to pending
+        for name in ("gate.yml", "gate-review.yml"):
+            steps = (ROOT / ".github" / "workflows" / name).read_text().split("\n      - ")
+            runs = [step for step in steps if re.search(r"^\s+(run: |)tools/pr-gate\.sh ", step, re.M)]
+            self.assertTrue(runs, f"{name} runs the gate")
+            for step in runs:
+                self.assertIn("OOS_CO_MAINTAINERS: ${{ vars.OOS_CO_MAINTAINERS }}", step, f"{name}: {step[:60]}")
+
     def test_the_development_agents_pull_request(self):
         self.pull(["ui/src/ui.rs"], author=AGENT, bot=True, title="Lints: x in ui")
         gate = self.gate()
@@ -307,6 +454,17 @@ class PullRequests(unittest.TestCase):
         self.assertEqual(self.gate()["unit"], "pending", "the code beside the tests still needs a unit")
         self.pull(["ui/src/board/dho/tests_of_mine.rs"])
         self.assertEqual(self.gate()["unit"], "pending", "a name that only begins like a test file")
+
+    def test_system_sources_need_a_scope_and_hardware_label(self):
+        for path in ("ui/system/src/clock.rs", "ui/system/src/mdns/net.rs"):
+            self.pull([path], title="Refactor: system", body="Behaviour: unchanged")
+            self.ci(calibrated=True, live=True)
+            self.assertEqual(self.gate()["unit"], "pending", path)
+            self.assertIn("risk/hardware", self.labels(), path)
+        for path in ("ui/system/tests/memory.rs", "ui/system/src/net/tests.rs", "ui/system/src/net_tests.rs"):
+            self.pull([path])
+            self.assertEqual(self.gate()["unit"], "success", path)
+            self.assertNotIn("risk/hardware", self.labels(), path)
 
     def test_equal_programs_for_the_scope(self):
         self.pull(["hal/src/dho/seq.rs", "fpgad/Cargo.toml"])

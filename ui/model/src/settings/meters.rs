@@ -11,13 +11,17 @@
 //! after them, so a wrong count keeps the other three. Also by hand: the sources (`:SOURce` takes the channels, the
 //! menu offers the ones the unit has, or the references while it measures them offline).
 
-use super::{Arg, Choice, CustomIo, Scpi, Setting, Ty, Unknown, Val};
+use super::{Arg, Choice, CustomIo, Resets, Scpi, Setting, Ty, Unknown, Val};
 use crate::model::{CNT_MODES, DVM_MODES};
 
 /// The rows of `:DVM`, for the docs table and the SCPI handler.
 pub const DVM_SLICES: [&[Setting]; 1] = [&DVM];
 /// The rows of `:COUNter`.
 pub const COUNTER_SLICES: [&[Setting]; 1] = [&COUNTER];
+
+/// What a change of a row of this table makes start over, unless the row says otherwise: the DVM and the counter are
+/// measurements of their own.
+const RESETS: Resets = Resets::Statistics;
 
 pub const DVM: [Setting; 2] = [
     Setting {
@@ -28,6 +32,7 @@ pub const DVM: [Setting; 2] = [
         #[cfg(test)]
         doc: "The voltmeter's reading of its source in the readouts; from the DVM block where it is switched on and \
               the board has one (docs/fork/dvm.md), else from the measurements of the records.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.dvm_on),
@@ -40,6 +45,7 @@ pub const DVM: [Setting; 2] = [
         label: "DVM mode",
         #[cfg(test)]
         doc: "What the voltmeter reads: the mean (DC), the rms without the mean (AC rms) or the whole rms (AC+DC rms).",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Index(m.dvm_mode.min(2)),
@@ -55,6 +61,7 @@ pub const COUNTER: [Setting; 3] = [
         label: "Counter",
         #[cfg(test)]
         doc: "The counter's reading of its source in the readouts (docs/protocols/counter.md).",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Bool(m.cnt_on),
@@ -75,6 +82,7 @@ pub const COUNTER: [Setting; 3] = [
         label: "Count mode",
         #[cfg(test)]
         doc: "What the counter shows: the frequency, the period, or the edges counted since `:COUNter:TOTalize:CLEar`.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::Index(m.cnt_mode.min(2)),
@@ -87,6 +95,7 @@ pub const COUNTER: [Setting; 3] = [
         label: "Digits",
         #[cfg(test)]
         doc: "The digits of the counter's reading.",
+        resets: RESETS,
         accept: None,
         step: None,
         get: |m, _| Val::U32(m.cnt_digits),

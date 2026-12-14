@@ -152,11 +152,13 @@ class Scripts(unittest.TestCase):
         argv = ["card-install.py", "restore", self.card(parm()), "--backup", source,
                 "--backup-dir", self.tmp.name, "--arm", "--execute"]
         with mock.patch.object(sys, "argv", argv), mock.patch.object(ci, "write_checked") as write, \
-                mock.patch.object(ci.subprocess, "run", side_effect=subprocess.CalledProcessError(1, "switch.py")), \
-                contextlib.redirect_stdout(io.StringIO()):
+                mock.patch.object(ci.switch, "select_boot", side_effect=SystemExit("selector refused")) as select, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
             with self.assertRaises(SystemExit) as error:
                 ci.main()
         write.assert_called_once()
+        select.assert_called_once_with(write.call_args.args[0], "oos", execute=True)
+        self.assertIn("selector refused", stderr.getvalue())
         self.assertEqual(str(error.exception),
                          "OOS selection failed (exit 1); recovery is already written and verified")
 
@@ -218,7 +220,8 @@ class Scripts(unittest.TestCase):
             for initial in (b"OOSK", b"KRNL"):
                 with self.subTest(update=update, initial=initial):
                     code, log, magic = self.oneshot(parm(), initial, update)
-                    self.assertEqual((code, magic), (0, b"KRNL"), log)
+                    # restored (or already stock) but not verified: rcS leaves panic restart off on 2
+                    self.assertEqual((code, magic), (2, b"KRNL"), log)
                     self.assertIn("disarm failed", log)
                     self.assertIn("shell fallback", log)
                     self.assertIn("stock", log)

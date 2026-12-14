@@ -141,3 +141,18 @@ fn padding_at_the_record_ends_is_no_gap_but_a_hole_inside_is() {
     assert_eq!(ui.azr.spec_reason, Some("FFT needs a record without missing samples"));
     assert!(ui.azr.spec.is_none());
 }
+
+#[test]
+fn the_peak_rows_start_afresh_after_the_spectrum_was_left() {
+    let mut ui = crate::ui::testkit::demo_ui();
+    ui.m.view = AView::Spectrum;
+    let mut rec = Ui::blank_record();
+    rec.ch[0] = sine(4096, 128.0);
+    rec.dt = 1.0 / 4096.0;
+    ui.spectrum_update(&rec, false);
+    assert!(ui.azr.peak_rows.rows().count() > 0, "a new view lists its lines at once");
+    ui.m.view = AView::Scope;
+    ui.m.pane = crate::ui::tables::PANE_EVENTS;
+    ui.analyzer_update();
+    assert_eq!(ui.azr.peak_rows.rows().count(), 0, "rows of a spectrum no longer shown are not kept for its return");
+}

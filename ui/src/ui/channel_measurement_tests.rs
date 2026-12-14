@@ -232,6 +232,53 @@ fn a_running_record_larger_than_the_worker_is_fast_shows_the_value_of_the_record
     assert!(freq(&u).is_nan(), "a stopped record is not given the value of another");
 }
 
+/// A setting change moves the stamp while the record of the settings before is still shown: measured under the new
+/// settings, that capture's value does not stand in for the first capture of the new ones (`RefMeasureKey::stamp`).
+#[test]
+fn a_running_capture_of_settings_left_does_not_stand_in_for_the_new_ones() {
+    let mut u = native(600_000);
+    u.m.meas = vec![(Meas::Freq, WaveId::Ch(0))];
+    u.m.meas2.clear();
+    u.m.run = RunState::Run;
+    let freq = |u: &Ui| u.meas_at(WaveId::Ch(0), Meas::Freq);
+    next_record(&mut u, 0);
+    next_record(&mut u, 0);
+    answer(&mut u);
+    assert!((freq(&u) - 25e6).abs() < 1e3, "{}", freq(&u));
+    // the change: the stamp moves, the old capture is measured again under it
+    u.m.hw_stamp += 1;
+    next_record(&mut u, 0);
+    answer(&mut u);
+    // the first capture of the new settings
+    let mut frame = u.last[0].as_ref().unwrap().raw.as_ref().unwrap().frame.as_ref().clone();
+    frame.stamp = u.m.hw_stamp;
+    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, 600e-6, -300e-6));
+    next_record(&mut u, 0);
+    // the answer for the capture before the change comes now, a record late
+    answer(&mut u);
+    assert!(freq(&u).is_nan() && u.meas_rows()[0].computing, "a value of the capture before the change stands in");
+    next_record(&mut u, 0);
+    answer(&mut u);
+    assert!((freq(&u) - 25e6).abs() < 1e3, "a capture of the new settings stands in: {}", freq(&u));
+}
+
+/// A SINGLE pressed again: until the step arms it, the record shown is the capture of the SINGLE before, under the
+/// same settings stamp; a remote query does not take it for the capture the new SINGLE brings (ADR 0109).
+#[test]
+fn a_single_pressed_again_is_not_measured_on_the_capture_before() {
+    let mut u = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    u.m.run = RunState::Run;
+    u.m.trig_mode = TrigMode::Single;
+    u.m.meas.clear();
+    u.m.meas2.clear();
+    u.meas_publish_request();
+    u.meas_load_capture(2000, 0.25, u.m.hw_stamp);
+    u.single_armed = false;
+    assert!(!u.measured_capture_current(), "the capture of the SINGLE before stands in");
+    u.single_armed = true;
+    assert!(u.measured_capture_current());
+}
+
 /// The trigger of a running acquisition falls at another sample from record to record, so each record starts at
 /// another time: still the same settings, the value of the record before stands in. A 250 kHz square, slow enough for
 /// the trigger to find its edge (a faster one is smoothed away and the hardware point stands).
@@ -268,6 +315,51 @@ fn a_running_record_whose_trigger_moves_shows_the_value_of_the_record_before() {
     u.m.ch[0].invert = true;
     next_record(&mut u, 3);
     assert!(freq(&u).is_nan() && u.meas_rows()[0].computing, "a value of the channel before inverting is not shown");
+}
+
+/// The value that stands in is the analysis whose settings were checked (`computing_like_last`), not the frame loop's
+/// own measurement of the shown record, which `Ui::meas_set` puts into `measured` at 10 and 90 %: Rise at 20 and 80 %
+/// of a trapezoid whose edges take 1000 samples (1 us) reads 0.6 us, not the 0.8 us between 10 and 90 %.
+#[test]
+fn the_value_of_the_record_before_is_the_analysis_whose_settings_were_checked() {
+    let mut u = native(600_000);
+    u.m.meas = vec![(Meas::Rise, WaveId::Ch(0))];
+    u.m.meas2.clear();
+    u.m.run = RunState::Run;
+    (u.m.meas_lpct, u.m.meas_hpct) = (0.2, 0.8);
+    let values: Vec<f32> = (0..600_000)
+        .map(|k| match k % 200_000 {
+            p @ 0..1000 => -0.25 + p as f32 / 2000.0,
+            1000..100_000 => 0.25,
+            p @ 100_000..101_000 => 0.25 - (p - 100_000) as f32 / 2000.0,
+            _ => -0.25,
+        })
+        .collect();
+    let basic = crate::board::BasicStats::of(&values);
+    let frame = crate::board::Frame {
+        seq: 1,
+        dt: 1e-9,
+        pre: 300_000,
+        ch: [values, Vec::new(), Vec::new(), Vec::new()],
+        basic: [basic, Default::default(), Default::default(), Default::default()],
+        ..Default::default()
+    };
+    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, 600e-6, -300e-6));
+    let row = |u: &Ui| u.meas_at(WaveId::Ch(0), Meas::Rise);
+    let query = |u: &Ui| u.fact_meas(Meas::Rise, WaveId::Ch(0));
+    next_record(&mut u, 0);
+    assert!(row(&u).is_nan(), "nothing is measured yet");
+    next_record(&mut u, 0);
+    answer(&mut u);
+    assert!(u.computing_like_last(0), "the record shown is still on the worker");
+    assert!((row(&u) - 0.6e-6).abs() < 5e-9, "{}", row(&u));
+    // the frame loop's measurement of the shown record arrives
+    let shown = u.last[0].as_ref().and_then(|r| r.raw.as_ref()).map(|r| Arc::clone(&r.frame)).unwrap();
+    let theirs = analyze_samples(&shown.ch[0], shown.dt, 0.4 * u.m.ch[0].volts_per_div() as f64, 0.1, 0.9, false);
+    assert!((theirs.rise_time - 0.8e-6).abs() < 5e-9, "{}", theirs.rise_time);
+    u.measured.ch[0] = Arc::new(theirs);
+    assert!((row(&u) - 0.6e-6).abs() < 5e-9, "a row reads the frame loop's 10-90 % time: {}", row(&u));
+    assert!((query(&u) - 0.6e-6).abs() < 5e-9, "a query reads the frame loop's 10-90 % time: {}", query(&u));
 }
 
 /// In roll and scan the last finished value can be from before a change of the signal: it does not stand in.
@@ -604,4 +696,108 @@ fn a_clipped_record_leaves_out_what_the_clipping_spoils() {
         );
         assert_eq!(ui.meas_number(WaveId::Ch(0), Meas::Rise).is_nan(), want[0], "{name}: Rise with its own levels");
     }
+}
+
+/// A channel whose record reached an end of its range is clipping (`channel_clipping`): the plot names it and
+/// `:CHANnel<n>:CLIPping?` answers 1; a record inside its range, one with no range (demo) or a channel that is off is not.
+#[test]
+fn a_clipped_record_is_named_and_answered() {
+    let count = 4000;
+    let sine = |lo: f32, hi: f32| -> Vec<f32> {
+        (0..count).map(|k| (0.5 * (k as f32 * std::f32::consts::TAU / 400.0).sin()).clamp(lo, hi)).collect()
+    };
+    // the red note sits at the start of the status line, at the top left of the plot
+    let red_in_note = |ui: &mut Ui| {
+        let mut cv = Canvas::new(1024, 600);
+        ui.render(&mut cv);
+        let g = ui.plot.grid;
+        let band = (g.y..g.y + 24).flat_map(|y| (g.x..g.x + g.w / 2).map(move |x| (x, y)));
+        band.filter(|&(x, y)| cv.px[(y * cv.w + x) as usize] & 0xff_ffff == RED).count()
+    };
+    let cases = [
+        ("fits", sine(-1.0, 1.0), Some((-1.0, 1.0)), true, false),
+        ("top", sine(-1.0, 0.3), Some((-1.0, 0.3)), true, true),
+        ("bottom", sine(-0.3, 1.0), Some((-0.3, 1.0)), true, true),
+        ("no range", sine(-0.3, 0.3), None, true, false),
+        ("off", sine(-0.3, 0.3), Some((-0.3, 0.3)), false, false),
+    ];
+    let mut scpi = crate::scpi::Scpi::open(0);
+    for (name, values, range, on, want) in cases {
+        let mut ui = native(count);
+        let basic = crate::board::BasicStats::of(&values);
+        let f = Arc::new(crate::board::Frame {
+            seq: 1,
+            dt: 1e-9,
+            pre: count / 2,
+            ch: [values, Vec::new(), Vec::new(), Vec::new()],
+            basic: [basic, Default::default(), Default::default(), Default::default()],
+            range: [range, None, None, None],
+            ..Default::default()
+        });
+        ui.last[0] = Some(crate::wave::to_record(&f, &ui.m, 3600, count as f64 * 1e-9, -(count as f64) * 0.5e-9));
+        ui.measure_last();
+        ui.m.ch[0].on = on;
+        assert_eq!(ui.channel_clipping(0), want, "{name}");
+        assert!(!ui.channel_clipping(1), "{name}: CH2 has no range");
+        let note = want.then(|| "Clipping: CH1 \u{b7} raise V/div or move the trace".to_string());
+        assert_eq!(ui.clipping_note(), note, "{name}: the note names the clipping channels");
+        let red = red_in_note(&mut ui);
+        assert_eq!(red > 0, want, "{name}: red pixels of the note at the top of the plot: {red}");
+        let cv = Canvas::new(1024, 600);
+        let answer = scpi.exec_line(&mut ui, &cv, ":CHANnel1:CLIPping?");
+        assert_eq!(String::from_utf8_lossy(&answer).trim(), if want { "1" } else { "0" }, "{name}");
+    }
+    let mut ui = native(count);
+    let cv = Canvas::new(1024, 600);
+    scpi.exec_line(&mut ui, &cv, ":CHANnel1:CLIPping 1");
+    assert!(String::from_utf8_lossy(&scpi.exec_line(&mut ui, &cv, ":SYST:ERR?")).starts_with("-113,"), "a query only");
+}
+
+#[test]
+fn full_record_background_job_uses_the_retained_capture_after_a_far_view() {
+    let mut ui = native(600_000);
+    ui.stop.raw = ui.last[0].clone();
+    ui.last[0] = native(600_000).last[0].take();
+    ui.m.meas.push((Meas::Freq, WaveId::Ch(0)));
+    assert!(ui.channel_measurement(0, true).is_none());
+    let (analysis, t0) = wait(&mut ui);
+    assert!((analysis.get(Meas::Freq) - 25e6).abs() < 1.0);
+    assert!((t0 - 0.01).abs() < 1e-12);
+    assert_eq!(ui.channel_basic_reading(0, Meas::Vpp), Some(0.5));
+}
+
+/// Break it catches (review of #1037): a value of a capture before a setting change, kept while the record of the
+/// new settings is computing (`measure_channel_sources`), written down under the new stamp. A held pair record then
+/// released `:MEASure:ITEM?` with that value (`measured_capture_current`).
+#[test]
+fn a_value_kept_while_computing_keeps_the_stamp_of_its_capture() {
+    let mut u = native(600_000);
+    u.m.meas = vec![(Meas::Freq, WaveId::Ch(0))];
+    u.m.meas2.clear();
+    u.m.run = RunState::Run;
+    next_record(&mut u, 0);
+    next_record(&mut u, 0);
+    answer(&mut u);
+    let before = u.last[0].clone().unwrap();
+    // the change: captures of the new settings that hold no samples to analyse (the worker's analysis is no valid one)
+    u.m.hw_stamp += 1;
+    let mut frame = before.raw.as_ref().unwrap().frame.as_ref().clone();
+    frame.stamp = u.m.hw_stamp;
+    frame.ch[0].fill(f32::NAN);
+    u.last[0] = Some(crate::wave::to_record(&Arc::new(frame), &u.m, 3600, 600e-6, -300e-6));
+    u.measure_last();
+    let start = Instant::now();
+    while u.azr.ch_measure_pending[0].get().is_some() {
+        assert!(start.elapsed() < HANG, "the record of the new settings is never measured");
+        u.azr.ref_measure_worker.borrow_mut().as_mut().expect("measurement worker").wait_ready();
+        u.poll_reference_measurements();
+    }
+    // a measurement of the capture before comes in late (`measure_rec`: a raw record waiting for the worker)
+    u.measure_rec(&before);
+    let old = u.meas_bg.stamp;
+    assert!(u.measured.ch[0].valid && old != Some(u.m.hw_stamp), "the capture before is measured");
+    // the next record of the new settings is computing: the value before is kept, and so is its stamp
+    next_record(&mut u, 0);
+    assert!(u.measured.ch[0].valid, "the value before is kept while the new record is computing");
+    assert_eq!(u.meas_bg.stamp, old, "the value kept is recorded under the stamp of the new settings");
 }

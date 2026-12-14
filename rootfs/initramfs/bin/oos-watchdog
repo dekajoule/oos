@@ -1,0 +1,97 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-watchdog - the kicker of the hardware watchdog, started by rcS with `boot.watchdog = on` (docs/boot.md,
+# "Watchdog and panic restart"). Log /tmp/oos-watchdog.log, pid in /tmp/oos-watchdog.pid.
+#   - runs BusyBox `watchdog -F -T 30 -t 5 /dev/watchdog` (a 30 s timeout, a ping every 5 s) and starts it again when
+#     it exits: after 1 s, doubling up to 60 s while it keeps exiting, back to 1 s once a run lasted 600 s of uptime
+#   - SIGUSR1 (oos-update before a kexec start, docs/update.md): BusyBox `watchdog` is killed, so the device is closed
+#     without the magic close and its counter runs on from the last ping; /tmp/oos-watchdog.paused says the device is
+#     free. SIGUSR2 starts it again at once, also from a backoff sleep; without it the kicker takes the device again
+#     after 60 s by itself. For 60 s after a pause a failed start (oos-update may still hold the device) is retried
+#     every second, not after a growing delay
+#   - SIGTERM (init at shutdown): BusyBox `watchdog` writes the magic close and exits, and so does this loop
+#   - the process is called oos-watchdog; it and BusyBox `watchdog` are the last choice of the OOM killer
+T=${OOS_TMP:-/tmp}
+P=${OOS_PROC:-/proc}
+DEV=${OOS_WATCHDOG_DEV:-/dev/watchdog}
+PAUSE_S=60
+STABLE_S=600
+QUICK_S=60
+log() { echo "oos-watchdog: $*" >> "$T/oos-watchdog.log"; }
+now() {
+	u=$(cut -d' ' -f1 "${OOS_UPTIME:-$P/uptime}" 2>/dev/null)
+	u=${u%%.*}
+	case "$u" in '' | *[!0-9]*) echo 0 ;; *) echo "$u" ;; esac
+}
+
+kid= sp= want=run poke=
+on_usr1() {
+	want=pause
+	[ -z "$kid" ] || kill -KILL "$kid" 2>/dev/null
+	[ -z "$sp" ] || kill "$sp" 2>/dev/null
+}
+# the device was given back: taken again at once, from the pause or from a backoff sleep
+on_usr2() {
+	want=run poke=1
+	[ -z "$sp" ] || kill "$sp" 2>/dev/null
+}
+trap on_usr1 USR1
+trap on_usr2 USR2
+trap '[ -z "$kid" ] || kill -TERM "$kid" 2>/dev/null; [ -z "$sp" ] || kill "$sp" 2>/dev/null
+	rm -f "$T/oos-watchdog.pid" "$T/oos-watchdog.paused"; exit 0' TERM
+{ echo -1000 > "$P/self/oom_score_adj"; } 2>/dev/null || log "oom_score_adj not set"
+rm -f "$T/oos-watchdog.paused"
+echo $$ > "$T/oos-watchdog.pid"
+log "$DEV, timeout 30 s, a ping every 5 s"
+delay=1 quick=0
+while :; do
+	if [ "$want" = pause ]; then
+		: > "$T/oos-watchdog.paused"
+		log "paused: $DEV released"
+		sleep $PAUSE_S & sp=$!
+		# a SIGUSR2 that came before $! was known
+		[ "$want" = pause ] || kill "$sp" 2>/dev/null
+		wait $sp
+		# 0: the time ran out; a signal (USR2, or USR1 again) ends the wait early
+		[ $? = 0 ] && [ "$want" = pause ] && { want=run; log "no resume in $PAUSE_S s: taking $DEV again"; }
+		sp=
+		[ "$want" = pause ] && continue
+		rm -f "$T/oos-watchdog.paused"
+		log "resumed"
+		poke=1
+	fi
+	if [ -n "$poke" ]; then
+		# given back, or the pause ran out while oos-update may still hold the device: a failed open is retried every
+		# second for QUICK_S s, so the device is taken again within a second of being free
+		poke= delay=1 quick=$(($(now) + QUICK_S))
+	fi
+	t0=$(now)
+	watchdog -F -T 30 -t 5 "$DEV" >> "$T/oos-watchdog.log" 2>&1 & kid=$!
+	# a SIGUSR1 that came before $! was known
+	[ "$want" = pause ] && kill -KILL "$kid" 2>/dev/null
+	wait $kid
+	rc=$?
+	# a trapped signal ends the wait before BusyBox `watchdog` exited: the device is free only once it is gone
+	while kill -0 "$kid" 2>/dev/null; do
+		wait $kid
+		rc=$?
+	done
+	kid=
+	[ "$want" = pause ] && continue
+	ran=$(($(now) - t0))
+	[ $ran -ge $STABLE_S ] && delay=1
+	[ -n "$poke" ] && { log "watchdog exited ($rc) after $ran s, $DEV given back: starting it again"; continue; }
+	log "watchdog exited ($rc) after $ran s, starting it again in $delay s"
+	sleep $delay & sp=$!
+	# a SIGUSR2 that came before $! was known
+	[ -z "$poke" ] || kill "$sp" 2>/dev/null
+	wait $sp
+	sp=
+	if [ "$(now)" -lt "$quick" ]; then
+		delay=1
+	else
+		delay=$((delay * 2))
+		[ $delay -gt 60 ] && delay=60
+	fi
+done

@@ -7,7 +7,7 @@ fork at 0.1.11 + fork features, `upstream-audit.md` (P1). Host timings. Nothing 
 
 Data path per batch (`ui/src/board/dho/hw.rs`, `hal/src/dho/seq.rs`):
 
-1. hw thread: arm, poll 0x4080 every 500 us, let the ring fill up to 25 ms (not at all when one record lasts 25 ms
+1. hw thread: arm, poll 0x4080 every 500 us (50 us around the first record's earliest completion), let the ring fill up to 25 ms (not at all when one record lasts 25 ms
    or longer: no further frame can be complete in the wait), play, one C2H read of up to 4 MB.
 2. hw thread: `decode` every frame of the batch to `Vec<f32>` per channel (up to `1000 / ratio` frames).
 3. hw thread: push into `Shared::queue`, then trim it to `QUEUE_MAX` = 96. At short time bases 1000 frames are
@@ -23,8 +23,9 @@ at its fastest setting. The host software is the bottleneck, as `fpga.md` alread
 
 All threads of oos-ui inherit the A72 affinity (`pin_to_big_cores` in `main.rs` before the source starts): UI loop
 and hw thread share cpu4/cpu5. The GPU helper is moved to every core when it starts (`placement::to_all_cores`,
-since 2026-11-26, unless `perf.place = on`: on the A72 only it waited behind both). Web encoder and `MeasWorker` sit on the A53s. The xdma completion thread
-(`poll_mode=1`) is unpinned and busy-polls for the whole DMA time.
+since 2026-11-26: on the A72 only it waited behind both). Web encoder and `MeasWorker` sit on the A53s. The xdma
+completion thread (`poll_mode=1`) is unpinned and busy-polls for the whole DMA time. This was the placement before
+item 6; since item 6 is on by default it is what `perf.place = off` goes back to.
 
 ## Host measurements
 
@@ -87,8 +88,10 @@ register writes (posted writes, microseconds per configure; do it only as cleanu
    screenshots match `to_record` at 5, 20, 100, 200 ns/div.
 5. Code exists (B10). Unit checks: `/proc/interrupts` counts on IRQ 241 with `poll_mode=0`; ten minutes without
    time-outs; prearm with a settings change mid-wait; long read with data check at MPS 256.
-6. With `perf.place = on`: cpu4: UI loop + GPU helper. cpu5: hw thread (without it the helper goes to every core). Deposit workers, `MeasWorker`, web: A53. `oos-fpga-up` writes the
-   xdma IRQ to an A53 (`/proc/irq/241/smp_affinity`). No SCHED_FIFO until the hw thread is shown never to spin.
+6. On by default (ADR 0111): cpu4: UI loop + GPU helper. cpu5: hw thread (with `perf.place = off` the old
+   shared-big-core placement, and the helper goes to every core). Deposit workers, `MeasWorker`, web: A53.
+   `oos-fpga-up` writes the xdma IRQ to an A53 (`/proc/irq/241/smp_affinity`). No SCHED_FIFO until the hw thread is
+   shown never to spin.
 7. 0x1170 compression to 2-4 points per screen column when frames exceed the screen width. Needs envelope support in
    the fast path (today `f.envelope` falls back to `to_record`) and a raw newest frame for measurements. Open
    hardware question: can the last frame of a batch be played a second time uncompressed? If not, take a raw batch
@@ -192,6 +195,10 @@ fallback, and through the pipe workers. Host (M3) per frame: 1 ch 100 k 47 -> 30
 is no longer written and read back, so the A53 (512 kB L2) should gain more; not measured. Smaller frames and 4
 channels (each channel's deposit reads every group: 0.95 on the host) keep the decode.
 
+Since step 4 of the draw pipeline ([plan](../draw-pipeline-plan.md#step-4-shared-column-pass-over-codes)) the workers
+draw every channel of a frame in one walk over its groups (`fastdraw::deposit_lanes`, NEON ld1/ld2/ld4 for all words of
+a group at once), and three or four channels take this path too (`CODES_MAX_STRIDE` is gone).
+
 Not changed, for the next step:
 - Dots (`deposit_dots`, the default display), branch perf/dots: one add per sample is a chain of read-modify-writes on
   one pixel wherever samples repeat the row before (flat tops, slow edges), each waiting for the last (230 us at 100 k
@@ -200,7 +207,9 @@ Not changed, for the next step:
   sample. Bit-identical (`dots_are_bit_identical_to_one_add_per_sample`: 9 signals, 3 lengths, 4 mappings, 4 scales,
   saturation). Host per channel at 100 k (`perf_guard_dots`, limit 1.25): flat, square 0.27, ramp 0.32, sine 0.77,
   noisy square 0.89, noise and clipped 1.00. Drawing dots from the read-out words was slower (1.3x: the per-column
-  volt conversion through the board's loop), so dots keep the decode.
+  volt conversion through the board's loop), so dots kept the decode. Since step 7 of the draw pipeline
+  ([plan](../draw-pipeline-plan.md#step-7-dots-from-the-codes)) a table of the row of every code replaces the
+  conversion, and the workers draw Dots from the words.
 - Four channels from the words in one pass per column (one ld4 for all channels) instead of one pass per channel.
 - Per-frame statistics (`framestats`, measurements on), branch perf/stats: `Values::of` took a finite-check pass, a
   pass with compare-select extremes and f64 sums, and a second pass for the standard deviation. Now the extremes come
@@ -213,10 +222,18 @@ Not changed, for the next step:
 
 ## Status of item 7 (branch feat/compress)
 
-Done, opt-in `acq.compress = on` (`docs/fork/compress.md`): FPGA compression at k = floor(samples per column / 4) for
-records up to 1 M points where the dense fast path applies; the newest frame of each batch is read again raw
-(`seq::read_raw_again`) for the record; pairs drawn by `compress::deposit_pairs`. Host: 10 us/div 1 ch 20 -> 299
-frames per batch, decode + draw 117 -> 12.9 us per frame. Unit procedure in compress.md, not run.
+Done, on by default since 2026-12-07 (`acq.compress = off` switches it off, `docs/fork/compress.md`): FPGA
+compression at k = floor(samples per column / 4), from k = 3 (`K_MIN`, 12 until 2026-12-09; 7 for large frames),
+for records up to 1 M points where the dense fast path applies; the
+newest frame of each batch is read again raw (`seq::read_raw_again`) for the record; pairs drawn by
+`compress::deposit_pairs`. Host: 10 us/div 1 ch 20 -> 299 frames per batch, decode + draw 117 -> 12.9 us per frame.
+Unit procedure in compress.md: passed on a DHO804 2026-11-13 (fork rounds 5 and 8). DHO924S 2026-12-08: +23 to +51 %
+at 5 to 50 us/div; the slow time bases lost records (1 ms/div 100 k -50 %) because frame 0's edge check left frames of
+pairs out, fixed since (compress.md, "Why `K_MIN` is 3"). The rerun: 1 ch 5, 10, 50 us/div +56, +45, +35 %, 2 ch
+10 us/div +74 %, 1 ms/div 1 M +53 %, 1 ms/div 100 k level, but 100 and 200 us/div -2.3 and -11.5 % (in the
+acquisition, where the raw read keeps pace with the record). Since then compression is engaged only where it gains
+(`policy::compress::gains`: raw bytes a second of recording above 200 MB/s, or a raw record over 100 k points;
+compress.md "Where it gains"); that rule's own unit run is pending.
 
 ## Status of the UI items (branch perf/ui)
 
@@ -225,15 +242,20 @@ frames per batch, decode + draw 117 -> 12.9 us per frame. Unit procedure in comp
   the comparator state proves it equals the wide search (module comment), else the wide search runs. Guards: equality
   over a synthetic corpus (42 k cases, half answered near), two adversarial fallback frames; ignored timing test, host
   ratio 0.04-0.05 (30 -> 1.4 us at 12.5 k points, 231 -> 8.5 us at 100 k).
-- 6 done, opt-in `perf.place = on` in system.conf (or OOS_PLACE=1 for oos-ui alone): `placement::place` puts the
-  frame loop and GPU helper on cpu4, the hw thread on cpu5; workers run on the A53s. Guard: plan from a fake sysfs
-  tree. xdma interrupts: `rootfs/board/dho/bin/oos-irq-place`, run by `oos-board bring-up` after the cold boot (one
-  fork line in `oos-board`), writes the little-core mask (0xf on the RK3399, from `cpu_capacity`) to
-  `/proc/irq/<n>/smp_affinity` of every `xdma` line in `/proc/interrupts`; a no-op without `perf.place = on`, never
-  fails the bring-up. Checked on the host with a fake /proc and /sys under busybox sh. With poll_mode=1 (the default)
-  there is no xdma interrupt: the completions run in xdma's own per-CPU kernel threads, which the script cannot move
-  (they are bound per CPU); the IRQ step matters with `xdma.params = poll_mode=0` (item 5). Unit check: `top -H -d 1`
-  per core, `/proc/interrupts`, UI frame time with and without the setting.
+- 6 done, on by default since it was verified on the unit (DHO924S, 2026-12-08; ADR 0111): `placement::place` puts
+  the frame loop and GPU helper on cpu4, the hw thread on cpu5; workers run on the A53s. Measured with the same build
+  with and without `perf.place = off`: each thread only on its core, step times and gap p95 lower with placement on
+  (1 ch 1 us/div: step p95 3.9 against 4.8 ms, gap p95 45 against 59 ms), records/s within ±7 %. `perf.place = off`
+  in system.conf (or OOS_PLACE=0 for oos-ui alone) is the way back to the old shared-big-core placement, not to
+  unrestricted affinity: `main.rs` and `start_gpu` still call `pin_to_big_cores`, so the frame loop and the hw
+  thread share cpu4/cpu5 and the GPU helper goes to every core (`to_all_cores`). Guard: plan from a fake sysfs tree.
+  xdma interrupts: `rootfs/board/dho/bin/oos-irq-place`, run by `oos-board bring-up` after the cold boot (one fork
+  line in `oos-board`), writes the little-core mask (0xf on the RK3399, from `cpu_capacity`) to
+  `/proc/irq/<n>/smp_affinity` of every `xdma` line in `/proc/interrupts`; a no-op with `perf.place = off`, never
+  fails the bring-up. Checked on the host with a fake /proc and /sys under busybox sh, and on the unit (2026-12-08:
+  irq 78 to 0xf, nothing with `perf.place = off`). With poll_mode=1 (the default) there is no xdma interrupt: the
+  completions run in xdma's own per-CPU kernel threads, which the script cannot move (they are bound per CPU); the IRQ
+  step matters with `xdma.params = poll_mode=0` (item 5).
 - Acquisition priority and clock floors (idea from fumingcaps' fork, release v0.2.1), default on, verified on the unit
   (DHO924S, 2026-11-25: 62 device tests pass, one thread at FIFO, 1416 MHz and 600 MHz in RUN, back at STOP, 39 °C;
   shown waveforms a second +2 to +7 % at 5 to 200 ns/div):
@@ -241,10 +263,13 @@ frames per batch, decode + draw 117 -> 12.9 us per frame. Unit procedure in comp
   OOS_FIFO=0 turns it off; a refusal is logged once and the thread stays at normal priority). While the hardware
   acquisition runs, `clockfloor` raises the first big core's cpufreq `scaling_min_freq` to the step at or above
   1416000 kHz and the `*.gpu` devfreq `min_freq` to the step at or above 600 MHz, never lowering a higher minimum; STOP
-  and the end of oos-ui write back the values from before (`perf.clocks = off` or OOS_CLOCKS=0 turns it off); a
-  minimum found at one of the floors that this run did not set (oos-ui ended while running) goes to the lowest step.
+  and the end of oos-ui write back the values from before (`perf.clocks = off` or OOS_CLOCKS=0 turns it off).
+  Before raising a minimum, oos-ui saves its prior value in a tmpfs receipt. A restart uses the receipt to recover
+  the exact value. Failed restores keep their entries for retry. The earlier unit test covered ordinary RUN/STOP,
+  not crash recovery. Receipt publication, restart recovery and failed restores have been tested with fake sysfs
+  only, not on hardware.
   The GPU helper's 400 MHz floor goes through the same module. Thermal limits still win (the kernel caps a minimum at
-  the cooling's maximum). Guard: plan and apply against a fake sysfs tree. Unit check: `chrt -p` of the hw thread (or
+  the cooling's maximum). Guard: apply against a fake sysfs tree. Unit check: `chrt -p` of the hw thread (or
   `policy` in `/proc/<pid>/task/<tid>/sched`), `scaling_min_freq` of `cpu4` and `min_freq` of the GPU in RUN and after
   STOP, wfm/s and UI frame time with and without the switches.
 - 4 done, default on, bit-identical: `sparse::draw` replaces `Frame::clone` + `to_record` + `draw_ex` for sparse
@@ -262,6 +287,24 @@ frames per batch, decode + draw 117 -> 12.9 us per frame. Unit procedure in comp
   most one pixel from its picture over 53 set-ups (sines to 0.45 of the sample rate at full scale, a noisy square;
   most pictures differ in a pixel somewhere). One A53 of the unit, 1 channel at 5 ns/div: 347 -> 148 us for the
   3600 points of a frame. Record ends and frames with a sample that is not finite keep `lanczos8`.
+  Since 2026-12-09 the inner points are the kernel `kernels::grid16_fixed` of the board's table (ADR 0083), and
+  both callers (`sparse::draw_points`, `wave::record::resample`) take the board's: on the DHO800/DHO900 NEON, four
+  points a step, their sums turned to f32 together, one load of the window where four points lie before the same
+  sample. The same bits as the reference (`grid16_fixed_equals_its_reference_bit_for_bit`). Host (M1, 3600 points):
+  5.1 -> 2.9 us at 5 ns/div, 6.0 -> 3.4 us at 50 ns/div, 10.9 -> 5.0 us at 0.69 samples a point; not yet measured on
+  the unit.
+  The lines of the 3600 points are the kernel `kernels::line_spans` (`oos_dsp::lines`, ADR 0083) since 2026-12-10: at
+  4 channels and 5 ns/div the drawing of a record was 86 % of the sparse path on the host (M-series, release, per
+  record of four channels: decode 0.26 us, interpolation 12 us, `draw_ex` 79 us, of it 12.7 us a channel in the
+  geometry of `trace_lines`: a branchy walk over all points with a division, four clamps and two roundings at each of
+  the 970 column crossings, all depending on the view and not on the record). The board's version works from a plan
+  of the view kept with the point columns (the runs of points of each column, the fractions of each crossing):
+  the rows in one pass, one min/max a run, the two pieces of a crossing from the planned fractions. The same spans for
+  every input (`the_planned_spans_are_the_reference_spans`, `line_spans_equals_its_reference`; the reference is the
+  per-point walk, moved into `oos-dsp`); it hands over to the reference where a crossing skips a column or a row is
+  not finite or beyond 1e30. Host: the kernel 12.6 -> 7.6 us a channel (`perf_guard_line_spans`), the four channels'
+  `draw_ex` 79 -> 39 us and the record 91 -> 51 us. Not measured on the unit: the division and the branches it
+  removes are not cheaper on an A53, so a gain there is expected, not known.
 - 1, batch pipeline (`drawpipe.rs`), the only draw path of the hardware since 2026-11-18 (ADR 0059; the default since
   2026-11-16, ADR 0029). Until then `acq.pipeline` in system.conf, `OOS_PIPELINE`, Acquire > Draw path and
   `:SYSTem:PIPeline` chose between it and the frames path (every frame through the UI queue, the workers off), which the
@@ -334,6 +377,11 @@ frames per batch, decode + draw 117 -> 12.9 us per frame. Unit procedure in comp
   two frames (frame 0, held from before the arm, and one more in the 25 ms wait for a 16 ms record); frame 0 of a batch
   of up to four is now kept when its edge is at the trigger point (acquisition-start.md, "Frames 0 and 1 of a batch").
   Not yet run on the unit.
+  Later (2026-12-10, DHO924S, main): 1 ch 1 ms/div read 46 records a second (the fork's release v0.2.2: 58, of some 62
+  the record of 16 ms allows). The loss is the rule's 25 ms wait after the first record: a batch of two records is
+  complete 16 ms after the first, and the wait went on to 25 ms for a third due at 32 ms, about 9 ms of every 43.5 ms
+  batch. The fill now ends when no further record can complete in it (`seq::Fill::can_come`,
+  [acquisition-start.md](../protocols/acquisition-start.md)); expected 57 to 58, not yet measured on the unit; the bound counts from the arm for a batch armed ahead and read late.
   `perf_guard_deposit_worker_per_frame` (host M3): one worker costs 0.99-1.09 x the frames mode per frame; 2 workers
   40 k frames/s at 100 ns/div (1408 pt, sparse: 3600 interpolated points per frame), 83 k at 1 us/div, 13.5 k at
   10 us/div. A53 estimate (not measured): about 8x the host per frame (A72 about 4x, A53 about 2x an A72), so 2 A53

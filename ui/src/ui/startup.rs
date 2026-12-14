@@ -48,7 +48,7 @@ fn version_line(build: Option<&str>) -> String {
 impl Ui {
     /// Shows the start-up screen until the file says the start-up is complete.
     pub fn start_up_begin(&mut self, splash: Option<Vec<u32>>) {
-        let version = version_line(std::fs::read_to_string("/etc/oos-build").ok().as_deref());
+        let version = version_line(oos_system::system::running_build());
         self.start_up.screen =
             Some(StartScreen { view: View::default(), uptime: 0.0, done_at: None, dismissed: false, splash, version });
     }

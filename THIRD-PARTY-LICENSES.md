@@ -36,15 +36,17 @@ also holds the parts listed here. Each keeps its own licence.
 | Part | Version | Licence | In the image | Licence text | Source with a release |
 |---|---|---|---|---|---|
 | BusyBox | 1.37.0 | GPL-2.0-only | `/bin/busybox`, static | `busybox`, `GPL-2.0.txt` | `busybox-1.37.0.tar.bz2`; configuration and build script in `rootfs/` (`busybox.config`, `build-busybox.sh`) |
-| GNU C library (glibc) | 2.43 (Ubuntu 2.43-2ubuntu2.4) | LGPL-2.1-or-later; parts under other licences, see `glibc` | linked into `oos-hw`; shared libraries of the GPU helper | `glibc`, `LGPL-2.1.txt` | `glibc_2.43.orig.tar.xz`, `glibc_2.43-2ubuntu2.4.debian.tar.xz`, `.dsc` |
-| GCC runtime (libgcc, libstdc++) | GCC 16 (Ubuntu 16-20260322-1ubuntu1) | GPL-3.0-or-later WITH GCC-exception-3.1 | shared libraries of the GPU helper; libgcc parts in the C programs | `libstdc++`, `GPL-3.0.txt`, `GCC-exception-3.1.txt` | `gcc-16_16-20260322.orig.tar.gz`, `gcc-16_16-20260322-1ubuntu1.debian.tar.xz`, `.dsc` |
+| GNU C library (glibc) | 2.43 (Ubuntu 2.43-2ubuntu2.8) | LGPL-2.1-or-later; parts under other licences, see `glibc` | linked into `oos-hw` and `oos-usbmode`, static; shared libraries of the GPU helper | `glibc`, `LGPL-2.1.txt` | `glibc_2.43.orig.tar.xz`, `glibc_2.43-2ubuntu2.8.debian.tar.xz`, `.dsc` |
+| GCC runtime (libgcc, libstdc++) | GCC 16 (Ubuntu 16-20260322-1ubuntu1.1) | GPL-3.0-or-later WITH GCC-exception-3.1 | shared libraries of the GPU helper | `libstdc++`, `GPL-3.0.txt`, `GCC-exception-3.1.txt` | `gcc-16_16-20260322.orig.tar.gz`, `gcc-16_16-20260322-1ubuntu1.1.debian.tar.xz`, `.dsc` |
+| GCC runtime (libgcc, static parts) | GCC 15 (Ubuntu `libgcc-15-dev` 15.2.0-16ubuntu1), the compiler of the static C programs | GPL-3.0-or-later WITH GCC-exception-3.1 | linked into `oos-hw` and `oos-usbmode` | `GPL-3.0.txt`, `GCC-exception-3.1.txt` | not required: target code under the GCC Runtime Library Exception; the source is Ubuntu's `gcc-15` 15.2.0-16ubuntu1 |
 | Mesa | 26.0.8 | MIT, and the licences its file lists | `libEGL`, `libGLESv2`, `libgbm`, `libgallium` of the GPU helper | `mesa` | `mesa_26.0.8.orig.tar.xz` |
-| libdrm | 2.4.131 (Ubuntu 2.4.131-1) | MIT | shared library of the GPU helper | `libdrm` | `libdrm_2.4.131.orig.tar.xz`, `libdrm_2.4.131-1.debian.tar.xz`, `.dsc` |
+| libdrm | 2.4.134 (Ubuntu 2.4.134-3~ubuntu0.26.04.1) | MIT | shared library of the GPU helper | `libdrm` | `libdrm_2.4.134.orig.tar.xz`, `libdrm_2.4.134-3~ubuntu0.26.04.1.debian.tar.xz`, `.dsc` |
 | zlib | 1.3.1 (Ubuntu 1.3.dfsg+really1.3.1-1ubuntu3.2) | Zlib | shared library of the GPU helper | `zlib` | `zlib_1.3.dfsg+really1.3.1.orig.tar.gz`, `…-1ubuntu3.2.debian.tar.xz`, `.dsc` |
-| e2fsprogs (`e2fsck`) | 1.47.2 | GPL-2.0-only; its libraries LGPL-2.0-only, BSD-3-Clause and MIT, as its notice says | `/bin/e2fsck`, static | `e2fsck`, `GPL-2.0.txt` | `e2fsprogs-1.47.2.tar.xz` |
+| e2fsprogs (`e2fsck`, `mke2fs`, `tune2fs`) | 1.47.2 | GPL-2.0-only; its libraries LGPL-2.0-only, BSD-3-Clause and MIT, as its notice says | `/bin/e2fsck`, `/bin/mke2fs-e2fsprogs` and `/bin/tune2fs-e2fsprogs`, static | `e2fsck`, `GPL-2.0.txt` | `e2fsprogs-1.47.2.tar.xz` |
 | kexec-tools | 2.0.32 | GPL-2.0-only | `/bin/kexec`, static | `kexec-tools` | `kexec-tools-2.0.32.tar.xz` |
-| wpa_supplicant (`wpa_supplicant`, `wpa_cli`) | 2.11 | BSD-3-Clause | `/bin`, static | `wpa_supplicant` | `wpa_supplicant-2.11.tar.gz` |
+| wpa_supplicant (`wpa_supplicant`, `wpa_cli`) | 2.11, with one change: `wpa_config_write_string` writes a value with a `"` in hex (the patch in `rootfs/build-wlan-tools.sh`) | BSD-3-Clause | `/bin`, static | `wpa_supplicant` | `wpa_supplicant-2.11.tar.gz`; the patch and build options in `rootfs/build-wlan-tools.sh` |
 | libnl | 3.11.0 (Alpine `libnl3-static` 3.11.0-r0) | LGPL-2.1-or-later | linked into `wpa_supplicant` and `wpa_cli` | `LGPL-2.1.txt` | `libnl-3.11.0.tar.gz`, `libnl3-musl.patch` (Alpine's one patch) |
+| OpenSSL (`libcrypto` only) | 3.5.10 | Apache-2.0 | linked into `wpa_supplicant` | `Apache-2.0.txt` | `openssl-3.5.10.tar.gz`; build options in `rootfs/build-wlan-tools.sh` |
 | BlueZ (`bluetoothd`, `btmon`) | 5.82 | GPL-2.0-or-later; its libraries LGPL-2.1-or-later | `/bin`, static | `bluez`, `GPL-2.0.txt`, `LGPL-2.1.txt` | `bluez-5.82.tar.xz` |
 | D-Bus (`dbus-daemon`) | 1.16.2 | AFL-2.1 OR GPL-2.0-or-later | `/bin/dbus-daemon`, static | `dbus` | `dbus-1.16.2.tar.xz` |
 | expat | 2.11.0 (Alpine `expat-static` 2.11.0-r0) | MIT | linked into `dbus-daemon` | `expat` | `expat-2.11.0.tar.xz` |
@@ -59,9 +61,10 @@ also holds the parts listed here. Each keeps its own licence.
 | musl | the one of Alpine 3.22 (C programs) and of Rust's musl target (Rust programs) | MIT | linked into `busybox`, `e2fsck`, `kexec`, `wpa_supplicant`, `wpa_cli`, `nft`, `dropbearmulti`, `sftp-server`, `dbus-daemon`, `bluetoothd`, `btmon`, `oos-ui`, `oos-fpgad`, `oos-update` | `musl.txt` | not required |
 | Rust standard library | the toolchain of the build | MIT OR Apache-2.0; parts under other permissive licences | linked into `oos-ui`, `oos-fpgad`, `oos-update` | `rust.txt`, `Apache-2.0.txt` | not required |
 | `libc` crate | as in `ui/Cargo.lock` | MIT OR Apache-2.0 | linked into `oos-ui`, `oos-fpgad`, `oos-update` | `rust.txt`, `Apache-2.0.txt` | not required |
+| Crates of the update: `ed25519-dalek`, `curve25519-dalek`, `subtle`; `sha2`, `digest`, `block-buffer`, `crypto-common`, `hybrid-array`, `typenum`, `cpufeatures`, `cfg-if`, `ed25519`, `signature`; `miniz_oxide`, `adler2` ([tools/crates.txt](tools/crates.txt)) | as in `ui/Cargo.lock` and `fpgad/Cargo.lock` | BSD-3-Clause (the first three); MIT (taken from MIT OR Apache-2.0, MIT OR Zlib OR Apache-2.0); 0BSD (`adler2`) | linked into `oos-ui`, `oos-fpgad`, `oos-update` | `rust-crates.txt` | not required |
 | Roboto (roboto-classic) | as in `ui/tools/fonts/` | Apache-2.0 | its glyphs, drawn into `oos-ui` | `Apache-2.0.txt` ([ui/tools/fonts/LICENSE-Roboto.txt](ui/tools/fonts/LICENSE-Roboto.txt)) | not required |
 
-The versions are those of release 0.2.3. `rootfs/deps.lock` pins the archives the image builds from, with their
+The versions are those of release 0.3.0-rc.1. `rootfs/deps.lock` pins the archives the image builds from, with their
 checksums; the Ubuntu and Alpine packages come from the container images the build scripts name (`ubuntu:26.04`,
 `alpine:3.22`), and a release carries the source packages of the versions that were in its image. Up to 0.1.15 the
 image's BusyBox was Ubuntu's `busybox-static` package, and a release carried its source package and that of the glibc
