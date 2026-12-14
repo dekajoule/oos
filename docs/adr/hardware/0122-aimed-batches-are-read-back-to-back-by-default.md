@@ -64,7 +64,7 @@ back to ADR 0115's held fill and to batches of the live compression armed after 
   later on the mean (ADR 0121). In the flicker reference view in Dots Auto, the display's default, that raises the
   SD of the records a picture from some 6 to 8 % to some 25 %, the largest picture twice the median (at minimum
   persistence some pictures are twice as dense), for 7 % more records a second; whether that is acceptable for the
-  default is the owner's decision, and if it is, the changelog entry says so too.
+  default is the owner's decision, not yet taken, and if it is accepted, the changelog entry says so too.
 - A STOP published with new settings in the same pass as a batch of the live compression armed ahead loses the raw
   final frame and the views read again after it (ADR 0121, held by a host test; on the unit a STOP and a time-base
   change sent together gave the pictures of the switch off). In the Normal sweep no batch of the live compression is
