@@ -101,9 +101,16 @@ fn the_long_press_menus_close_the_measurement_card_they_opened() {
         hold_and_choose(&mut u, free, "Float measurements");
         assert!(u.results_rects().is_some() && u.results_docked().is_none(), "compact {compact}: floating");
         let header = card_header(&u);
+        let counted = |u: &Ui| u.results.rows.first().map_or(0, |row| row.n);
+        let before = counted(&u);
         hold_and_choose(&mut u, header, "Close measurements");
         assert!(!u.results.on && u.results_rects().is_none(), "compact {compact}: the card menu closes it");
         assert!(u.workspace.popup.is_none());
+        // closing hides the card: the statistics are neither cleared nor left behind while it is closed
+        for _ in 0..4 {
+            u.step(0.05);
+        }
+        assert!(counted(&u) > before, "compact {compact}: the statistics count on behind a closed card");
         // the plot's menu offers to close a card that is shown, docked or floating, and to float one that is not
         u.workspace_action(Action::MeasureDock(StripDock::Right));
         u.relayout();

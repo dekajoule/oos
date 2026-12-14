@@ -1181,7 +1181,9 @@ impl Ui {
                 self.results.on = true;
                 self.relayout();
             }
-            // Measure > Statistics Off: the strip shows the measurements again; the card keeps its place for later
+            // the card goes and the strip shows the measurements again, as `:MEASure:STATistic:DISPlay OFF`: the
+            // statistics keep counting (the Statistics item of the Measure menu starts them over), and the card keeps
+            // its place for later
             Action::MeasureClose => {
                 self.results.on = false;
                 self.relayout();

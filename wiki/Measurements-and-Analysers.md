@@ -107,7 +107,9 @@ A long press on the plot (or a right click) offers **Float measurements**, which
 right**, **Dock below**, **Dock left**, **Dock above**, **Add measurements** and **Close measurements**. A docked card
 takes its room from the plot instead of covering the traces, and moves the strip to the same side (**Dock** in the
 Measure settings). Dragging the card by its title moves it; let go of it on an edge of the plot (marked **Dock** while
-you drag) and it docks there. Close is the same as **Statistics Off**.
+you drag) and it docks there. **Close measurements** hides the card as **Statistics Off** does, but the statistics
+keep counting, so a card shown again goes on from where it was (switching **Statistics** in the Measure settings
+starts them over).
 
 A record of more than 262144 points is measured beside the screen, and a row says `Computing` until its value is
 there. While the scope runs and records come faster than they are measured, the rows show the value of the last record
