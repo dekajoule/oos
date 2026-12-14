@@ -190,3 +190,17 @@ fn a_card_dragged_out_of_a_band_stays_under_the_finger() {
         assert!(u.results_docked().is_none(), "{dock:?}: dropped in the plot, it floats");
     }
 }
+
+#[test]
+fn a_floating_card_held_at_the_right_end_of_its_title_moves_with_the_finger_without_a_jump() {
+    let mut u = fresh();
+    u.workspace_action(Action::MeasureFloat);
+    let (head, _) = u.results_rects().unwrap();
+    let (x, y) = (head.right() - 4, head.y + 12);
+    let (dx, dy) = (-120, 80);
+    u.handle(Ev::Touch { id: 0, phase: Phase::Down, x, y });
+    u.handle(Ev::Touch { id: 0, phase: Phase::Move, x: x + dx, y: y + dy });
+    let (moved, _) = u.results_rects().unwrap();
+    assert_eq!((moved.x, moved.y), (head.x + dx, head.y + dy), "the card moved by more than the finger");
+    u.handle(Ev::Touch { id: 0, phase: Phase::Up, x: x + dx, y: y + dy });
+}

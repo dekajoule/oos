@@ -1299,7 +1299,9 @@ impl Ui {
                         // starts under the finger, not at the left end of the band
                         Some((head, body)) => {
                             let w = head.w.min(self.lay().results_w);
-                            Rect::new(x - (x - head.x).min(w - HEADER), head.y, w, head.h + body.h)
+                            // a card of that width already keeps its place under the finger
+                            let left = if head.w > w { x - (x - head.x).min(w - HEADER) } else { head.x };
+                            Rect::new(left, head.y, w, head.h + body.h)
                         }
                         None => return false,
                     },
