@@ -1,5 +1,5 @@
 ::sysinit:/etc/rcS
 ttyS2::respawn:/bin/cttyhack /bin/sh -l
-tty1::respawn:/bin/cttyhack /bin/sh -l
+tty1::respawn:/bin/oos-console
 ::ctrlaltdel:/bin/reboot
 ::shutdown:/bin/oos-data-close close

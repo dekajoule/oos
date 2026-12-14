@@ -99,6 +99,49 @@ class KexecInstallStart(unittest.TestCase):
             self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
             if opted_in and restart_result:
                 self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
+            # Break it catches: an install start that stops without telling the panel to power-cycle (a shell prompt
+            # that looked like a hung update), the installed and the failed case mixed up, or the message after a
+            # warm restart that went through, or in an ordinary start
+            end = d / "tmp/oos-install.end"
+            # the script's paths were moved under the temporary directory, the message's too
+            told = end.read_text().replace(f"{d}/tmp/", "/tmp/").splitlines() if end.exists() else None
+            power = "Switch the scope off at the mains, wait 30 seconds and switch it on again:"
+            if result == 10 and not (opted_in and restart_result == 0):
+                self.assertEqual(told, [
+                    "The update is installed.", power, "its first start follows, and it confirms itself."])
+            elif result != 10 and install:
+                self.assertEqual(told, [
+                    "The update was not installed (why: /tmp/oos-update.log).", power,
+                    "the build before it starts, or stock Android."])
+            else:
+                self.assertIsNone(told)
+
+    # Break it catches: the panel's console showing a shell prompt after an install start, the message again after
+    # Enter, no shell after Enter, or a message or a wait in an ordinary start
+    def test_the_panel_console_shows_the_end_of_an_install_start_until_enter(self):
+        inittab = (ROOT / "rootfs/initramfs/etc/inittab").read_text().splitlines()
+        self.assertIn("tty1::respawn:/bin/oos-console", inittab)
+        # the serial console keeps its shell at once, for the log of a start
+        self.assertIn("ttyS2::respawn:/bin/cttyhack /bin/sh -l", inittab)
+        console = ROOT / "rootfs/initramfs/bin/oos-console"
+        self.assertTrue(os.access(console, os.X_OK))
+        for message, enter in itertools.product((None, "", "The update is installed.\nSwitch off\n"), (True, False)):
+            with self.subTest(message=message, enter=enter), tempfile.TemporaryDirectory() as tmp:
+                d = Path(tmp)
+                if message is not None:
+                    (d / "oos-install.end").write_text(message)
+                env = dict(os.environ, OOS_TMP=str(d), OOS_SHELL="echo SHELL")
+                for run in range(2):
+                    r = subprocess.run(["sh", str(console)], input="\n" if enter else "", capture_output=True,
+                                       text=True, timeout=30, env=env)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                    shown = bool(message) and run == 0
+                    if shown:
+                        self.assertEqual(r.stdout, "\033[2J\033[H\n" + message + "\n(Enter: a shell)\nSHELL\n")
+                    else:
+                        self.assertEqual(r.stdout, "SHELL\n")
+                    # the message only once: after Enter (or the end of input) a respawn is the shell
+                    self.assertEqual((d / "oos-console.shell").exists(), bool(message))
 
     # Break it catches: panic restart or the kicker with the key off, after a one-shot that failed (a restart could
     # start OOS again and again) or only restored the selection unverified, after the counter said no, or in an

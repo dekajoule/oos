@@ -299,13 +299,14 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 
 1. `Linux` (uptime at the start of rcS).
 2. `oos-oneshot` (boot magic back to `KRNL` through `oos-update disarm`, without update state), as the very first
-   program, with the guarded shell fallback above if disarm fails, so a hanging new build on trial is followed by
-   stock at the next power-on (`update.md`), then the start count of 4c. A successful kexec install ends rcS
-   before the clock trial and board start-up, waiting for a power cycle. With `update.warm_restart = on` it instead
-   closes the data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
+   program, with the guarded shell fallback above if disarm fails, so a hanging new build on trial is followed by stock
+   at the next power-on (`update.md`), then the start count of 4c. A successful kexec install ends rcS before the clock
+   trial and board start-up, waiting for a power cycle; the panel then shows what to do in place of a shell prompt
+   (`oos-console`, [updates](update.md#trial-start-by-kexec)). With `update.warm_restart = on` it instead closes the
+   data partition and restarts warm (not yet verified on hardware); that warm start is the first trial
    ([updates](update.md)). A failed install also ends rcS before the experimental ADC clock check or board start-up.
-   Only an accepted [install word](update.md#install-word) makes an install start; with a rejected one rcS continues
-   as an ordinary start. With `boot.card_bus = sdr104` (or a receipt left) `oos-update card` comes next: a card trial
+   Only an accepted [install word](update.md#install-word) makes an install start; with a rejected one rcS continues as
+   an ordinary start. With `boot.card_bus = sdr104` (or a receipt left) `oos-update card` comes next: a card trial
    restarts by kexec here ([the SDR104 trial](#the-sdr104-trial-receipt)).
    On an ordinary start with `boot.watchdog = on`, the hardware watchdog and panic restart come next
    ([below](#watchdog-and-panic-restart)).

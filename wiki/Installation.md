@@ -267,7 +267,8 @@ More detail:
 By default OOS is **one-shot**: every start of OOS restores the stock boot, so the **next power-on starts the stock
 system**. This is the safe mode for a new installation.
 
-An update through kexec first installs from its kexec start, then waits for a power cycle into its trial start.
+An update through kexec first installs from its kexec start, then waits for a power cycle into its trial start
+(the screen says so; under 0.3.0-rc.1 it showed a shell prompt instead).
 With `update.warm_restart = on` in `/oos/system.conf`, it restarts warm automatically (off by default until verified
 on hardware). The install start does not run acquisition. A start whose kernel command line has a malformed
 [install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word) is an ordinary start,

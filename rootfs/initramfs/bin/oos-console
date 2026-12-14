@@ -1,0 +1,17 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# oos-console - the shell on the panel's console (inittab, tty1). An install start of an update (docs/update.md, "Trial
+# start by kexec") ends rcS before oos-ui and leaves what to do next in /tmp/oos-install.end: until Enter is pressed
+# the panel shows that, not a shell prompt, which looked like an update that hung or failed. Every other start, and
+# the console after Enter, gets the shell as before.
+T=${OOS_TMP:-/tmp}
+if [ -s "$T/oos-install.end" ] && [ ! -e "$T/oos-console.shell" ]; then
+	# the screen cleared, so that the kernel's last lines above are not read as the end of the update
+	printf '\033[2J\033[H\n'
+	cat "$T/oos-install.end"
+	printf '\n(Enter: a shell)\n'
+	read -r _
+	: > "$T/oos-console.shell"
+fi
+exec ${OOS_SHELL:-/bin/cttyhack /bin/sh -l}

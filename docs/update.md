@@ -96,9 +96,13 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
    judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10. Only with
    `update.warm_restart = on` does rcS close the data partition and request a warm restart. By default it ends rcS
-   and waits for a power cycle. Both paths end before starting the board, UI or watcher. The DHO board also skips
-   FPGA boot and acquisition whenever the kernel command line carries an accepted [install word](#install-word),
-   including a failed install.
+   and waits for a power cycle. Both paths end before starting the board, UI or watcher. An install start that ends
+   rcS (installed, failed, or a warm restart that failed) leaves `/tmp/oos-install.end`, and the panel's console
+   (`oos-console`, the `tty1` line of `etc/inittab`) clears the screen and shows it: installed or not, and to switch
+   the scope off and on, in place of a shell prompt, which looked like an update that hung or failed. Enter gives
+   the shell; the serial console has its shell at once. Host-tested only, not yet verified on hardware. The DHO
+   board also skips FPGA boot and acquisition whenever the kernel command line carries an accepted
+   [install word](#install-word), including a failed install.
    The next ordinary start is the first trial start, confirmed or rolled back as for any trial. If
    the install fails in its write of `recovery`, the previous build is written back at once. If recovery was written
    and read back whole and only the state save after it failed, nothing is written back: the receiver settles the
@@ -423,8 +427,9 @@ Install on a running OOS:
   the safety net of the kexec start (below). A dry run without `--execute` never starts the kexec restart, with or
   without `--no-kexec` (`kexec_stage` returns before it)
 
-The scope restarts into the new build by kexec, which installs itself (about a minute), then stops. Power-cycle
-into its trial start; System > Update shows the result. With `update.warm_restart = on`, the install instead
+The scope restarts into the new build by kexec, which installs itself (about a minute), then stops: the screen says
+"The update is installed" and to switch the scope off and on. Power-cycle into its trial start; System > Update shows
+the result. With `update.warm_restart = on`, the install instead
 restarts warm automatically into the trial start. If the screen stays dark after that restart, power-cycle:
 the previous build starts if the install did not finish. A package without `trial kexec`, `--no-kexec`
 and `--new-dt` write the image directly: then power-cycle to start it on trial.
