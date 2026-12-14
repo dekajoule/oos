@@ -22,6 +22,9 @@ starts OOS once more at the next power-on. When OOS works for you, set **System 
 - **Plot:** the waveforms. Drag offset, delay and trigger level, pinch to zoom. The button with four corners at its top right gives the plot the whole screen (below). A Math FFT is moved the same way once it has the plot: tap its label at the top right (a white rim shows it is selected; tap again or touch a channel to let it go), or give it a window of its own, or open its Math menu. Then one finger moves its centre (sideways) or its offset (up and down), and two fingers its span and its scale; widening the span to half the sample rate shows the whole band again.
 - **Strip:** the measurements.
 - **Cards:** Menu, channels, logic analyser, generator, time base and trigger. Tap a card for its settings.
+- **Long press** on the plot (or a right click): a menu with the trace layout, zoom, run and stop, the measurement
+  card, the trigger source and **Sources**. Sources switches channels and references on and off, and opens the logic
+  analyser and the generator on the models that have them (the LA port: DHO900; the generator: the S models).
 
 In roll mode, STOP freezes the latest record and stops the stream. RUN or SINGLE starts a fresh roll screen.
 Only the newest roll picture waits for drawing, so leaving roll stopped does not accumulate pictures in memory.

@@ -610,6 +610,38 @@ mod tests {
     }
 
     #[test]
+    fn the_sources_popup_offers_the_logic_analyser_and_the_generator_only_on_models_that_have_them() {
+        // #1175: a DHO804 has neither, a DHO914 the LA port only, a DHO924S both
+        let want = [
+            ("DHO802", false, false),
+            ("DHO804", false, false),
+            ("DHO812", false, false),
+            ("DHO814", false, false),
+            ("DHO824", false, false),
+            ("DHO914", true, false),
+            ("DHO914-EDU", true, false),
+            ("DHO914S", true, true),
+            ("DHO924", true, false),
+            ("DHO924S", true, true),
+        ];
+        for (model, la, generator) in want {
+            let caps = oos_hal::model::lookup(model).unwrap();
+            let rows: Vec<String> = Ui::aux_source_rows(&caps).into_iter().map(|(label, _)| label).collect();
+            assert_eq!(rows.contains(&"Logic analyser".to_string()), la, "{model}: {rows:?}");
+            assert_eq!(rows.contains(&"Generator".to_string()), generator, "{model}: {rows:?}");
+            assert_eq!(rows.len(), la as usize + generator as usize, "{model}: {rows:?}");
+        }
+        // the popup itself takes the unit's model (the host's is a DHO924S) and lists every channel of it
+        let mut ui = mixed();
+        ui.workspace_action(Action::Sources);
+        let rows: Vec<String> = ui.workspace.popup.take().unwrap().rows.into_iter().map(|(label, _)| label).collect();
+        let caps = &oos_hal::model::platform().caps;
+        assert_eq!(rows.contains(&"Logic analyser".to_string()), caps.la);
+        assert_eq!(rows.contains(&"Generator".to_string()), caps.has_gen());
+        assert_eq!(rows.iter().filter(|label| label.starts_with("CH")).count(), n_ch());
+    }
+
+    #[test]
     fn fit_record_context_action_stays_on_screen_with_all_sources() {
         let mut ui = mixed();
         for i in 0..NREF {
@@ -1002,9 +1034,20 @@ impl Ui {
                 ));
             }
         }
-        rows.push(("Logic analyser".into(), Action::Menu(MenuId::La)));
-        rows.push(("Generator".into(), Action::Menu(MenuId::Afg)));
+        rows.extend(Self::aux_source_rows(&oos_hal::model::platform().caps));
         self.popup(x, y - rows.len() as i32 * 30 - 8, rows);
+    }
+    /// The logic analyser and generator rows of the Sources popup: only what the model has, as the start menu and
+    /// the card bar ask it (`caps.la`, `caps.has_gen()`).
+    fn aux_source_rows(caps: &oos_hal::model::Caps) -> Vec<(String, Action)> {
+        let mut rows = Vec::new();
+        if caps.la {
+            rows.push(("Logic analyser".into(), Action::Menu(MenuId::La)));
+        }
+        if caps.has_gen() {
+            rows.push(("Generator".into(), Action::Menu(MenuId::Afg)));
+        }
+        rows
     }
     /// Mouse right-click and a stationary touch hold take the exact same path.
     pub fn context_menu(&mut self, x: i32, y: i32) {
