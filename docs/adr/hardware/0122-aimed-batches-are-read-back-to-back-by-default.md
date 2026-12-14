@@ -62,9 +62,11 @@ back to ADR 0115's held fill and to batches of the live compression armed after 
 
 - The pictures of those views hold one batch or two (24 or 48 records at 4 ch 10 us/div) and come a quarter of a step
   later on the mean (ADR 0121). In the flicker reference view in Dots Auto, the display's default, that raises the
-  SD of the records a picture from some 6 to 8 % to some 25 %, the largest picture twice the median (at minimum
-  persistence some pictures are twice as dense), for 7 % more records a second; whether that is acceptable for the
-  default is the owner's decision, not yet taken, and if it is accepted, the changelog entry says so too.
+  SD of the records a picture from 6.2 % to 25.1 %, the largest picture twice the median: at minimum persistence
+  some pictures hold two batches and are twice as dense as the others. In return that view reads 7 % more records a
+  second, and 4 ch 10 us/div some 17 % more. The owner decided on 14 December 2026 to accept this trade for the
+  default; `acq.flow = off` in `/oos/system.conf` (or `OOS_FLOW=0`) is the way back to even pictures. The changelog
+  entry names the trade.
 - A STOP published with new settings in the same pass as a batch of the live compression armed ahead loses the raw
   final frame and the views read again after it (ADR 0121, held by a host test; on the unit a STOP and a time-base
   change sent together gave the pictures of the switch off). In the Normal sweep no batch of the live compression is
