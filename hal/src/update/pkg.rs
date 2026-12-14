@@ -272,7 +272,8 @@ pub fn verify<'a>(pkg: &'a [u8], keys: &[[u8; 32]]) -> Result<(Header, &'a [u8])
         ));
     }
     if end < pkg.len() {
-        return Err(format!("package has {} trailing bytes after the image", pkg.len() - end));
+        let n = pkg.len() - end;
+        return Err(format!("package has {} trailing byte{} after the image", n, if n == 1 { "" } else { "s" }));
     }
     let img = &pkg[h.data_offset..end];
     let mut s = Sha256::new();

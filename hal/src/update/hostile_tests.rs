@@ -61,7 +61,9 @@ fn hostile_update_rejects_trailing_bytes_before_hashing() {
     let (header, _) = pkg::verify(&trailing, &keys).unwrap();
     trailing[header.data_offset] ^= 1;
     trailing.push(0);
-    assert_eq!(pkg::verify(&trailing, &keys).unwrap_err(), "package has 1 trailing bytes after the image");
+    assert_eq!(pkg::verify(&trailing, &keys).unwrap_err(), "package has 1 trailing byte after the image");
+    trailing.push(0);
+    assert_eq!(pkg::verify(&trailing, &keys).unwrap_err(), "package has 2 trailing bytes after the image");
 }
 
 /// `pkg::parse_keys` (`/etc/oos/trusted-keys`, a file of the image): returns for any text; every key it gives is the
