@@ -400,7 +400,8 @@ impl Fold {
 /// Whole-map drawing straight from a frame's samples or read-out words (from the DHO804 fork, PR #7): the minimum
 /// and maximum of a column through the board's kernel table (ADR 0083), the spans added column by column or in a
 /// vectorised row sweep, dots in runs.
-/// The live picture goes through the bands above (`spans`, `diff_span`, `fold_t`); these serve the min/max
+/// The live picture goes through the bands above (`spans`, `diff_span`, `fold_t`; dots `deposit_dots_t`,
+/// `fold_dots_t`); these serve the min/max
 /// compression, the frame statistics and the tests, and are the reference for both.
 pub mod whole {
     use super::Map;

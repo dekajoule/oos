@@ -158,8 +158,8 @@ pub fn fold_packed_bands(
 /// The layout, the geometry and the dirty range are those of `fold_packed_bands`; the closing row is not used. The
 /// entries are pixels, not differences: no prefix sum runs across them, so nothing can wrap, however many dots one
 /// pixel collected, and the map ends as with the direct saturating adds of every dot (all weights are positive). Only
-/// the rows of `rows` are added and cleared; the dots must lie within them. Invalid buffer geometry leaves both
-/// buffers untouched.
+/// the rows of `rows` are added and cleared; the dots must lie within them. A row with no dot in a band passes the
+/// map by. Invalid buffer geometry leaves both buffers untouched.
 pub fn fold_dot_bands(
     map: &mut [u16],
     acc: &mut [u16],
@@ -177,6 +177,9 @@ pub fn fold_dot_bands(
         for row in rows.clone() {
             let offset = row * width + column;
             let cells = &mut band[row * band_width..(row + 1) * band_width];
+            if cells.iter().all(|&cell| cell == 0) {
+                continue;
+            }
             for (pixel, cell) in map[offset..offset + band_width].iter_mut().zip(cells) {
                 *pixel = pixel.saturating_add(std::mem::take(cell));
             }

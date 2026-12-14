@@ -51,8 +51,9 @@ pub(crate) struct FastPath {
     pub n: f32,
     /// the merge's wait for a batch due in the step (ms, smoothed; `Pipe::await_due`), a part of `FrameTimes::step`
     pub wait: f32,
-    /// the collected differences per channel (`fastdraw::diff_span`), zero between screens
-    acc: [Vec<u16>; NCH],
+    /// the collected frames per channel, lines as differences (`fastdraw::diff_span`), dots as saturating pixels
+    /// (`oos_dsp::columns::dot_span`); zero between screens
+    pub(super) acc: [Vec<u16>; NCH],
 }
 
 impl Default for FastPath {
@@ -1586,8 +1587,8 @@ impl Ui {
                 }
             }
         }
-        // the maps: each channel's frames collected as differences (`fastdraw::diff_span`), in bands of columns so one
-        // channel alone also spreads over the cores, then summed into the map once
+        // the maps: each channel's frames collected (`fast_deposit_t`: lines as differences, dots as pixels), in bands
+        // of columns so one channel alone also spreads over the cores, then added to the map once
         let m = &self.m;
         let on: Vec<usize> = (0..NCH).filter(|&c| m.ch[c].on).collect();
         for &c in &on {

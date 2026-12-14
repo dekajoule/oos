@@ -27,10 +27,16 @@ fn step_frames(count: usize, n: usize, dt: f64) -> Vec<crate::board::Frame> {
 }
 
 /// Channel 1's map of the fast path for `frames` with dots on or off, with the helpers and on the frame loop's
-/// thread alone, each equal to the direct saturating adds; returns that map. `dense`: the frames are placed as raw
-/// samples, else as screen records.
+/// thread alone, each equal to the direct saturating adds and leaving nothing collected; returns that map. `dense`:
+/// the frames are placed as raw samples, else as screen records.
 fn fast_map(frames: &[crate::board::Frame], tdiv: f64, dots: bool, dense: bool) -> Vec<u16> {
+    fast_map_in(frames, tdiv, dots, dense, AcqMode::Normal)
+}
+
+/// `fast_map` in acquisition mode `acq`.
+fn fast_map_in(frames: &[crate::board::Frame], tdiv: f64, dots: bool, dense: bool, acq: AcqMode) -> Vec<u16> {
     let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    ui.m.acq = acq;
     ui.m.tscale = tscales().iter().position(|&x| (x as f64 - tdiv).abs() < tdiv * 1e-3).unwrap();
     ui.m.trig_level = 0.0;
     ui.m.ch[0].offset = 0.0;
@@ -55,6 +61,7 @@ fn fast_map(frames: &[crate::board::Frame], tdiv: f64, dots: bool, dense: bool) 
         ui.fast_draw_all(frames.to_vec(), helpers);
         let differ = ui.ph.map[0].iter().zip(&want).filter(|(a, b)| a != b).count();
         assert_eq!(differ, 0, "dots {dots} dense {dense} helpers {helpers}: pixels differ from the saturating adds");
+        assert!(ui.fast.acc.iter().flatten().all(|&x| x == 0), "dots {dots} helpers {helpers}: left collected");
     }
     want
 }
@@ -72,6 +79,30 @@ fn dense_dots_saturate_instead_of_wrapping() {
 fn sparse_dots_match_the_direct_adds() {
     let map = fast_map(&step_frames(24, 2_000, 0.8e-9), 1e-7, true, false);
     assert!(map.iter().any(|&x| x > FAST_WEIGHT), "no pixel took more than one dot");
+}
+
+/// Dots of min/max pairs (Peak detect below the full rate): each pair a span of rows, tall for a fast sine, into
+/// the same saturating pixels.
+#[test]
+fn peak_pair_dots_match_the_direct_adds() {
+    let (n, dt) = (62_500usize, 1.6e-9);
+    let frames: Vec<crate::board::Frame> = step_frames(8, n, dt)
+        .into_iter()
+        .map(|mut f| {
+            let seq = f.seq as f64;
+            f.ch[0] =
+                (0..n).map(|k| (2.0 * (k as f64 * dt * 3.1e6 * std::f64::consts::TAU + seq).sin()) as f32).collect();
+            f
+        })
+        .collect();
+    let map = fast_map_in(&frames, 1e-5, true, false, AcqMode::Peak);
+    let lit = map.iter().filter(|&&x| x > 0).count();
+    assert!(lit > 20 * ui_width(), "pairs drew {lit} pixels, not tall spans");
+}
+
+/// The width of the main picture of a new screen.
+fn ui_width() -> usize {
+    Ui::new(Source::Hw { shared: Default::default(), seen: 0 }).ph.w
 }
 
 /// Lines keep their differences: a full queue of frames (`QUEUE_MAX`, the most one call folds) stays within the
