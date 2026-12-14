@@ -105,6 +105,13 @@ exit "$CARGO_EXIT"
         self.assertIn("Cargo test executable is missing", result.stderr)
         self.assert_no_staging_or_vm()
 
+    def test_non_executable_test_file_is_rejected(self):
+        self.binary.chmod(0o644)
+        result = self.run_launcher([self.artifact()])
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Cargo test executable is missing or not executable", result.stderr)
+        self.assert_no_staging_or_vm()
+
     def test_single_matching_test_executable_is_staged(self):
         result = self.run_launcher([
             self.artifact(name="dependency"), self.artifact(test=False),
@@ -115,8 +122,6 @@ exit "$CARGO_EXIT"
         args = (self.root / "cargo-args").read_text().splitlines()
         self.assertEqual(args[args.index("--target") + 1], "aarch64-unknown-linux-musl")
         self.assertIn("--no-run", args)
-        target = Path(args[args.index("--target-dir") + 1])
-        self.assertTrue(target.is_relative_to(self.root / "tmp/oos-wlan-sim"))
-        self.assertFalse(target.parent.exists())
+        self.assertEqual(list((self.root / "tmp/oos-wlan-sim").glob("build.*")), [])
         self.assertEqual((self.root / "staged").read_bytes(), self.binary.read_bytes())
         self.assertTrue((self.root / "vm-started").exists())

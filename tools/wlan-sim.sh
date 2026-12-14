@@ -15,7 +15,7 @@ run=$(mktemp -d "$w/build.XXXXXX")
 trap 'rm -rf "$run"' EXIT
 trap 'exit 1' HUP INT TERM
 (cd "$root/ui" && PATH="$HOME/.cargo/bin:$PATH" cargo test --target aarch64-unknown-linux-musl --no-run \
-	--target-dir "$run/target" --message-format=json-render-diagnostics) > "$run/cargo.json"
+	--message-format=json-render-diagnostics) > "$run/cargo.json"
 test_binary=$(python3 -c '
 import json
 import sys
