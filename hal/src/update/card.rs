@@ -377,4 +377,40 @@ mod tests {
         let changed = after.iter().zip(&original).position(|(a, b)| a != b);
         assert_eq!(changed, None, "first changed byte, counted from the lower guard sector");
     }
+
+    /// An offset plus length that wraps the 64-bit address is refused with the overflow error, before the card is
+    /// seeked or written. The data partition and both
+    /// guard sectors stay as they were.
+    #[test]
+    fn a_range_that_wraps_the_address_is_refused_before_any_write() {
+        let path = std::env::temp_dir().join(format!("oos-card-wrap-{}", std::process::id()));
+        let mut image = OpenOptions::new().create_new(true).read(true).write(true).open(&path).unwrap();
+        let mut card = Card::open(&path, true).unwrap();
+        std::fs::remove_file(&path).unwrap();
+
+        let sector = SECTOR as usize;
+        let data_len = (ACTIVE.layout.oosdata_sectors * SECTOR) as usize;
+        let mut original = vec![0x5a; data_len + 2 * sector];
+        original[..sector].fill(0xc3);
+        original[sector + data_len..].fill(0x3c);
+        image.seek(SeekFrom::Start(OOSDATA_LBA * SECTOR - SECTOR)).unwrap();
+        image.write_all(&original).unwrap();
+        image.seek(SeekFrom::Start(PARM_LBA * SECTOR)).unwrap();
+        write!(image, "PARM {}", ACTIVE.parm_marks.join(" ")).unwrap();
+        card.check_layout().unwrap();
+        let size = image.metadata().unwrap().len();
+
+        let payload = [0xa5; SECTOR as usize];
+        for area in ["boot", "recovery", "rollback", "fallback"] {
+            // the smallest offset whose end wraps to zero, and the largest offset
+            for offset in [u64::MAX - payload.len() as u64 + 1, u64::MAX] {
+                let err = card.write_checked(area, offset, &payload).unwrap_err();
+                assert_eq!(err, "storage range overflow", "{area} at {offset}");
+            }
+        }
+        assert_eq!(image.metadata().unwrap().len(), size, "the card was not extended");
+        let after = card.read(OOSDATA_LBA - 1, original.len()).unwrap();
+        let changed = after.iter().zip(&original).position(|(a, b)| a != b);
+        assert_eq!(changed, None, "first changed byte, counted from the lower guard sector");
+    }
 }
