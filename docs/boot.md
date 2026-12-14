@@ -348,7 +348,9 @@ from `/etc/oos-board` ([porting.md](porting.md)):
 One-shot disarm and data mounting each wait up to ten seconds for their card node. A missing node stops that step
 with an error. The bounded waits are host-tested, not yet verified on hardware.
 
-**First format.** `oos-mount-data` formats the data partition only when all of its 16 MiB read back as zero, and it
+**First format.** `oos-mount-data` first checks the geometry: a partition or a board description with fewer than the
+32768 sectors (16 MiB) of the layout is refused before anything is read or written, and the message names the missing
+sectors first. It formats the data partition only when all of its 16 MiB read back as zero, and it
 finishes a first format that a power loss interrupted. Any other content is left alone, unmounted. e2fsprogs' `mke2fs`
 (`/bin/mke2fs-e2fsprogs`, built with `e2fsck` by `rootfs/build-fsck.sh`) makes the filesystem in RAM from a random UUID,
 a random hash seed and the current time: ext2, with the options of the builds before the journal, so that an older
