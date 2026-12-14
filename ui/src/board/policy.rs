@@ -47,7 +47,16 @@ impl Switch {
     pub fn of(&self, env: Option<&str>, conf: &str) -> Option<bool> {
         match self.read {
             Read::Fn(_) => None,
-            Read::Unless(off) => Some(!off.of(env, conf)),
+            Read::Unless(_) => Some(self.read_by(|f| f.of(env, conf))),
+        }
+    }
+
+    /// The switch's rule, its flag read by `set` (`get`: the environment and the files; `of`: given ones): one place
+    /// for both, so the tests of `of` hold what `get` reads.
+    fn read_by(&self, set: impl FnOnce(&crate::sysconf::Flag) -> bool) -> bool {
+        match self.read {
+            Read::Fn(read) => read(),
+            Read::Unless(off) => !set(off),
         }
     }
 
@@ -57,10 +66,7 @@ impl Switch {
         if let Some(on) = FORCED.with(|f| f.borrow().iter().find(|x| x.0 == self.id()).map(|x| x.1)) {
             return on;
         }
-        *self.on.get_or_init(|| match self.read {
-            Read::Fn(read) => read(),
-            Read::Unless(off) => !off.get(),
-        })
+        *self.on.get_or_init(|| self.read_by(crate::sysconf::Flag::get))
     }
 
     /// Sets the switch for the calling thread, `None` back to `read` (tests).
