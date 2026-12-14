@@ -183,6 +183,9 @@ struct Own {
     bank: u32,
     seq: u64,
     single_done: bool,
+    /// the screen's stamp when it stopped: its request from before STOP is not armed again until a release moves the
+    /// stamp (`Source::hw_hold`: RUN or SINGLE after a STOP is a new acquisition even with the settings unchanged)
+    held_stamp: Option<u64>,
     waiting: bool,
     /// a capture or its playback was started and not stopped since
     busy: bool,
@@ -217,6 +220,7 @@ impl Own {
             bank: 0,
             seq: 0,
             single_done: false,
+            held_stamp: None,
             waiting: false,
             busy: false,
         })
@@ -357,10 +361,14 @@ impl Own {
             self.idle(io);
             let mut g = lock(out);
             g.final_ack = g.final_req;
-            g.want = None;
+            self.held_stamp = Some(g.stamp);
             self.single_done = false;
             return Ok(Pass::Held);
         }
+        if self.held_stamp.is_some() && self.held_stamp == Some(lock(out).stamp) {
+            return Ok(Pass::Held);
+        }
+        self.held_stamp = None;
         if now.single && self.single_done {
             return Ok(Pass::Held);
         }
@@ -884,6 +892,7 @@ mod tests {
             bank: 0,
             seq: 0,
             single_done: false,
+            held_stamp: None,
             waiting: false,
             busy: false,
         }
@@ -1324,7 +1333,9 @@ mod tests {
         let mut o = own();
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert!(b.log.is_empty() && lock(&out).final_ack == 4);
+        // the SINGLE's release, with the stamp it moved (`Source::hw_hold`)
         let out = shared(want(false, true));
+        lock(&out).stamp = 1;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         let w: Vec<(u32, u32)> = b.log[..3].iter().map(|x| (x.1, x.2)).collect();
         assert_eq!(w, [(0x226c, 0), (0x2274, 0x1312d0), (0x2270, 0x2faf080)], "NORMAL first, as the stock sweep");
@@ -1334,12 +1345,12 @@ mod tests {
         assert_eq!(b.log.len(), n, "nothing armed until the screen stops");
         lock(&out).hold = true;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
-        assert!(lock(&out).want.is_none(), "STOP empties what the screen asked");
         lock(&out).hold = false;
         let n = b.log.len();
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held, "released, nothing published yet");
         assert_eq!(b.log.len(), n, "nothing armed on the settings from before STOP");
-        lock(&out).want = Some(want(false, true));
+        // the release publishes the request with a stamp moved (`Source::hw_hold`)
+        lock(&out).stamp += 1;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1), "the next SINGLE");
         assert_eq!(writes(&b, 0x226c), [0], "the sweep written once");
     }
@@ -1464,6 +1475,7 @@ mod tests {
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Held);
         assert_eq!(stops(&b), before + 3, "no second one");
         let out = shared(want(false, true));
+        lock(&out).stamp = 1;
         b.ready = 1;
         assert_eq!(o.pass(&mut b, &out, &mut ok).unwrap(), Pass::Published(1));
         let last = b.log.iter().rposition(|x| x.0 == 'c').unwrap();
