@@ -5,7 +5,7 @@
 //! the direct saturating adds of every frame (`fast_deposit`): the map is the same however much a call puts on one
 //! pixel. The other tests of the fast path are in `acquisition_tests.rs`.
 
-use super::acquire::{fast_deposit, fast_plan, FastPlan, FAST_WEIGHT};
+use super::acquire::{fast_deposit, fast_plan, lines_groups, spans_per_column, FastPlan, FAST_WEIGHT};
 use super::*;
 
 /// Frames of a step at sample `pre` with flat stretches on both sides: the samples of a column land on one row.
@@ -115,4 +115,57 @@ fn lines_of_a_full_queue_stay_exact() {
     let sparse = fast_map(&step_frames(full, 2_000, 0.8e-9), 1e-7, false, false);
     let most = sparse.iter().max().map_or(0, |&x| x as usize);
     assert!((full * FAST_WEIGHT as usize..=full * 2 * FAST_WEIGHT as usize).contains(&most), "{most}");
+}
+
+/// The groups the lines of `frames` are folded in (`lines_groups`) under the view of `fast_map`: each sums to at
+/// most 65,535 on a pixel, and together they hold every frame in order.
+fn groups_of(frames: &[crate::board::Frame], tdiv: f64) -> Vec<std::ops::Range<usize>> {
+    let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+    ui.m.tscale = tscales().iter().position(|&x| (x as f64 - tdiv).abs() < tdiv * 1e-3).unwrap();
+    ui.m.ch[0].offset = 0.0;
+    let (w, h) = (ui.ph.w, ui.ph.h);
+    let placed: Vec<_> =
+        frames.iter().map(|f| fast_plan(&ui.m, w, h, &std::sync::Arc::new(f.clone()), [false; NCH])).collect();
+    let groups = lines_groups(&placed);
+    assert_eq!(groups.first().map(|g| g.start), Some(0));
+    assert_eq!(groups.last().map(|g| g.end), Some(frames.len()));
+    for (g, next) in groups.iter().zip(groups.iter().skip(1)) {
+        assert_eq!(g.end, next.start);
+    }
+    for g in &groups {
+        let sum: usize = placed[g.clone()].iter().map(|p| spans_per_column(&p.plan) * FAST_WEIGHT as usize).sum();
+        assert!(sum <= u16::MAX as usize, "{g:?}: {sum}");
+    }
+    groups
+}
+
+/// Lines of records broken by samples that are not finite: many runs a record, so a full queue is folded in several
+/// groups, each exact, and the map equals the direct adds. A full queue of whole frames is one group.
+#[test]
+fn lines_with_gaps_fold_in_groups_that_cannot_wrap() {
+    let full = crate::board::QUEUE_MAX;
+    let mut frames = step_frames(full, 2_000, 0.8e-9);
+    for f in &mut frames {
+        for (k, x) in f.ch[0].iter_mut().enumerate() {
+            if k % 40 == 7 {
+                *x = f32::NAN;
+            }
+        }
+    }
+    assert!(groups_of(&frames, 1e-7).len() > 1, "the gaps did not split the queue");
+    fast_map(&frames, 1e-7, false, false);
+    for (n, dt, tdiv) in [(2_000, 0.8e-9, 1e-7), (12_500, 0.8e-9, 1e-6)] {
+        let groups = groups_of(&step_frames(full, n, dt), tdiv);
+        assert_eq!((groups.len(), groups[0].clone()), (1, 0..full), "{tdiv} s/div");
+    }
+}
+
+/// More frames in one call than fit the differences (2,800 dense frames, one span a column each: 67,200 on a pixel of
+/// the flat stretch): folded in two groups, the pixel saturates as with the direct adds instead of wrapping.
+#[test]
+fn lines_beyond_the_bound_fold_in_groups() {
+    let frames = step_frames(2_800, 3_000, 0.4e-9);
+    assert_eq!(groups_of(&frames, 1e-7), vec![0..2_730, 2_730..2_800]);
+    let map = fast_map(&frames, 1e-7, false, true);
+    assert_eq!(map.iter().max(), Some(&u16::MAX));
 }
