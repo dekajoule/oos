@@ -632,7 +632,7 @@ fn a_reference_is_measured_while_a_queried_channel_runs() {
 /// own measurement of the shown record, which `Ui::meas_set` puts into `measured` at 10 and 90 %: Rise at 20 and 80 %
 /// of a trapezoid whose edges take 1000 samples (2 us) reads 1.2 us, not the 1.6 us between 10 and 90 %.
 #[test]
-fn the_value_of_the_record_before_is_the_analysis_whose_settings_were_checked() {
+fn a_queried_value_of_the_record_before_is_the_analysis_whose_settings_were_checked() {
     let mut u = bench(true);
     u.m.meas.clear();
     (u.m.meas_lpct, u.m.meas_hpct) = (0.2, 0.8);

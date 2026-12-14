@@ -1302,7 +1302,8 @@ mod acquisition_tests;
 mod average_native_tests;
 #[cfg(test)]
 mod menu_tests;
-#[cfg(test)]
+// on the DHO800/DHO900's own frames and board: the MHO900 build runs its board's tests (`board::mho`)
+#[cfg(all(test, oos_board = "dho"))]
 mod newest_counted_once_tests;
 #[cfg(test)]
 mod stop_mode_tests;

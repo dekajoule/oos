@@ -63,10 +63,10 @@ mod refine;
 mod stats_epoch;
 use fold::{add_rows, fold, Rows};
 use ledger::{Charge, Home, Ledger, Owner};
-#[cfg(test)]
+#[cfg(all(test, oos_board = "dho"))]
 use maps::{add_map, any_count, clear_map, BLOCK};
 pub use refine::refine_edge;
-#[cfg(test)]
+#[cfg(all(test, oos_board = "dho"))]
 use refine::WIDE;
 
 /// Trigger statistics of the fast path (`FastPath::edges`, `FastPath::off`).
@@ -1947,7 +1947,8 @@ pub mod average;
 use average::average_frame;
 mod average_codes;
 
-#[cfg(test)]
+// on the DHO800/DHO900's own frames and board: the MHO900 build runs its board's tests (`board::mho`)
+#[cfg(all(test, oos_board = "dho"))]
 mod tests;
 
 #[cfg(test)]

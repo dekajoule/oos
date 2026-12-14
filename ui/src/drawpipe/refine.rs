@@ -80,7 +80,8 @@ pub fn refine_edge(
     Trigger { ti: edge.unwrap_or(f.pre as f64), class, triggered: triggered && !wrong, wrong }
 }
 
-#[cfg(test)]
+// on the DHO800/DHO900's own frames and board: the MHO900 build runs its board's tests (`board::mho`)
+#[cfg(all(test, oos_board = "dho"))]
 mod tests;
 
 #[cfg(test)]

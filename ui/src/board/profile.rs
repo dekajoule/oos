@@ -209,5 +209,6 @@ fn size(s: &str) -> Option<usize> {
     n.parse::<usize>().ok().map(|n| n * unit)
 }
 
-#[cfg(test)]
+// on the DHO800/DHO900's own frames and board: the MHO900 build runs its board's tests (`board::mho`)
+#[cfg(all(test, oos_board = "dho"))]
 mod tests;
