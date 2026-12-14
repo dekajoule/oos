@@ -203,6 +203,32 @@ class Part(unittest.TestCase):
         self.assertNotIn("@type 1 PM", cmds)
         self.assertEqual(cmds[-3:], ["@type 1 FM", ":SOURce1:MOD:STATe 0", ":SOURce1:OUTPut 1"])
 
+    # Break it catches: --phase stepping the modulation too (minutes instead of one), Align Phase missing or tried in
+    # one spelling only, a phase recording that reads only the generator's own block (Align Phase may set the other's),
+    # the phase not set back.
+    def test_the_phase_recording_steps_the_phase_and_align_and_reads_both_generators(self):
+        steps = mm.plan(2, phase=True)
+        names = [n for n, _ in steps]
+        self.assertEqual(names[:2], ["base", "base again"])
+        self.assertFalse(any(n.startswith(("AM", "FM", "PM", "modulation", "level", "flatness")) for n in names))
+        self.assertIn("phase=270", names)
+        align = dict(steps)["align phase"][0]
+        self.assertEqual(align[0], ":SOURce2:PHASe:INITiate")
+        self.assertGreater(len(align), 1)
+        self.assertEqual(steps[-1], ("phase=0 after align", [":SOURce2:PHASe 0"]))
+
+        class Scope(FakeScpi):
+            def query(self, cmd):
+                self.sent.append(cmd)
+                return "AM" if cmd.endswith("MOD:TYPe?") else "1"
+
+        scope, adb, out, part = Scope(set()), FakeAdb(), [], []
+        scope.write = lambda cmd: scope.sent.append(cmd)
+        with mock.patch.object(mm.time, "sleep"):
+            self.assertTrue(mm.record_generator(adb, scope, 2, False, False, out, part, phase=True))
+        self.assertEqual(sum(adb.reads, []), (mm.block_regs(2) + mm.block_regs(1)) * len(steps))
+        self.assertIn(":SOURce2:PHASe 1", scope.sent, "the phase set back")
+
 
 if __name__ == "__main__":
     unittest.main()

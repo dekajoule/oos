@@ -229,6 +229,11 @@ its stock system took `:MOD:TYPe FM` and went on answering AM). `--extra` also s
 100 MHz, the amplitude from 10 mVpp to 20 Vpp and the offset from -10 V to +10 V (nothing connected to the output). Attach
 `mho-modulation-<model>-<date>.txt` to issue #1019; the first part of it lists, for each step, the words that changed.
 
+`--phase` records only the generators' phase instead (about one minute each): the phase from 0 to 270 degrees and the
+stock system's Align Phase, which starts both generators in step, with both generators' words read at each step. OOS
+has no phase setting for the generators yet (issue #1160): on its screen the two generators' phase to each other is
+whatever it was when each was last set.
+
 The same file also sets the generators' amplitude and offset right on that unit (from mho-dev-101 on). Without it OOS
 scales every unit's generators as one MHO98's, and on an MHO934 under the stock system the scale was another: generator
 1's 1 Vpp sine read 348.2 mV rms under OOS against 353.8 mV under the stock system, and its 0 V sat about 4 mV high

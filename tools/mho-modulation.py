@@ -5,7 +5,7 @@
 the same (docs/protocols/mho-acquisition.md, section 12.5; issue #1019).
 
   mho-modulation.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--gen 1|2|both] [--yes] [--quick] [--extra]
-                       [--dry-run]
+                       [--phase] [--dry-run]
 
 Needs tools/mho-check.py next to it (its adb and SCPI helpers) and the same set-up: network adb as root, SCPI on port
 5555, the stock system running. The generator's output may stay unconnected.
@@ -31,6 +31,9 @@ for each generator (--quick: about 2). --extra adds the carrier's frequency up t
 each, and the amplitude from 10 mVpp to 20 Vpp and the offset from -10 V to +10 V (about 2 minutes more; nothing may be
 connected to the generator's output then). It writes mho-modulation-<model>-<date>.txt; its last part, after
 `---- oos modulation ----`, is what OOS reads.
+--phase records only the carrier and the generator's phase instead (about 1 minute for each generator): the phase
+stepped from 0 to 270 degrees, then the stock system's Align Phase (both generators started in step), with both
+generators' blocks read at each step, so that a word Align Phase sets on the other generator shows too.
 --dry-run only prints the steps.
 """
 import argparse
@@ -72,7 +75,7 @@ STATE_QUERIES = ((("OUTPut", "OUTPut:STATe"), "out"), (("FUNCtion",), "func"), (
                  (("MOD:AM:INTernal:FUNCtion",), "am_func"), (("MOD:FM:DEViation",), "fm_dev"),
                  (("MOD:FM:INTernal:FREQuency",), "fm_rate"), (("MOD:FM:INTernal:FUNCtion",), "fm_func"),
                  (("MOD:PM:DEViation",), "pm_dev"), (("MOD:PM:INTernal:FREQuency",), "pm_rate"),
-                 (("MOD:PM:INTernal:FUNCtion",), "pm_func"))
+                 (("MOD:PM:INTernal:FUNCtion",), "pm_func"), (("PHASe",), "phase"))
 # the keys of each type's parameters
 TYPE_KEYS = {"AM": ("am_depth", "am_rate", "am_func"), "FM": ("fm_dev", "fm_rate", "fm_func"),
              "PM": ("pm_dev", "pm_rate", "pm_func")}
@@ -81,6 +84,9 @@ FLATNESS_HZ = ("1000", "10000", "100000", "1000000", "5000000", "10000000", "200
                "70000000", "100000000")
 LEVELS_VPP = ("0.01", "0.02", "0.05", "0.1", "0.2", "0.5", "1", "2", "5", "10", "20")
 LEVELS_OFFSET = ("-10", "-5", "-1", "1", "5", "10")
+# --phase: the phases (degrees) stepped, the last the value it stays at, and the spellings of Align Phase tried in order
+PHASES = ("45", "90", "180", "270", "0")
+ALIGN = ("{p}:PHASe:INITiate", "{p}:PHASe:SYNChronize", "{p}:PHASe:ALIGn", ":SOURce:PHASe:INITiate")
 
 
 def load_check():
@@ -91,6 +97,16 @@ def load_check():
     mc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mc)
     return mc
+
+
+def phase_plan(n):
+    """[(name, [command])] of --phase for generator `n`: each phase, then Align Phase at 0 and at 90 degrees."""
+    p = f":SOURce{n}"
+    align = tuple(a.format(p=p) for a in ALIGN)
+    steps = [(f"phase={v}", [f"{p}:PHASe {v}"]) for v in PHASES]
+    steps += [("align phase", [align]), ("align phase again", [align]), ("phase=90 before align", [f"{p}:PHASe 90"]),
+              ("align phase at 90", [align]), ("phase=0 after align", [f"{p}:PHASe 0"])]
+    return steps
 
 
 def block_regs(n):
@@ -112,12 +128,13 @@ def volt(p, node, v):
     return tuple(f"{p}:{n} {v}" for n in STATE_QUERIES[3][0])
 
 
-def plan(n, quick=False, extra=False):
+def plan(n, quick=False, extra=False, phase=False):
     """[(name, [command])] in order for generator `n`; a command is a string, or a tuple of spellings of it tried in
     order (the first the scope takes stays), or `@type N TYPE` (the modulation type, switched and checked, see
     `select_type`). One setting changes at a time. Starts with the carrier (`base`, then `base again`, which sets
     nothing: a word that differs between the two reads is a status word). `extra` adds the carrier's frequency up to
-    100 MHz and the amplitude and the offset over their ranges."""
+    100 MHz and the amplitude and the offset over their ranges; `phase` stands for everything after the carrier with
+    the phase steps (`phase_plan`)."""
     p = f":SOURce{n}"
     rates = RATES_QUICK if quick else RATES
     mod = lambda on: (f"{p}:MOD:STATe {on}", f"{p}:MOD {on}")
@@ -126,7 +143,7 @@ def plan(n, quick=False, extra=False):
                        f"{p}:FREQuency {CARRIER_HZ}", volt(p, "VOLTage", CARRIER_VPP), volt(p, "VOLTage:OFFSet", 0),
                        mod("OFF")]),
              ("base again", [])]
-    for t in TYPES:
+    for t in () if phase else TYPES:
         param = f"{p}:MOD:{t}:DEPTh" if t == "AM" else f"{p}:MOD:{t}:DEViation"
         values = {"AM": AM_DEPTHS, "FM": FM_DEVS, "PM": PM_DEVS}[t]
         if quick:
@@ -142,14 +159,17 @@ def plan(n, quick=False, extra=False):
         if t == "FM":
             steps += [(f"FM carrier={c}", [f"{p}:FREQuency {c}"]) for c in FM_CARRIERS]
         steps.append((f"{t} off", [mod("OFF")]))
-    steps.append(("AM for the carriers", [f"@type {n} AM", f"{p}:MOD:AM:DEPTh 50",
-                                           f"{p}:MOD:AM:INTernal:FREQuency 100", mod("ON")]))
-    steps += [(f"AM carrier={s}", [alternatives(p, "FUNCtion", CARRIER_NAMES[s])])
-              for s in (("SQU", "RAMP", "SIN") if quick else CARRIER_SHAPES)]
-    steps += [(f"AM vpp={v}", [volt(p, "VOLTage", v)]) for v in CARRIER_VPPS]
-    steps += [("AM offset=0.3", [volt(p, "VOLTage:OFFSet", "0.3")]), ("AM offset=0", [volt(p, "VOLTage:OFFSet", "0")]),
-              ("modulation off", [mod("OFF")])]
-    if extra:
+    if phase:
+        steps += phase_plan(n)
+    else:
+        steps.append(("AM for the carriers", [f"@type {n} AM", f"{p}:MOD:AM:DEPTh 50",
+                                               f"{p}:MOD:AM:INTernal:FREQuency 100", mod("ON")]))
+        steps += [(f"AM carrier={s}", [alternatives(p, "FUNCtion", CARRIER_NAMES[s])])
+                  for s in (("SQU", "RAMP", "SIN") if quick else CARRIER_SHAPES)]
+        steps += [(f"AM vpp={v}", [volt(p, "VOLTage", v)]) for v in CARRIER_VPPS]
+        steps += [("AM offset=0.3", [volt(p, "VOLTage:OFFSet", "0.3")]),
+                  ("AM offset=0", [volt(p, "VOLTage:OFFSet", "0")]), ("modulation off", [mod("OFF")])]
+    if extra and not phase:
         steps.append(("levels", [alternatives(p, "FUNCtion", CARRIER_NAMES["SIN"]), f"{p}:FREQuency 1000",
                                  volt(p, "VOLTage", "1"), volt(p, "VOLTage:OFFSet", "0")]))
         steps += [(f"flatness freq={f}", [f"{p}:FREQuency {f}"]) for f in FLATNESS_HZ]
@@ -269,7 +289,7 @@ def restore_commands(n, keep, nodes):
     and the output as they were."""
     p = f":SOURce{n}"
     cmds = [f"{p}:MOD:STATe OFF"]
-    cmds += [f"{p}:{nodes[k]} {keep[k]}" for k in ("func", "freq", "volt", "offs") if k in keep]
+    cmds += [f"{p}:{nodes[k]} {keep[k]}" for k in ("func", "freq", "volt", "offs", "phase") if k in keep]
     for t in TYPES:
         own = [k for k in TYPE_KEYS[t] if k in keep]
         if own:
@@ -280,7 +300,7 @@ def restore_commands(n, keep, nodes):
     return cmds
 
 
-def record_generator(adb, scpi, n, quick, extra, out, part):
+def record_generator(adb, scpi, n, quick, extra, out, part, phase=False):
     """Step generator `n` through the plan, then set it back; appends to the human part `out` and the part for OOS."""
     keep, nodes, missing = probe(scpi, n)
     if "type" not in keep:
@@ -290,9 +310,10 @@ def record_generator(adb, scpi, n, quick, extra, out, part):
         return False
     if missing:
         out.append(f"generator {n}: not answered, left out: {', '.join(missing)}")
-    addrs = block_regs(n)
+    # Align Phase may set a word of the other generator: --phase reads both blocks
+    addrs = block_regs(n) + (block_regs(3 - n) if phase else [])
     part += [f"gen {n}", f"keep {state_line(keep)[6:]}"]
-    steps = plan(n, quick, extra)
+    steps = plan(n, quick, extra, phase)
     prev, volatile = None, set()
     try:
         for i, (name, commands) in enumerate(steps):
@@ -349,12 +370,14 @@ def main():
     ap.add_argument("--extra", action="store_true",
                     help="also the carrier's frequency up to 100 MHz and the amplitude and offset over their ranges "
                     "(about 2 minutes more per generator)")
+    ap.add_argument("--phase", action="store_true",
+                    help="only the carrier and the phase, with Align Phase (about 1 minute per generator)")
     ap.add_argument("--dry-run", action="store_true", help="only print the steps")
     a = ap.parse_args()
     gens = (1, 2) if a.gen == "both" else (int(a.gen),)
     if a.dry_run:
         for n in gens:
-            for name, commands in plan(n, a.quick, a.extra):
+            for name, commands in plan(n, a.quick, a.extra, a.phase):
                 print(f"G{n} {name}: " + "; ".join(c[0] + " ..." if isinstance(c, tuple) else c for c in commands))
         return
     adb = MC.Adb(f"{a.host}:{a.adb_port}")
@@ -369,7 +392,8 @@ def main():
     if not a.yes:
         ans = input("mho-modulation.py steps the stock system's generator through its modulation settings over SCPI "
                     "and reads the generator's FPGA words (reading only), then sets the generator back "
-                    f"(about {len(gens) * ((2 if a.quick else 4) + (2 if a.extra else 0))} minutes). Go on? [y/N] ")
+                    f"(about {len(gens) * (1 if a.phase else (2 if a.quick else 4) + (2 if a.extra else 0))} minutes). "
+                    "Go on? [y/N] ")
         if ans.strip().lower() not in ("y", "yes", "j", "ja"):
             sys.exit("declined; nothing done")
     scpi = MC.Scpi(a.host, a.scpi_port)
@@ -381,7 +405,7 @@ def main():
            f"hardware code: {code}"]
     part = [MODULATION_MARK, "format 1", f"model {model}", f"hwcode {code}"]
     t_start = time.time()
-    done = [record_generator(adb, scpi, n, a.quick, a.extra, out, part) for n in gens]
+    done = [record_generator(adb, scpi, n, a.quick, a.extra, out, part, a.phase) for n in gens]
     out.append(f"took {time.time() - t_start:.0f} s")
     if not any(done):
         sys.exit("\n".join(out))
