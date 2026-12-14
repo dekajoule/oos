@@ -39,7 +39,14 @@ pub(super) struct Units {
     /// words), or why it cannot be set up (said again whenever an output goes on)
     link_pending: Option<Vec<(u32, u32)>>,
     link_missing: Option<String>,
+    /// each generator's amplitude and offset scale: the unit's own (`GEN_RECORDING`) or `afg::SCALE`
+    scale: [afg::Scale; GENERATORS],
 }
+
+/// The unit's own recording of its generators under the stock system (`tools/mho-modulation.py`, put here by
+/// `tools/mho-setup.py install`): with it each generator takes the amplitude and offset scale the stock system uses on
+/// this unit (`afg::Scale::recorded`); without it, or for a generator it does not hold, `afg::SCALE`.
+const GEN_RECORDING: &str = "/oos/mho-modulation.txt";
 
 /// How long a generator's request that failed waits before it is tried again.
 const GEN_RETRY: Duration = Duration::from_secs(5);
@@ -53,6 +60,7 @@ impl Units {
     /// `unit`, then the DAC sync request. Logged; a snapshot without the link's words leaves it as it is.
     /// When the window cannot be mapped yet, the words wait and go out before the first generator's words.
     pub(super) fn start(&mut self, unit: &std::collections::BTreeMap<u32, u32>) {
+        self.scale = recorded_scale(std::fs::read_to_string(GEN_RECORDING).ok().as_deref());
         match afg::link_start(unit) {
             Ok(w) => {
                 self.link_pending = Some(w);
@@ -181,7 +189,7 @@ impl Units {
         let Some(big) = self.big.as_mut() else { return false };
         let r = afg::regs(n);
         let (out_old, offset_old) = (big.rd(r.out), big.rd(r.offset));
-        big.apply(&afg::words(n, &o, out_old, offset_old));
+        big.apply(&afg::words(n, &o, out_old, offset_old, &self.scale[n - 1]));
         if self.table[n - 1] != Some(wave_key) {
             let samples = afg::table(shape, &crate::board::lock(&super::ARB));
             big.apply(&afg::table_words(n, &samples));
@@ -225,6 +233,30 @@ impl Units {
             back.join(" ")
         );
         !on || relays_set
+    }
+}
+
+/// Each generator's scale from the recording `text` (`GEN_RECORDING`), said in the log; `afg::SCALE` for a generator
+/// it does not hold, and for both without it or when OOS does not take it.
+fn recorded_scale(text: Option<&str>) -> [afg::Scale; GENERATORS] {
+    let Some(text) = text else { return [afg::SCALE; GENERATORS] };
+    match afg::Scale::recorded(text) {
+        Ok(found) => std::array::from_fn(|g| {
+            let s = found[g].unwrap_or(afg::SCALE);
+            eprintln!(
+                "oos-ui mho: generator {}: {} scale, 1 Vpp = {:#06x}, 0 V = {:#06x}, {:.0} codes/V",
+                g + 1,
+                if found[g].is_some() { "the unit's recorded" } else { "the fixed" },
+                afg::ampl_word(1.0, &s),
+                s.offset_zero as u32,
+                s.offset_per_v
+            );
+            s
+        }),
+        Err(e) => {
+            eprintln!("oos-ui mho: {}: {}; the generators keep the fixed scale", GEN_RECORDING, e);
+            [afg::SCALE; GENERATORS]
+        }
     }
 }
 

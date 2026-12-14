@@ -200,19 +200,107 @@ pub fn freq_word(hz: f64) -> u64 {
     (hz.max(0.0) / CLOCK_HZ * ((1u64 << 51) - 1) as f64) as u64
 }
 
-pub fn ampl_word(vpp: f64) -> u32 {
-    (vpp.clamp(0.0, MAX_VPP) / FULL_VPP * 65535.0).round() as u32
+/// A generator's scale in the 1 Vpp gear: the full scale of the amplitude word in Vpp, and the offset's PWM code at 0 V
+/// and per volt. The stock system's differ from unit to unit and between a unit's two generators (`Scale::recorded`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Scale {
+    pub full_vpp: f64,
+    pub offset_zero: f64,
+    pub offset_per_v: f64,
+}
+
+/// The scale OOS takes without the unit's own recording: an MHO98's (`FULL_VPP`, `OFFSET_ZERO`, `OFFSET_PER_V`).
+pub const SCALE: Scale = Scale { full_vpp: FULL_VPP, offset_zero: OFFSET_ZERO, offset_per_v: OFFSET_PER_V };
+
+impl Default for Scale {
+    fn default() -> Scale {
+        SCALE
+    }
+}
+
+/// The summary of `tools/mho-modulation.py` starts after this line.
+pub const RECORDING_MARK: &str = "---- oos modulation ----";
+
+impl Scale {
+    /// Each generator's scale from the unit's own recording of the stock system (`tools/mho-modulation.py`, its
+    /// summary after `RECORDING_MARK`): the amplitude word and the offset code the stock system set for a 1 Vpp sine
+    /// at 0 V without modulation, and the offset code at +0.3 V for the slope (without it `SCALE`'s). None for a
+    /// generator the recording does not hold; Err for a recording without the summary or with a value more than 10 %
+    /// (the zero: 64 codes) from `SCALE`'s, which OOS does not take.
+    pub fn recorded(text: &str) -> Result<[Option<Scale>; 2], String> {
+        let (_, summary) = text.split_once(RECORDING_MARK).ok_or("no summary of mho-modulation.py")?;
+        // per generator: amplitude word and offset code at 1 Vpp 0 V, offset code at 1 Vpp +0.3 V
+        let mut seen: [(Option<u32>, Option<u32>, Option<u32>); 2] = [(None, None, None); 2];
+        let (mut gen, mut at) = (0usize, None::<(f64, f64)>);
+        for line in summary.lines() {
+            let mut w = line.split_whitespace();
+            match (w.next(), w.next(), w.next()) {
+                (Some("gen"), Some(n), None) => (gen, at) = (n.parse().unwrap_or(0), None),
+                (Some("state"), ..) => at = Self::plain_sine(line),
+                (Some("fpga"), Some(a), Some(v)) if (1..=2).contains(&gen) => {
+                    let (a, v) = (hex(a), hex(v));
+                    let (Some(a), Some(v), Some((vpp, off))) = (a, v, at) else { continue };
+                    let r = regs(gen);
+                    let slot = &mut seen[gen - 1];
+                    match (vpp == 1.0, off) {
+                        (true, o) if o == 0.0 && a == r.ampl => slot.0 = slot.0.or(Some(v & 0xffff)),
+                        (true, o) if o == 0.0 && a == r.offset => slot.1 = slot.1.or(Some(v >> 16)),
+                        (true, o) if (o - 0.3).abs() < 1e-9 && a == r.offset => slot.2 = slot.2.or(Some(v >> 16)),
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = [None; 2];
+        for (g, (ampl, zero, at_03)) in seen.into_iter().enumerate() {
+            let (Some(ampl), Some(zero)) = (ampl, zero) else { continue };
+            let s = Scale {
+                full_vpp: 65535.0 / ampl as f64,
+                offset_zero: zero as f64,
+                offset_per_v: at_03.map_or(SCALE.offset_per_v, |c| (c as f64 - zero as f64) / 0.3),
+            };
+            let near = |v: f64, d: f64| (v / d - 1.0).abs() <= 0.1;
+            if !near(s.full_vpp, SCALE.full_vpp)
+                || (s.offset_zero - SCALE.offset_zero).abs() > 64.0
+                || !near(s.offset_per_v, SCALE.offset_per_v)
+            {
+                return Err(format!("generator {}: {:?} is too far from {:?}", g + 1, s, SCALE));
+            }
+            out[g] = Some(s);
+        }
+        Ok(out)
+    }
+
+    /// (Vpp, offset) of a `state` line of a sine without modulation at up to 100 kHz (above it the stock system raises
+    /// the amplitude word with the frequency), else None.
+    fn plain_sine(line: &str) -> Option<(f64, f64)> {
+        let field = |k: &str| line.split_whitespace().find_map(|f| f.strip_prefix(k));
+        let hz: f64 = field("freq=")?.parse().ok()?;
+        if field("func=") != Some("SIN") || field("mod=") != Some("0") || hz > 100e3 {
+            return None;
+        }
+        Some((field("volt=")?.parse().ok()?, field("offs=")?.parse().ok()?))
+    }
+}
+
+fn hex(s: &str) -> Option<u32> {
+    u32::from_str_radix(s.strip_prefix("0x")?, 16).ok()
+}
+
+pub fn ampl_word(vpp: f64, scale: &Scale) -> u32 {
+    (vpp.clamp(0.0, MAX_VPP) / scale.full_vpp * 65535.0).round().min(65535.0) as u32
 }
 
 /// The offset word: the PWM code in bits 31:16 over the kept bits 15:0 of `old`.
-pub fn offset_word(v: f64, old: u32) -> u32 {
-    let code = (OFFSET_ZERO + v.clamp(-MAX_OFFSET, MAX_OFFSET) * OFFSET_PER_V).round().clamp(0.0, 65535.0) as u32;
-    code << 16 | (old & 0xffff)
+pub fn offset_word(v: f64, old: u32, scale: &Scale) -> u32 {
+    let code = (scale.offset_zero + v.clamp(-MAX_OFFSET, MAX_OFFSET) * scale.offset_per_v).round().clamp(0.0, 65535.0);
+    (code as u32) << 16 | (old & 0xffff)
 }
 
-/// The words for `o` on generator `n` with the output off (`out_old`: the output word as read, `offset_old` the offset
-/// word as read); the output bit goes on last, after the relays (`relays`).
-pub fn words(n: usize, o: &Out, out_old: u32, offset_old: u32) -> Vec<(u32, u32)> {
+/// The words for `o` on generator `n` at `scale` with the output off (`out_old`: the output word as read, `offset_old`
+/// the offset word as read); the output bit goes on last, after the relays (`relays`).
+pub fn words(n: usize, o: &Out, out_old: u32, offset_old: u32, scale: &Scale) -> Vec<(u32, u32)> {
     let r = regs(n);
     let f = if o.shape == Shape::Noise { NOISE_WORD } else { freq_word(o.hz) };
     vec![
@@ -221,8 +309,8 @@ pub fn words(n: usize, o: &Out, out_old: u32, offset_old: u32) -> Vec<(u32, u32)
         (r.square, (o.shape == Shape::Square) as u32),
         (r.freq_lo, f as u32),
         (r.freq_hi, (f >> 32) as u32),
-        (r.ampl, if o.shape == Shape::Dc { 0 } else { ampl_word(o.vpp) }),
-        (r.offset, offset_word(o.offset, offset_old)),
+        (r.ampl, if o.shape == Shape::Dc { 0 } else { ampl_word(o.vpp, scale) }),
+        (r.offset, offset_word(o.offset, offset_old, scale)),
         (r.scale[0], SCALE_FULL),
         (r.scale[1], 0),
     ]
@@ -258,15 +346,15 @@ mod tests {
     fn the_words_are_the_stock_systems() {
         assert_eq!(freq_word(1e3), 0x2_18de_f416);
         assert_eq!(freq_word(1e6), 0x831_26e9_78d4);
-        assert_eq!(ampl_word(1.0), (0.4806 * 65535.0f64).round() as u32);
-        assert_eq!(offset_word(0.5, 0x1234) >> 16, 0x0550);
-        assert_eq!(offset_word(-0.5, 0x1234), 0x03b3_1234);
+        assert_eq!(ampl_word(1.0, &SCALE), (0.4806 * 65535.0f64).round() as u32);
+        assert_eq!(offset_word(0.5, 0x1234, &SCALE) >> 16, 0x0550);
+        assert_eq!(offset_word(-0.5, 0x1234, &SCALE), 0x03b3_1234);
         let o = Out { on: true, hz: 1e3, vpp: 1.0, offset: 0.0, shape: Shape::Square };
-        let w = words(1, &o, 0x81, 0);
+        let w = words(1, &o, 0x81, 0, &SCALE);
         assert_eq!(w[0], (0x4_0004, 0x80), "output off first");
         assert!(w.contains(&(0x13_007c, 1)) && w.contains(&(0x13_006c, 0)) && w.contains(&(0x1_0100, 0x0481_0000)));
         assert!(w.contains(&(0x13_0048, 0x7fff)) && w.contains(&(0x13_004c, 0)), "the output's scale");
-        let n = words(2, &Out { shape: Shape::Noise, ..o }, 0, 0);
+        let n = words(2, &Out { shape: Shape::Noise, ..o }, 0, 0, &SCALE);
         assert!(n.contains(&(0x23_0028, 0)) && n.contains(&(0x23_002c, 0x20)) && n.contains(&(0x23_006c, 1)));
         let r = relays(1, true);
         assert_eq!((r[0].as_str(), r[4].as_str()), (":AFG:RELAY:CH1:STATE 4,0\n", ":AFG:RELAY:CH1:STATE 0,1\n"));
@@ -318,5 +406,33 @@ mod tests {
         assert_eq!(noise, table(Shape::Noise, &[]), "the same table on every start");
         assert!(table(Shape::Dc, &[]).iter().all(|&v| v == 0));
         assert_eq!(table_words(2, &noise)[0].0, 0x20_0000);
+    }
+
+    // Break it catches: the scale of one generator taken for the other, a word of a modulated or a 100 MHz setting
+    // taken as the 1 Vpp one, the offset's slope not from the +0.3 V code, a recording far off the known scale taken.
+    // The words are an MHO934's under the stock system (issue #1160), where OOS's fixed scale set generator 1 1.7 % low.
+    #[test]
+    fn each_generator_takes_the_scale_of_the_units_recording() {
+        let st =
+            |v: &str, o: &str, f: &str, m: &str| format!("state out=1 func=SIN freq={f} volt={v} offs={o} mod={m}\n");
+        let fpga = |a: u32, v: u32| format!("fpga {a:#x} {v:#010x}\n");
+        let mut t = String::from("header lines\n---- oos modulation ----\nformat 1\ngen 1\n");
+        t += &(st("1.000000E0", "0.000000", "1.000000E+8", "0") + &fpga(0x2001c, 0x8a32));
+        t += &(st("1.000000E0", "0.000000", "1.000000E+4", "1") + &fpga(0x2001c, 0xc50e));
+        t += &(st("1.000000E0", "0.000000", "1.000000E+4", "0") + &fpga(0x10100, 0x047f_1000) + &fpga(0x2001c, 0x7d2f));
+        t += &(st("1.000000E0", "0.300000", "1.000000E+4", "0") + &fpga(0x10100, 0x04fc_1000));
+        t += "gen 2\n";
+        t += &(st("1.000000E0", "0.000000", "1.000000E+4", "0") + &fpga(0x10108, 0x0483_1000) + &fpga(0x20020, 0x7c30));
+        let [g1, g2] = Scale::recorded(&t).unwrap();
+        let (g1, g2) = (g1.unwrap(), g2.unwrap());
+        assert_eq!(ampl_word(1.0, &g1), 0x7d2f);
+        assert_eq!(ampl_word(1.0, &g2), 0x7c30);
+        assert_eq!(offset_word(0.0, 0, &g1) >> 16, 0x047f);
+        assert_eq!(offset_word(0.3, 0, &g1) >> 16, 0x04fc);
+        assert_eq!((g2.offset_zero, g2.offset_per_v), (0x0483 as f64, SCALE.offset_per_v));
+        assert!(Scale::recorded("no summary").is_err());
+        let off = t.replace("0x00007d2f", "0x00006000");
+        assert!(Scale::recorded(&off).unwrap_err().contains("generator 1"));
+        assert_eq!(Scale::recorded(&t.replace("gen 2", "gen 3")).unwrap()[1], None);
     }
 }

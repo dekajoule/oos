@@ -229,6 +229,15 @@ its stock system took `:MOD:TYPe FM` and went on answering AM). `--extra` also s
 100 MHz, the amplitude from 10 mVpp to 20 Vpp and the offset from -10 V to +10 V (nothing connected to the output). Attach
 `mho-modulation-<model>-<date>.txt` to issue #1019; the first part of it lists, for each step, the words that changed.
 
+The same file also sets the generators' amplitude and offset right on that unit (from mho-dev-101 on). Without it OOS
+scales every unit's generators as one MHO98's, and on an MHO934 under the stock system the scale was another: generator
+1's 1 Vpp sine read 348.2 mV rms under OOS against 353.8 mV under the stock system, and its 0 V sat about 4 mV high
+(issue #1160). Put the file into the `mho-setup-*` folder and run `mho-setup.py <scope-ip> install`, or copy it to the
+scope as `/oos/mho-modulation.txt` and restart the acquisition (`oos-mho-live off`, then `oos-mho-live`). Each generator
+then takes the amplitude word and the offset code the stock system set on this unit for a 1 Vpp sine at 0 V, and the
+offset code at +0.3 V for the offset's slope; the log (`oos-mho-report`) names the scale each generator took. A value
+more than 10 % from the fixed scale is not taken. **Not yet verified on hardware.**
+
 ## Working on the MHO900
 
 The MHO900 is not part of main and not part of the release builds yet: its code lives on the branch `oos-mho`, which

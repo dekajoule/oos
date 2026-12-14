@@ -2138,6 +2138,14 @@ off left generator 1 unchanged (1.036 Vpp).
   - Amplitude word of generator 1 for 1 Vpp at 1 kHz to 100 MHz (a sine, 10 kHz 0x7c29): 100 kHz 0x7ba5, 1 MHz 0x7ce5,
     5 MHz 0x7d32, 10 MHz 0x7ea4, 20 MHz 0x804c, 30 MHz 0x8193, 50 MHz 0x8652, 70 MHz 0x8d54, 100 MHz 0x8ab2: the stock
     system raises the word with the frequency (by 12 % at 100 MHz) where OOS keeps it.
+  - The scale differs from unit to unit and between a unit's two generators. **Seen on another MHO934 under the stock
+    system** (issue #1160, sine at 10 kHz): 1 Vpp generator 1 0x7d2f (0.4890 of full scale), generator 2 0x7c30
+    (0.4851); the offset code at 0 V 0x047f and 0x0483, at +0.3 V 0x04fc and 0x0500 (about 417 codes per volt); OOS's
+    fixed scale is an MHO98's, 0.4806 and 0x0481. With that unit's generator 1 under OOS (1 kHz, 1 Vpp, into CH1 at
+    1 MOhm) the AC rms read 348.2 mV, under the stock system 353.8 mV, an external generator 354.2 mV under OOS
+    (**verified on the unit**): OOS's amplitude word was 1.7 % smaller than the stock system's. From mho-dev-101 OOS takes each
+    generator's scale from the unit's `tools/mho-modulation.py` recording when `/oos/mho-modulation.txt` is there
+    (`afg::Scale::recorded`).
   - Amplitude and offset: the amplitude word at 10 mVpp to 20 Vpp (0x7dcf, 0x5010, 0xc871, 0x7d96, 0x4f4a, 0xc635,
     0x7c2a, 0xf850, 0xb32b, 0x706f, 0xe172 at 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20 Vpp) steps in each
     gear of the relays (not seen here: they are set over the board's controller). The offset code (0x10100, bits
