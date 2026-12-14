@@ -2,6 +2,9 @@
 
 //! Register and host-read budget for the stock raw batch path.
 
+// the DHO800/DHO900's record layout and sample rates; the MHO900 records its own way
+#![cfg(oos_board = "dho")]
+
 use std::{cell::Cell, io};
 
 use oos_hal::dho::boot::Clock;
