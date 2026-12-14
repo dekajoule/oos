@@ -171,7 +171,8 @@ class Loop(Unit):
             while time.monotonic() < end:
                 try:
                     os.killpg(pgid, 0)
-                except ProcessLookupError:
+                # macOS answers EPERM for a group whose processes have all exited but are not reaped yet
+                except (ProcessLookupError, PermissionError):
                     return True
                 time.sleep(0.05)
             return False
