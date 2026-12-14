@@ -11,21 +11,37 @@ root=$(cd "$here/.." && pwd)
 . "$root/tools/lib/sim.sh"
 w="${TMPDIR:-/tmp}/oos-wlan-sim"
 mkdir -p "$w"
+run=$(mktemp -d "$w/build.XXXXXX")
+trap 'rm -rf "$run"' EXIT
+trap 'exit 1' HUP INT TERM
+(cd "$root/ui" && PATH="$HOME/.cargo/bin:$PATH" cargo test --target aarch64-unknown-linux-musl --no-run \
+	--message-format=json-render-diagnostics) > "$run/cargo.json"
+test_binary=$(python3 -c '
+import json
+import sys
+
+matches = []
+for line in sys.stdin:
+    message = json.loads(line)
+    if (message.get("reason") == "compiler-artifact" and message.get("executable")
+            and message["target"]["name"] == "oos-ui" and message["profile"]["test"]):
+        matches.append(message["executable"])
+if len(matches) != 1:
+    sys.exit(f"wlan-sim.sh: expected one oos-ui test executable, found {len(matches)}")
+print(matches[0])
+' < "$run/cargo.json")
+[ -f "$test_binary" ] && [ -x "$test_binary" ] || {
+	echo "wlan-sim.sh: Cargo test executable is missing or not executable: $test_binary" >&2
+	exit 1
+}
+cp "$test_binary" "$run/oos-ui-test"
+
 [ -x "$root/rootfs/out/wpa_supplicant" ] || "$root/rootfs/build-wlan-tools.sh"
 # the access points' hostapd, from rootfs/deps.lock (checked), built once into $w
 DEPS_LOCK="$root/rootfs/deps.lock"
 . "$root/rootfs/deps.sh"
 hostapd=$(dep_ver hostapd)
 [ -x "$w/hostapd" ] || dep_fetch hostapd "$w" >/dev/null
-
-(cd "$root/ui" && PATH="$HOME/.cargo/bin:$PATH" cargo test --target aarch64-unknown-linux-musl --no-run --message-format=json 2>/dev/null) \
-	| python3 -c '
-import sys, json
-for l in sys.stdin:
-    m = json.loads(l)
-    if m.get("reason") == "compiler-artifact" and m.get("executable") and m["target"]["name"] == "oos-ui" and m["profile"]["test"]:
-        print(m["executable"])' > "$w/test-binary"
-cp "$(cat "$w/test-binary")" "$w/oos-ui-test"
 
 # the busybox of the image
 sim_busybox "$w"
@@ -121,8 +137,8 @@ sim_vm_initramfs "$w" "build-base linux-headers pkgconf libnl3-dev libnl3-static
 		cp hostapd /w/hostapd
 		printf "%s" "$cfg" > /w/hostapd.config
 	fi
-	cp /rootfs/out/wpa_supplicant /rootfs/out/wpa_cli /rootfs/initramfs/bin/oos-wlan /w/hostapd /w/oos-ui-test $r/bin/
+	cp /rootfs/out/wpa_supplicant /rootfs/out/wpa_cli /rootfs/initramfs/bin/oos-wlan /w/hostapd /oos-ui-test $r/bin/
 	cp /rootfs/initramfs/etc/udhcpc.script $r/etc/
-' -e HOSTAPD="$hostapd" -v "$root/rootfs:/rootfs:ro"
+' -e HOSTAPD="$hostapd" -v "$root/rootfs:/rootfs:ro" -v "$run/oos-ui-test:/oos-ui-test:ro"
 sim_qemu "$w" 1024
 grep -q 'LIVE RADIO TEST PASSED' "$w/log" && grep -q 'oos-wlan: stick gone' "$w/log"

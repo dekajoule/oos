@@ -333,3 +333,98 @@ fn the_column_edge_is_the_walks_boundary() {
     assert_eq!(Projection { ti: 5.0, ..m }.column_edge(0, 2), 2);
     assert_eq!(Projection { x0: 10.0, ..m }.column_edge(0, 2), 0);
 }
+
+// Decode the entire lane first, then assign each group forward and rasterize each column independently.
+fn decoded_peak_deposit(volts: &[f32], m: Projection, width: usize, step: usize, dots: bool, plane: &mut [u16]) {
+    let mut spans = vec![(f32::INFINITY, f32::NEG_INFINITY); width];
+    for (group, points) in volts.chunks(step).enumerate() {
+        let point = (group * step + step / 2) as f64;
+        let column = ((point - m.ti) * m.x_per_sample + m.x0).floor() as isize;
+        if let Some((lo, hi)) = spans.get_mut(column as usize) {
+            for &point in points {
+                *lo = lo.min(point);
+                *hi = hi.max(point);
+            }
+        }
+    }
+    for (column, (mut lo, mut hi)) in spans.into_iter().enumerate() {
+        if lo > hi {
+            continue;
+        }
+        if !dots {
+            let edge = m.ti + (column as f64 - m.x0) / m.x_per_sample;
+            let index = ((edge - (step / 2) as f64) / step as f64).ceil() as i64 - 1;
+            if let Some(join) = usize::try_from(index).ok().and_then(|i| volts.chunks(step).nth(i)) {
+                let (a, b) = crate::kernels::min_max(join);
+                if b < lo {
+                    lo = b;
+                } else if a > hi {
+                    hi = a;
+                }
+            }
+        }
+        let [a, b] = [lo, hi].map(|point| (point * m.y_per_volt + m.y0).round() as i32);
+        for (r, row) in plane.chunks_exact_mut(width).enumerate() {
+            if (a.min(b)..=a.max(b)).contains(&(r as i32)) {
+                row[column] = row[column].saturating_add(24);
+            }
+        }
+    }
+}
+
+#[test]
+fn native_peak_bands_match_decoded_records_across_batches() {
+    let (width, height) = (9, 15);
+    let mut rows = Vec::new();
+    for (geometry, step) in [(PeakGeometry::Pairs, 2), (PeakGeometry::Alternating, 1)] {
+        for (ti, dx, x0) in [(1.0, 0.1, 2.4), (6.25, 0.25, 0.125), (6.5, 1.3, 0.5), (2., 0.5, 0.)] {
+            for dots in [false, true] {
+                for sign in [-1.0, 1.0] {
+                    let volts = |code| (f32::from(code) - 13.0) * sign;
+                    let mut expected = vec![65500u16; width * height];
+                    let mut records = Vec::new();
+                    for (offset, len) in [(1, 0), (1, 1), (2, 8), (3, 13), (4, 17), (1, 21)] {
+                        // Lane 1 ends in a partial interleave group. Adjacent extrema occur in either order.
+                        let words = (0..len)
+                            .flat_map(|i| [u16::MAX, ((i * 13 + (i % 5) * 7 + offset) % 29) as u16, u16::MAX])
+                            .take(len * 3 - usize::from(len != 0))
+                            .collect::<Vec<_>>();
+                        let m = Projection {
+                            ti: ti + offset as f64 * 0.5,
+                            x_per_sample: dx,
+                            x0,
+                            y_per_volt: -0.75,
+                            y0: 6.5,
+                        };
+                        let decoded = words.iter().skip(1).step_by(3).copied().map(volts).collect::<Vec<_>>();
+                        decoded_peak_deposit(&decoded, m, width, step, dots, &mut expected);
+                        records.push((words, m));
+                    }
+                    for split in 0..=records.len() {
+                        let mut actual = vec![65500u16; width * height];
+                        for batch in [&records[..split], &records[split..]] {
+                            let mut batch_plane = vec![0u16; width * height];
+                            for (words, m) in batch {
+                                for columns in [0..2, 2..5, 5..width] {
+                                    let codes = Codes { words, stride: 3, lane: 1 };
+                                    let target = PeakBand { columns, height, dots };
+                                    let first = peak_band_spans(codes, *m, target, geometry, volts, &mut rows).unwrap();
+                                    for (col, &(lo, hi)) in rows.iter().enumerate() {
+                                        for r in lo..=hi {
+                                            let cell = &mut batch_plane[r as usize * width + first + col];
+                                            *cell = cell.saturating_add(24);
+                                        }
+                                    }
+                                }
+                            }
+                            for (total, weight) in actual.iter_mut().zip(batch_plane) {
+                                *total = total.saturating_add(weight);
+                            }
+                        }
+                        assert_eq!(actual, expected, "{geometry:?} {ti} {dx} {x0} {sign} dots={dots} split={split}");
+                    }
+                }
+            }
+        }
+    }
+}

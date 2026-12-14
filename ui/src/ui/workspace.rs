@@ -48,6 +48,7 @@ pub(super) enum Action {
     EyeClose,
     MeasureFloat,
     MeasureDock(StripDock),
+    MeasureClose,
 }
 
 #[cfg(test)]
@@ -610,6 +611,45 @@ mod tests {
     }
 
     #[test]
+    fn the_sources_popup_offers_the_logic_analyser_and_the_generator_only_on_models_that_have_them() {
+        // #1175: a DHO804 has neither, a DHO914 the LA port only, a DHO924S both
+        let want = [
+            ("DHO802", false, false),
+            ("DHO804", false, false),
+            ("DHO812", false, false),
+            ("DHO814", false, false),
+            ("DHO824", false, false),
+            ("DHO914", true, false),
+            ("DHO914-EDU", true, false),
+            ("DHO914S", true, true),
+            ("DHO924", true, false),
+            ("DHO924S", true, true),
+            ("DHO924-EDU", true, false),
+            // the series forced by hand when the model is unreadable
+            ("DHO900", true, false),
+        ];
+        // every entry of the model table, so that a new model needs its line here
+        let table: Vec<&str> = oos_hal::dho::target::MODEL_TABLE.iter().map(|e| e.0).collect();
+        let listed: Vec<&str> = want.iter().map(|e| e.0).collect();
+        assert!(table.iter().all(|m| listed.contains(m)), "the model table {table:?} has a model not in {listed:?}");
+        for (model, la, generator) in want {
+            let caps = oos_hal::model::lookup(model).unwrap();
+            let rows: Vec<String> = Ui::aux_source_rows(&caps).into_iter().map(|(label, _)| label).collect();
+            assert_eq!(rows.contains(&"Logic analyser".to_string()), la, "{model}: {rows:?}");
+            assert_eq!(rows.contains(&"Generator".to_string()), generator, "{model}: {rows:?}");
+            assert_eq!(rows.len(), la as usize + generator as usize, "{model}: {rows:?}");
+        }
+        // the popup itself takes the unit's model (the host's is a DHO924S) and lists every channel of it
+        let mut ui = mixed();
+        ui.workspace_action(Action::Sources);
+        let rows: Vec<String> = ui.workspace.popup.take().unwrap().rows.into_iter().map(|(label, _)| label).collect();
+        let caps = &oos_hal::model::platform().caps;
+        assert_eq!(rows.contains(&"Logic analyser".to_string()), caps.la);
+        assert_eq!(rows.contains(&"Generator".to_string()), caps.has_gen());
+        assert_eq!(rows.iter().filter(|label| label.starts_with("CH")).count(), n_ch());
+    }
+
+    #[test]
     fn fit_record_context_action_stays_on_screen_with_all_sources() {
         let mut ui = mixed();
         for i in 0..NREF {
@@ -1002,9 +1042,20 @@ impl Ui {
                 ));
             }
         }
-        rows.push(("Logic analyser".into(), Action::Menu(MenuId::La)));
-        rows.push(("Generator".into(), Action::Menu(MenuId::Afg)));
+        rows.extend(Self::aux_source_rows(&oos_hal::model::platform().caps));
         self.popup(x, y - rows.len() as i32 * 30 - 8, rows);
+    }
+    /// The logic analyser and generator rows of the Sources popup: only what the model has, as the start menu and
+    /// the card bar ask it (`caps.la`, `caps.has_gen()`).
+    fn aux_source_rows(caps: &oos_hal::model::Caps) -> Vec<(String, Action)> {
+        let mut rows = Vec::new();
+        if caps.la {
+            rows.push(("Logic analyser".into(), Action::Menu(MenuId::La)));
+        }
+        if caps.has_gen() {
+            rows.push(("Generator".into(), Action::Menu(MenuId::Afg)));
+        }
+        rows
     }
     /// Mouse right-click and a stationary touch hold take the exact same path.
     pub fn context_menu(&mut self, x: i32, y: i32) {
@@ -1029,7 +1080,9 @@ impl Ui {
                 ("Dock right".into(), Action::MeasureDock(StripDock::Right)),
                 ("Dock below".into(), Action::MeasureDock(StripDock::Under)),
                 ("Dock left".into(), Action::MeasureDock(StripDock::Left)),
+                ("Dock above".into(), Action::MeasureDock(StripDock::Above)),
                 ("Add measurements".into(), Action::Menu(MenuId::MeasAdd)),
+                ("Close measurements".into(), Action::MeasureClose),
             ]
         } else {
             let mut rows = vec![
@@ -1040,7 +1093,12 @@ impl Ui {
                 ("Close zoom".into(), Action::ZoomClose),
                 ("Single acquisition".into(), Action::Single),
                 ("Run / Stop".into(), Action::Run),
-                ("Float measurements".into(), Action::MeasureFloat),
+                // the card shown (floating or docked) is closed from here as from its own menu
+                if self.results_panel() {
+                    ("Close measurements".into(), Action::MeasureClose)
+                } else {
+                    ("Float measurements".into(), Action::MeasureFloat)
+                },
             ];
             for source in self.trace_sources().into_iter().take(5) {
                 let id = match source {
@@ -1173,6 +1231,13 @@ impl Ui {
                 self.results.on = true;
                 self.relayout();
             }
+            // the card goes and the strip shows the measurements again, as `:MEASure:STATistic:DISPlay OFF`: the
+            // statistics keep counting (the Statistics item of the Measure menu starts them over), and the card keeps
+            // its place for later
+            Action::MeasureClose => {
+                self.results.on = false;
+                self.relayout();
+            }
         }
     }
     pub(super) fn workspace_draw(&self, cv: &mut Canvas) {
@@ -1280,7 +1345,14 @@ impl Ui {
                 let origin = match panel {
                     Panel::Eye => self.eye_pane_rect(),
                     Panel::Measurements => match self.results_rects() {
-                        Some((head, body)) => Rect::new(head.x, head.y, head.w, head.h + body.h),
+                        // a card docked under or above the plot is wider than a floating one: the floating card
+                        // starts under the finger, not at the left end of the band
+                        Some((head, body)) => {
+                            let w = head.w.min(self.lay().results_w);
+                            // a card of that width already keeps its place under the finger
+                            let left = if head.w > w { x - (x - head.x).min(w - HEADER) } else { head.x };
+                            Rect::new(left, head.y, w, head.h + body.h)
+                        }
                         None => return false,
                     },
                     Panel::Plot => self.plot.grid,

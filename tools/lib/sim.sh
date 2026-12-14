@@ -65,12 +65,30 @@ sim_vm_initramfs() {
 '
 }
 
-sim_qemu() {
+sim_qemu() (
 	sim_w=$1 sim_mem=$2
 	shift 2
 	sim_accel="-cpu max"
 	[ "$(uname -s)" = Darwin ] && [ "$(uname -m)" = arm64 ] && sim_accel="-accel hvf -cpu host"
-	qemu-system-aarch64 -M virt $sim_accel -m "$sim_mem" -smp 2 -nographic -no-reboot -kernel "$sim_w/kernel" \
-		-initrd "$sim_w/initramfs.gz" -append "console=ttyAMA0 rdinit=/init quiet panic=1" -device virtio-rng-pci "$@" |
-		tee "$sim_w/log"
-}
+	sim_status_dir=$(mktemp -d "${TMPDIR:-/tmp}/oos-qemu.XXXXXXXX") || exit 1
+	trap 'rm -f "$sim_status_dir/qemu"; rmdir "$sim_status_dir"' 0
+	trap 'exit 1' HUP INT TERM
+
+	# POSIX pipelines report the last command's status. Record QEMU's before its side closes.
+	sim_log_status=0
+	{
+		sim_qemu_status=0
+		qemu-system-aarch64 -M virt $sim_accel -m "$sim_mem" -smp 2 -nographic -no-reboot \
+			-kernel "$sim_w/kernel" -initrd "$sim_w/initramfs.gz" \
+			-append "console=ttyAMA0 rdinit=/init quiet panic=1" -device virtio-rng-pci "$@" ||
+			sim_qemu_status=$?
+		printf '%s\n' "$sim_qemu_status" >"$sim_status_dir/qemu"
+	} | tee "$sim_w/log" || sim_log_status=$?
+
+	if ! IFS= read -r sim_qemu_status <"$sim_status_dir/qemu"; then
+		echo "sim_qemu: could not read QEMU's exit status" >&2
+		exit 1
+	fi
+	[ "$sim_qemu_status" -eq 0 ] || exit "$sim_qemu_status"
+	exit "$sim_log_status"
+)

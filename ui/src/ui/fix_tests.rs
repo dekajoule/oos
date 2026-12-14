@@ -151,8 +151,10 @@ fn a_floating_measurement_card_never_covers_the_zoom_bar_or_the_corner_buttons()
 
 #[test]
 fn a_docked_measurement_card_reflows_the_plot_instead_of_covering_it() {
-    for dock in StripDock::ALL {
-        let mut u = fresh();
+    // with the cards and with the compact bottom bar alike (#1174)
+    for (dock, compact) in StripDock::ALL.into_iter().flat_map(|dock| [(dock, false), (dock, true)]) {
+        let mut u = super::testkit::fresh(compact, 4);
+        let full = u.plot.grid;
         u.workspace_action(Action::MeasureDock(dock));
         u.relayout();
         assert_eq!(u.m.strip_dock, dock, "one dock state");
@@ -161,6 +163,13 @@ fn a_docked_measurement_card_reflows_the_plot_instead_of_covering_it() {
         let g = u.plot.grid;
         let apart = card.x >= g.right() || g.x >= card.right() || card.y >= g.bottom() || g.y >= card.bottom();
         assert!(apart, "{dock:?}: card {card:?} overlaps the plot {g:?}");
+        let side = match dock {
+            StripDock::Left => card.right() <= g.x && g.right() == full.right(),
+            StripDock::Right => card.x >= g.right() && g.x == full.x,
+            StripDock::Above => card.bottom() <= g.y,
+            StripDock::Under => card.y >= g.bottom(),
+        };
+        assert!(side, "{dock:?} compact {compact}: card {card:?} is not on its side of the plot {g:?}");
         let hits = |r: Rect| card.x < r.right() && r.x < card.right() && card.y < r.bottom() && r.y < card.bottom();
         assert!(!u.corner_btns().into_iter().any(hits), "{dock:?} covers a corner button");
         assert!(
@@ -177,11 +186,6 @@ fn a_docked_measurement_card_reflows_the_plot_instead_of_covering_it() {
     u.relayout();
     assert!(u.results_docked().is_some());
     assert_ne!(u.plot.grid, before);
-    // Default layout keeps the stock overlay
-    let mut u = fresh();
-    u.m.bar_compact = false;
-    u.workspace_action(Action::MeasureDock(StripDock::Left));
-    assert!(u.results_docked().is_none());
 }
 
 #[test]
