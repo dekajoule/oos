@@ -108,40 +108,64 @@ class KexecInstallStart(unittest.TestCase):
             power = "Switch the scope off at the mains, wait 30 seconds and switch it on again:"
             if result == 10 and not (opted_in and restart_result == 0):
                 self.assertEqual(told, [
-                    "The update is installed.", power, "its first start follows, and it confirms itself."])
+                    "The update is installed.", power, "the new build then starts and confirms itself about 20 seconds"
+                    " after start-up; nothing else to do."])
             elif result != 10 and install:
                 self.assertEqual(told, [
-                    "The update was not installed (why: /tmp/oos-update.log).", power,
-                    "the build before it starts, or stock Android."])
+                    "The update did not finish (details: /tmp/oos-update.log).", power,
+                    "the build before it or stock Android starts."])
             else:
                 self.assertIsNone(told)
 
     # Break it catches: the panel's console showing a shell prompt after an install start, the message again after
-    # Enter, no shell after Enter, or a message or a wait in an ordinary start
+    # Enter, no wait for Enter (the shell would get the line), no shell after Enter or when the marker cannot be
+    # written, another shell command than the serial console's, or a message or a wait in an ordinary start
     def test_the_panel_console_shows_the_end_of_an_install_start_until_enter(self):
         inittab = (ROOT / "rootfs/initramfs/etc/inittab").read_text().splitlines()
         self.assertIn("tty1::respawn:/bin/oos-console", inittab)
         # the serial console keeps its shell at once, for the log of a start
-        self.assertIn("ttyS2::respawn:/bin/cttyhack /bin/sh -l", inittab)
+        shell = "/bin/cttyhack /bin/sh -l"
+        self.assertIn(f"ttyS2::respawn:{shell}", inittab)
         console = ROOT / "rootfs/initramfs/bin/oos-console"
         self.assertTrue(os.access(console, os.X_OK))
-        for message, enter in itertools.product((None, "", "The update is installed.\nSwitch off\n"), (True, False)):
-            with self.subTest(message=message, enter=enter), tempfile.TemporaryDirectory() as tmp:
+        # the command every start runs on the panel is the one the tests replace: the serial console's
+        self.assertEqual(re.findall(r"^exec \$\{OOS_SHELL:-([^}]*)\}$", console.read_text(), re.M), [shell])
+        for message, enter, writable in itertools.product(
+                (None, "", "The update is installed.\nSwitch off\n"), (True, False), (True, False)):
+            if not writable and os.geteuid() == 0:
+                continue  # root writes into a directory without write permission
+            with self.subTest(message=message, enter=enter, writable=writable), \
+                    tempfile.TemporaryDirectory() as tmp:
                 d = Path(tmp)
+                t = d / "tmp"
+                t.mkdir()
                 if message is not None:
-                    (d / "oos-install.end").write_text(message)
-                env = dict(os.environ, OOS_TMP=str(d), OOS_SHELL="echo SHELL")
-                for run in range(2):
-                    r = subprocess.run(["sh", str(console)], input="\n" if enter else "", capture_output=True,
-                                       text=True, timeout=30, env=env)
-                    self.assertEqual(r.returncode, 0, r.stderr)
-                    shown = bool(message) and run == 0
-                    if shown:
-                        self.assertEqual(r.stdout, "\033[2J\033[H\n" + message + "\n(Enter: a shell)\nSHELL\n")
-                    else:
-                        self.assertEqual(r.stdout, "SHELL\n")
-                    # the message only once: after Enter (or the end of input) a respawn is the shell
-                    self.assertEqual((d / "oos-console.shell").exists(), bool(message))
+                    (t / "oos-install.end").write_text(message)
+                # the shell's stand-in shows what of the input is left for it
+                stand_in = d / "shell"
+                stand_in.write_text("#!/bin/sh\necho SHELL\ncat\n")
+                stand_in.chmod(0o755)
+                env = dict(os.environ, OOS_TMP=str(t), OOS_SHELL=str(stand_in))
+                typed = "\nX\n" if enter else ""
+                if not writable:
+                    t.chmod(0o555)
+                try:
+                    for run in range(2):
+                        r = subprocess.run(["sh", str(console)], input=typed, capture_output=True,
+                                           text=True, timeout=30, env=env)
+                        self.assertEqual(r.returncode, 0, r.stderr)
+                        # the message again only while the marker cannot be written
+                        shown = bool(message) and (run == 0 or not writable)
+                        if shown:
+                            # Enter was taken by the wait: the shell gets what was typed after it
+                            self.assertEqual(r.stdout, "\033[2J\033[H\n" + message +
+                                             "\n(Enter on a keyboard: a shell)\nSHELL\n" + typed[1:])
+                        else:
+                            self.assertEqual(r.stdout, "SHELL\n" + typed)
+                        # the message only once: after Enter (or the end of input) a respawn is the shell
+                        self.assertEqual((t / "oos-console.shell").exists(), bool(message) and writable)
+                finally:
+                    t.chmod(0o755)
 
     # Break it catches: panic restart or the kicker with the key off, after a one-shot that failed (a restart could
     # start OOS again and again) or only restored the selection unverified, after the counter said no, or in an

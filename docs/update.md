@@ -98,11 +98,12 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    `update.warm_restart = on` does rcS close the data partition and request a warm restart. By default it ends rcS
    and waits for a power cycle. Both paths end before starting the board, UI or watcher. An install start that ends
    rcS (installed, failed, or a warm restart that failed) leaves `/tmp/oos-install.end`, and the panel's console
-   (`oos-console`, the `tty1` line of `etc/inittab`) clears the screen and shows it: installed or not, and to switch
-   the scope off and on, in place of a shell prompt, which looked like an update that hung or failed. Enter gives
-   the shell; the serial console has its shell at once. Host-tested only, not yet verified on hardware. The DHO
-   board also skips FPGA boot and acquisition whenever the kernel command line carries an accepted
-   [install word](#install-word), including a failed install.
+   (`oos-console`, the `tty1` line of `etc/inittab`) clears the screen and shows it: installed or not finished, and
+   to switch the scope off and on, in place of a shell prompt, which looked like an update that hung or failed. Enter
+   gives the shell; the serial console has its shell at once. Kernel lines that come later print below the message:
+   the console log level is one for all consoles, and lowering it would take them from the serial log too.
+   Host-tested only, not yet verified on hardware. The DHO board also skips FPGA boot and acquisition whenever the
+   kernel command line carries an accepted [install word](#install-word), including a failed install.
    The next ordinary start is the first trial start, confirmed or rolled back as for any trial. If
    the install fails in its write of `recovery`, the previous build is written back at once. If recovery was written
    and read back whole and only the state save after it failed, nothing is written back: the receiver settles the

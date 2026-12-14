@@ -19,7 +19,8 @@ a capable candidate is first verified, written to the rollback slot and read bac
 Legacy whole-package handoffs write no image before the kexec restart. After a successful install the screen says
 "The update is installed": switch off at the mains, wait 30 seconds and switch on, into the trial start. Updating
 to 0.3.0-rc.1 shows a blinking shell prompt at that point instead (no oos-ui, no network): the install has
-finished, and switching off and on starts the new build. Acquisition stays off in the install kernel. A kernel
+ended. Switch the scope off at the mains, wait 30 seconds and switch it on; the new build starts if it was installed
+(`oos-update status` shows the last event). Acquisition stays off in the install kernel. A kernel
 command line with a malformed [install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word)
 starts normally instead, without installing. Automatic warm restart is host-tested, not yet
 verified on hardware, and off by default.

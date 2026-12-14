@@ -32,15 +32,16 @@ if [ -x /bin/oos-update ]; then
 			echo "oos: warm restart failed; acquisition stays off" >> /tmp/oos-update.log
 		fi
 		# Gate off or restart failed: no clock trial, board start-up or network in the install kernel.
-		ended "The update is installed." "its first start follows, and it confirms itself."
+		ended "The update is installed." \
+			"the new build then starts and confirms itself about 20 seconds after start-up; nothing else to do."
 		exit 0
 	fi
 fi
 # Even a failed install is only an install start: no clock trial or board start-up can finish here.
 # Match kexec::receive: exactly one install word, with each known flag at most once.
 if /bin/oos-kexec-install; then
-	ended "The update was not installed (why: /tmp/oos-update.log)." \
-		"the build before it starts, or stock Android."
+	# not "not installed": a refused restart, or a state save that failed after a whole write, keeps the new image
+	ended "The update did not finish (details: /tmp/oos-update.log)." "the build before it or stock Android starts."
 	exit 0
 fi
 # 0b1) the boot card's SDR104 trial (`boot.card_bus = sdr104` in the system settings; high speed by default, not yet

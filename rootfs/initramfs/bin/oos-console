@@ -10,8 +10,10 @@ if [ -s "$T/oos-install.end" ] && [ ! -e "$T/oos-console.shell" ]; then
 	# the screen cleared, so that the kernel's last lines above are not read as the end of the update
 	printf '\033[2J\033[H\n'
 	cat "$T/oos-install.end"
-	printf '\n(Enter: a shell)\n'
+	printf '\n(Enter on a keyboard: a shell)\n'
 	read -r _
-	: > "$T/oos-console.shell"
+	# a regular builtin and a group: a failed write must not end the script before the shell (ash exits on a failed
+	# redirection of a special builtin such as `:`)
+	{ printf '' > "$T/oos-console.shell"; } 2>/dev/null
 fi
 exec ${OOS_SHELL:-/bin/cttyhack /bin/sh -l}
