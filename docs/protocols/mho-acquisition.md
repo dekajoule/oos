@@ -2159,8 +2159,11 @@ off left generator 1 unchanged (1.036 Vpp).
   0x4fa. The stock system's Align Phase (`:SOURce1:PHASe:SYNChronize`, taken without an error;
   `:SOURce1:PHASe:INITiate` refused with -100) left no word of either generator's block, nor their output, amplitude
   and offset words, at another value than before: what starts the two generators in step is a write that does not
-  stay readable there, not known yet (`mho-modulation.py --phase` with mho-poll watches the words while it runs, from
-  mho-dev-102 on). OOS has no phase setting yet.
+  stay readable there. Watched while it ran (`mho-modulation.py --phase` with mho-poll, a pass every 200 us over both
+  blocks, the output, amplitude and offset words and the DAC link's 0x2003c and 0x10120, 4 s, generator 1 and 2 each)
+  only the status words 0x130080 to 0x1300bc and 0x230080 to 0x2300bc changed, as they do by themselves: Align Phase
+  writes none of these words, not for 200 us or longer. Where it goes is not known yet (the board's microcontroller
+  link, which also sets the relays, is not watched). OOS has no phase setting yet.
 - At a restart of the stock program the board's microcontroller is asked for its identity (it answers as AFG,
   version 00.01.06) and for the DAC's registers 0x64, 0x6c and 0x6d (1, 0xc007, 0x90); no DAC set-up is sent, only one
   DAC value (0x02, 0x2082). So with the board powered the DAC keeps its set-up; its state right after a cold power-on

@@ -257,6 +257,8 @@ class Part(unittest.TestCase):
         self.assertEqual((changes, loop), ([(1200000, 0x2003c, 1), (1200010, 0x2003c, 0)], 900))
         with mock.patch.object(mm.time, "sleep"), mock.patch.object(mm.subprocess, "run"):
             self.assertIsNone(mm.watch_align(Adb("0 0x130038 0x0\n"), scope, "/x/mho-poll", "x"))
+        self.assertTrue(mm.is_status(0x1300ac) and mm.is_status(0x230080))
+        self.assertFalse(mm.is_status(0x130038) or mm.is_status(0x2003c) or mm.is_status(0x10120))
 
 
 if __name__ == "__main__":

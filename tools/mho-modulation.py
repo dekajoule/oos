@@ -123,6 +123,12 @@ def watch_words():
     return block_regs(1) + block_regs(2) + [0x2_003c, 0x1_0120]
 
 
+def is_status(addr):
+    """A status word of a generator's block (0x130080 to 0x1300fc, generator 2 at 0x230080): they change by
+    themselves (protocols/mho-acquisition.md section 12.5)."""
+    return (addr & 0xffff) >= 0x80 and addr >> 16 in (0x13, 0x23) and (addr & 0xffff) < 0x100
+
+
 def watch_align(adb, scpi, poll, command):
     """Runs mho-poll (pushed from `poll`, read only) over `watch_words` while `command` (Align Phase, in the spelling
     the scope took) is sent once, about `WATCH_COMMAND_AT` s into the watch. Returns ([(microseconds since mho-poll's
@@ -376,9 +382,13 @@ def record_generator(adb, scpi, n, quick, extra, out, part, phase=False):
                 out.append(f"G{n} align watch: mho-poll left no complete file")
             else:
                 changes, loop_us = got
+                # the status words of both blocks change by themselves all the time: counted, not listed
+                status = [c for c in changes if is_status(c[1])]
+                rest = [c for c in changes if not is_status(c[1])]
                 out.append(f"G{n} align watch ({align} at about {WATCH_COMMAND_AT * 1000:.0f} ms, a pass every "
-                           f"{loop_us:.0f} us): " + (", ".join(f"+{t / 1000:.1f} ms 0x{a:x}=0x{v:08x}"
-                                                              for t, a, v in changes) or "no word changed"))
+                           f"{loop_us:.0f} us, {len(status)} changes of the status words left out): "
+                           + (", ".join(f"+{t / 1000:.1f} ms 0x{a:x}=0x{v:08x}" for t, a, v in rest)
+                              or "no other word changed"))
                 part += [f"watch {align}", *(f"change {t} 0x{a:x} 0x{v:08x}" for t, a, v in changes), "endwatch"]
         elif phase and align:
             out.append(f"G{n} align watch: left out, no mho-poll next to this script")
