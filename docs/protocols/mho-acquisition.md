@@ -1639,8 +1639,10 @@ From mho-dev-35 on, also **not yet verified on hardware**:
   built-in generator works on the fundamental (the sweep fits a sine at each frequency to input and output).
 - **Roll** (Auto Roll from 200 ms/div), in software (`ui/src/board/mho/roll.rs`): one division per record at the
   slowest recorded sample rate, no points before the trigger, the TPU's auto trigger set to 1 ms (12.1) so a record
-  ends without an edge; the records are joined into ten divisions, newest at the right. Between two records the board
-  is armed and read, a few milliseconds without points. The TPU's sweep words are put back after roll.
+  ends without an edge; the records go into ten divisions, newest at the right, each at the time the board said it
+  was done. Between two records the board is armed and read: about 60 to 130 ms per division without points (**assumed**,
+  read off the phase jumps on the screenshots of issue #1160), which stays a gap in the trace (from mho-dev-100 on; before, the records
+  were joined back to back and a 1 Hz sine came out faster and broken). The TPU's sweep words are put back after roll.
 - **Logic analyser:** 0x4008 bit 26 and the deskew 0x128c = 283 (12.4); after each analog read the DHO800/DHO900's
   raw LA window ([la.md](la.md) 4.2) is read as the LA's words, at the analog points' spacing (**assumed**). From
   mho-dev-36 on the screen's thresholds go to 0x12d4 with the zero codes of 12.4 (`oos_hal::mho::la`). **Verified on the unit** (WilltoBe2's MHO954 with

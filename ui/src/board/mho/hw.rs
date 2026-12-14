@@ -610,6 +610,8 @@ fn run(out: &HwShared) {
     units.start(&s.fpga);
     // roll (`roll`): the ring, and the TPU's sweep words before roll set its own
     let (mut ring, mut tpu_before): (Option<roll::Ring>, Option<[u32; 3]>) = (None, None);
+    // the clock of the ring's times (when each record was taken)
+    let t0 = Instant::now();
     let mut la_was = None;
     // the sweep last set (AUTO, s/div, holdoff), and the plan's 0x4020 under its sweep bits
     let (mut sweep_set, mut keep_4020): (Option<(bool, f64, f64)>, u32) = (None, 0x6000);
@@ -709,6 +711,7 @@ fn run(out: &HwShared) {
             &pass,
             variant,
         );
+        let done = Instant::now();
         let a = match r {
             Ok(a) => a,
             Err(a) => {
@@ -788,7 +791,8 @@ fn run(out: &HwShared) {
             f.la = read_la(&mut bar, &mut sh, &mut c2h, &mut buf, &now, seq % 50 == 1);
         }
         if let Some(r) = ring.as_mut() {
-            r.push(&f);
+            // the record ended when the board said it was done (`acquire_variant`), before its read-out
+            r.push(&f, done.duration_since(t0).as_secs_f64());
             f = r.frame();
         } else if let Some((t, c)) = trig_set {
             if !edges.align(&mut f, c.ch - 1, t, c.scale * c.probe, seq) {
