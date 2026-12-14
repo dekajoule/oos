@@ -487,6 +487,23 @@ fn a_handoff_staged_during_the_settlement_survives_it() {
     assert!(st.trial.is_none());
 }
 
+// Break it catches: an error of the refusal dropped. The message then claimed a settled install while the handoff
+// stayed in the state. A directory where the state's temporary file goes makes the save fail, also for root.
+#[test]
+fn a_refusal_that_cannot_save_keeps_the_handoff_and_says_so() {
+    let f = ready("slot-settle-refusal-fails");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let path = f.state();
+    let blocker = path.with_extension("new");
+    std::fs::create_dir(&blocker).unwrap();
+    let m = slot::settle_failed_install(&path, "build", "boom", || panic!("no install is pending: no card"));
+    std::fs::remove_dir(&blocker).unwrap();
+    assert!(m.contains("boom") && m.contains("clearing the handoff FAILED"), "{m}");
+    assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the handoff stays");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "recovery is untouched");
+}
+
 // Break it catches: a state that cannot be read taken for an unrestored recovery. `oos-update boot` then returned
 // before counting the start, and a build on trial was never counted or rolled back.
 #[test]
