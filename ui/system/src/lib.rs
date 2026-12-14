@@ -25,6 +25,7 @@ pub mod placement;
 pub mod rdnss;
 pub mod remote;
 pub mod replies;
+pub mod report;
 pub mod shutdown;
 pub mod sntp;
 pub mod ssh;

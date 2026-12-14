@@ -50,6 +50,10 @@ GUARDS = {
         {"/update", "/mcp"},
         "the 403 of POST /update and /mcp outside net.allow (docs/http.md, Common answers)",
     ),
+    "!peer_ok()": (
+        {"/report.tar"},
+        "the 403 of GET /report.tar outside net.allow (docs/http.md, Common answers)",
+    ),
 }
 
 ENTRY = re.compile(r"^### `(GET|POST|PUT|DELETE|HEAD|PATCH|OPTIONS) (/[^`\s]*)`\s*$")

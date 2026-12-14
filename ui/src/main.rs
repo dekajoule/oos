@@ -61,8 +61,8 @@ use oos_remote::{announce, hislip, http, vxi11};
 // the model and the settings table (ADR 0064): their paths in this crate stay `crate::model` and the like
 use oos_model::{decode, logic, math, model, settings, words, zone};
 use oos_system::{
-    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, shutdown,
-    sntp, ssh, sysconf, system, usbtmc,
+    base64, bootcard, clock, clockfloor, ethlink, gadget, json, mdns, net, net6, netacl, placement, remote, report,
+    shutdown, sntp, ssh, sysconf, system, usbtmc,
 };
 
 use gfx::Canvas;
@@ -527,6 +527,9 @@ fn run_script(ui: &mut Ui, path: &str, mut gpu: Option<gpu::Gpu>) {
         if let Some(p) = ui.asks.shot.take() {
             save_shot(ui, cv, p, shot_n);
         }
+        if let Some(p) = ui.asks.report.take() {
+            save_report(ui, cv, &p);
+        }
     }
     frame(ui, &mut cv, &mut gpu, &mut gl, &mut shot_n);
     for line in text.lines() {
@@ -611,6 +614,22 @@ fn save_shot(ui: &mut Ui, cv: &Canvas, p: String, n: &mut u32) {
         }
         Ok(()) => ui.toast(&format!("Saved {}", path)),
         Err(e) => ui.toast(&format!("Screenshot failed: {}", e)),
+    }
+}
+
+/// The problem report of the picture just made (ADR 0120, docs/report.md): for Report a problem (an empty `path`) to
+/// its page, else, as the control FIFO's `report <path>` asks, the tar into `path`, its size and checksum into the log.
+fn save_report(ui: &mut Ui, cv: &Canvas, path: &str) {
+    let r = cmd::report::gather(ui, Some(store::png_of(cv)), std::path::Path::new("/"));
+    if path.is_empty() {
+        return ui.report_made(r);
+    }
+    let p = std::path::Path::new(path);
+    let stem = p.file_stem().map_or("oos-report".into(), |s| s.to_string_lossy().into_owned());
+    let b = r.bundle(&stem);
+    match store::write_durable(p, &b.bytes) {
+        Ok(()) => eprintln!("oos-ui: report {}: {} bytes, sha256 {}", path, b.bytes.len(), b.sha256),
+        Err(e) => eprintln!("oos-ui: report {} not saved: {}", path, e),
     }
 }
 
@@ -818,6 +837,8 @@ struct GpuPending {
     buffer: usize,
     monitor: Option<(gpu::Ticket, usize)>,
     capture: Option<shots::panel::Capture>,
+    /// what its picture shows, for the canvas it is read back into (`Reports::canvas`)
+    shown: ui::report::Shown,
 }
 
 #[cfg(target_os = "linux")]
@@ -1095,12 +1116,13 @@ impl Device {
     /// 2026-11-26).
     fn show_finished_frame(&mut self) {
         let Some(g) = self.gpu.as_mut().filter(|g| self.gpu_pending.is_some() && g.answered()) else { return };
-        let Some(GpuPending { panel, buffer, monitor, capture }) = self.gpu_pending.take() else { return };
+        let Some(GpuPending { panel, buffer, monitor, capture, shown }) = self.gpu_pending.take() else { return };
         let mut mark = stages::Mark::now();
         let back = panel.reads();
         let r = (|| -> Result<(), String> {
             g.collect(panel, Some(&mut self.cv))?;
             if back {
+                self.ui.reports.canvas = shown;
                 device_panel_read_back(&self.live, &self.cv, capture);
             }
             self.disp.flip(buffer);
@@ -1419,8 +1441,8 @@ impl Device {
         if let Some(g) = self.gpu.as_mut() {
             let r: Result<(), String> = (|| {
                 // the picture comes back only for someone who wants it: the web page, a screenshot, and twice a
-                // second for SCPI and the rest
-                let shot = self.ui.asks.shot.is_some();
+                // second for SCPI and the rest; a screenshot and a report get the frame of their step
+                let shot = self.ui.asks.picture_now();
                 // and every frame for a monitor that gets the panel's picture from the CPU (its buffers could not be
                 // given to the GPU), else it would show a picture up to half a second old
                 let hdmi_cpu = self.hdmi.is_some() && self.hdmi_gpu == Some(false);
@@ -1429,12 +1451,15 @@ impl Device {
                 let tl = Instant::now();
                 self.gl.draw(&mut self.ui, self.cv.w, self.cv.h, false);
                 let layers = tl.elapsed().as_secs_f32() * 1e3;
+                // what this frame shows, for the canvas once its picture is read back (`/report.tar`)
+                let shown_now = self.ui.shown();
                 // 2. the last frame: shown once it is done (its picture into `cv` when it was asked for)
                 let mut wait = 0.0;
-                if let Some(GpuPending { panel, buffer, monitor, capture }) = self.gpu_pending.take() {
+                if let Some(GpuPending { panel, buffer, monitor, capture, shown }) = self.gpu_pending.take() {
                     let back = panel.reads();
                     g.collect(panel, Some(&mut self.cv))?;
                     if back {
+                        self.ui.reports.canvas = shown;
                         device_panel_read_back(&self.live, &self.cv, capture);
                     }
                     wait += g.times.wait;
@@ -1484,6 +1509,7 @@ impl Device {
                 hdmi_done = th.is_some() || (self.hdmi_gpu == Some(true) && hdmi_frame);
                 if shot {
                     g.collect(tp, Some(&mut self.cv))?;
+                    self.ui.reports.canvas = shown_now;
                     device_panel_read_back(&self.live, &self.cv, capture);
                     self.disp.flip(b);
                     if let Some((t2, b2)) = th {
@@ -1493,7 +1519,8 @@ impl Device {
                         }
                     }
                 } else {
-                    self.gpu_pending = Some(GpuPending { panel: tp, buffer: b, monitor: th, capture });
+                    self.gpu_pending =
+                        Some(GpuPending { panel: tp, buffer: b, monitor: th, capture, shown: shown_now });
                 }
                 let t = g.times;
                 self.ui.times.gpu = Some([layers, copy, wait, t.upload, t.draw, t.read]);
@@ -1591,6 +1618,9 @@ impl Device {
         // of a step whose picture went to the panel: a held one waits (its `cv` may be older, from the GPU)
         if let Some(p) = self.ui.asks.shot.take_if(|_| !self.disp.holding()) {
             save_shot(&mut self.ui, &self.cv, p, &mut self.shot_n);
+        }
+        if let Some(p) = self.ui.asks.report.take_if(|_| !self.disp.holding()) {
+            save_report(&mut self.ui, &self.cv, &p);
         }
         for c in self.ui.asks.panel.drain(..) {
             self.inp.send(&board::board().panel_cmd(c));

@@ -22,6 +22,9 @@ starts OOS once more at the next power-on. When OOS works for you, set **System 
 - **Plot:** the waveforms. Drag offset, delay and trigger level, pinch to zoom. The button with four corners at its top right gives the plot the whole screen (below). A Math FFT is moved the same way once it has the plot: tap its label at the top right (a white rim shows it is selected; tap again or touch a channel to let it go), or give it a window of its own, or open its Math menu. Then one finger moves its centre (sideways) or its offset (up and down), and two fingers its span and its scale; widening the span to half the sample rate shows the whole band again.
 - **Strip:** the measurements.
 - **Cards:** Menu, channels, logic analyser, generator, time base and trigger. Tap a card for its settings.
+- **Long press** on the plot (or a right click): a menu with the trace layout, zoom, run and stop, the measurement
+  card, the trigger source and **Sources**. Sources switches channels and references on and off, and opens the logic
+  analyser and the generator on the models that have them (the LA port: DHO900; the generator: the S models).
 
 In roll mode, STOP freezes the latest record and stops the stream. RUN or SINGLE starts a fresh roll screen.
 Only the newest roll picture waits for drawing, so leaving roll stopped does not accumulate pictures in memory.
@@ -197,6 +200,10 @@ settings. Screenshots and CSV files go to a USB stick in the front port (FAT32, 
 and the stick can be pulled whenever nothing is being saved. Without a stick they go to `/tmp/oos`, which is in RAM and
 lost at power-off, unless you set another directory with `--store-dir`. The web remote saves them to your computer
 too.
+
+**Screenshot** is in the Display group of the start menu (Menu at the bottom left; it used to be under System, where
+**Report a problem** now stands: [[Reporting a Problem]]). F12 saves one too, and the Quick key when it is set to
+Screenshot.
 
 **Waveform files.** Storage saves CSV and a compact binary file `wave-NNN.bin` (`wave-<date>-<time>.bin` once the
 clock is set), little endian: `OOSW`, u32 version (1), u32 channels, u64 samples per channel, f64 dt, f64 t0, then per

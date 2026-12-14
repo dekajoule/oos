@@ -12,5 +12,6 @@
 - [oos-desktop](https://github.com/dekajoule/oos-desktop/wiki)
 - [[Updates and Going Back]]
 - [[Troubleshooting]]
+- [[Reporting a Problem]]
 - [[Building]]
 - [[Contributing]]

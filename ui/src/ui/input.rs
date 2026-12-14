@@ -21,10 +21,20 @@ pub struct Power {
 pub struct Asks {
     /// a screenshot: its file, or empty for the default name
     pub shot: Option<String>,
+    /// a problem report of the next picture: its file (ADR 0120)
+    pub report: Option<String>,
     /// the end of the program (the command file's `quit`, the tests)
     pub quit: bool,
     /// commands for the front panel (the power handshake)
     pub panel: Vec<crate::board::PanelCmd>,
+}
+
+impl Asks {
+    /// A screenshot or a report stores the frame of this step (`chores` in main.rs): the GPU hands its picture back
+    /// into the canvas at once, not one step later.
+    pub fn picture_now(&self) -> bool {
+        self.shot.is_some() || self.report.is_some()
+    }
 }
 
 /// A front-panel key awaiting its long action or repeating after an immediate action.
@@ -1557,6 +1567,19 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::ui::testkit::demo_ui;
+
+    // Break it catches: a report packing the picture of the step before (the menu still open, the address still in the
+    // top bar), because the GPU kept the frame of its step and handed it back one step later
+    #[test]
+    fn a_screenshot_and_a_report_take_the_picture_of_their_step() {
+        let mut a = Asks::default();
+        assert!(!a.picture_now());
+        a.report = Some("r.tar".into());
+        assert!(a.picture_now(), "report");
+        a.report = None;
+        a.shot = Some(String::new());
+        assert!(a.picture_now(), "screenshot");
+    }
 
     #[test]
     fn stored_and_sim_panel_arms_request_memory_recovery() {

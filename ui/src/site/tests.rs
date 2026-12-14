@@ -1204,3 +1204,60 @@ fn each_route_takes_its_methods_and_a_head_gets_no_body() {
     let (head, body) = parts(&request(&mut h, &mut ui, &cv, &mut scpi, too_big("GET")));
     assert!(head.starts_with("HTTP/1.1 413") && body == "request too large", "{head} / {body}");
 }
+
+/// `GET /report.tar` (ADR 0120): the tar of the problem report with the screenshot, packed off the frame loop; none
+/// while the screen shows what identifies the unit; refused outside `net.allow` like `/update`.
+#[test]
+fn the_problem_report_downloads_as_a_tar_and_only_from_allowed_peers() {
+    let mut h = Web::open(0);
+    let (mut scpi, mut ui, mut cv) = crate::ui::testkit::scpi_session();
+    ui.step(0.02);
+    ui.render(&mut cv);
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let at = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&raw[..at]).into_owned();
+    assert!(head.starts_with("HTTP/1.1 200") && head.contains("application/x-tar"), "{}", head);
+    let tar = &raw[at..];
+    assert!(
+        tar.len() > 1024 && tar.len() <= crate::report::MAX_BYTES && tar.len().is_multiple_of(512),
+        "{}",
+        tar.len()
+    );
+    assert!(tar.starts_with(b"oos-report/report.json"));
+    let has = |name: &[u8]| tar.chunks(512).any(|b| b.starts_with(name));
+    assert!(has(b"oos-report/screen.png") && has(b"oos-report/SHA256SUMS"));
+    // Show address on: the drawn top bar may hold the address, so no screenshot either
+    ui.sys.show_addr = true;
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("screenshot omitted"), "Show address");
+    // turned off again, the picture still the one drawn with it (the web is served before the next frame): none
+    ui.render(&mut cv);
+    ui.sys.show_addr = false;
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("show the address"), "address drawn before");
+    // a page with the address open: the tar says why it has no screenshot
+    ui.render(&mut cv);
+    crate::cmd::run(&mut ui, "menu System");
+    crate::cmd::run(&mut ui, "do Network");
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("device identity"), "no screenshot");
+    // the page drawn, then closed before the next frame: the picture still shows it
+    ui.render(&mut cv);
+    crate::cmd::run(&mut ui, "close");
+    assert!(!ui.screen_shows_identity());
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    let text = String::from_utf8_lossy(&raw);
+    assert!(!text.contains("oos-report/screen.png") && text.contains("device identity"), "identity drawn before");
+    // a frame of the screen as it is now: the screenshot again
+    ui.render(&mut cv);
+    let raw = request_raw(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    assert!(String::from_utf8_lossy(&raw).contains("oos-report/screen.png"), "drawn without identity");
+    // outside net.allow
+    h.acl.set(crate::netacl::Acl::parse("192.0.2.0/24").0);
+    h.acl.peers_as(Some("198.51.100.7".parse().unwrap()));
+    let r = request(&mut h, &mut ui, &cv, &mut scpi, b"GET /report.tar HTTP/1.1\r\n\r\n".to_vec());
+    assert!(r.starts_with("HTTP/1.1 403") && r.ends_with("refused"), "{r}");
+}

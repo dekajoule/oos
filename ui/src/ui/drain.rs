@@ -235,6 +235,9 @@ impl Ui {
             self.asks.shot = None;
             self.close_refuses("screenshot not saved");
         }
+        if self.closing() && self.asks.report.take().is_some() {
+            self.close_refuses("report not saved");
+        }
         match self.close.phase {
             Phase::Draining(a, since) => self.close_drain(a, since),
             // the main loop took the action and the screen still runs: the power did not go
