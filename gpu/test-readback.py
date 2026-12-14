@@ -12,6 +12,9 @@ import tempfile
 MAGIC = 0x47534F4F
 W, H = 17, 9
 SIZE = W * H * 4
+OFFSETS = (64, 64 + SIZE + 64)
+ARENA_SIZE = OFFSETS[1] + SIZE + 64
+SENTINEL = 0xA5
 
 
 def done(reply):
@@ -21,36 +24,38 @@ def done(reply):
 
 
 def frames(sock, reply, arena):
-    sock.sendall(struct.pack("=8I", MAGIC, 2, 0, W, H, 4 * W, 0x34325258, 1))
-    done(reply)
-    expected = bytes(SIZE)  # A new shared file reads as zeros.
-    for frame in range(1, 19):
-        read = frame in (16, 18)
-        colour = 0x123400 + frame
-        # A clear and no quads or jobs. The readback block starts at byte zero.
-        sock.sendall(struct.pack("=8I2192x", MAGIC, 4, 0, 0x01000000 | colour, 0, 0, read, 0))
+    for target in range(2):
+        sock.sendall(struct.pack("=8I", MAGIC, 2, target, W, H, 4 * W, 0x34325258, 1))
         done(reply)
-        previous = expected
+    expected = bytearray([SENTINEL] * ARENA_SIZE)
+    arena[:] = expected
+    for frame in range(1, 21):
+        target = (frame - 1) % 2
+        read = frame in (15, 16, 19, 20)
+        colour = 0x123400 + frame + target * 0x10000
+        offset = OFFSETS[target]
+        # A clear and no quads or jobs; each target has its own readback region.
+        sock.sendall(struct.pack("=8I2192x", MAGIC, 4, target, 0x01000000 | colour, 0, 0, read, offset))
+        done(reply)
         if read:
-            expected = struct.pack("=I", colour) * (W * H)
-        pixels = arena[:]
-        if pixels != expected:
-            raise AssertionError(f"frame {frame}, read={read}: unexpected readback pixels")
-        changed = sum(a != b for a, b in zip(memoryview(previous).cast("I"), memoryview(pixels).cast("I")))
-        print(f"frame {frame}: {changed} changed xrgb words" + (f", all {colour:08x}" if read else ""))
+            expected[offset:offset + SIZE] = struct.pack("=I", colour) * (W * H)
+        if arena[:] != expected:
+            raise AssertionError(f"frame {frame}, target={target}, read={read}, offset={offset}: "
+                                 "readback area differs")
+        print(f"frame {frame}: target={target}, read={read}, offset={offset}, colour={colour:08x}")
 
 
 def main():
     with tempfile.TemporaryFile() as backing:
-        backing.truncate(SIZE)
+        backing.truncate(ARENA_SIZE)
         ours, theirs = socket.socketpair()
-        with ours, theirs, mmap.mmap(backing.fileno(), SIZE) as arena:
+        with ours, theirs, mmap.mmap(backing.fileno(), ARENA_SIZE) as arena:
             with subprocess.Popen([sys.argv[1]], stdin=theirs) as helper:
                 theirs.close()
                 try:
                     ours.settimeout(60)
                     with ours.makefile("rb") as reply:
-                        hello = struct.pack("=4IQ", MAGIC, 2, 1, 0, SIZE)
+                        hello = struct.pack("=4IQ", MAGIC, 2, 1, 0, ARENA_SIZE)
                         socket.send_fds(ours, [hello], [backing.fileno()])
                         done(reply)
                         frames(ours, reply, arena)

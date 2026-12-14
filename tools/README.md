@@ -50,7 +50,7 @@ takes the family as `--board`, by default the one whose models match the scope's
 | `fw-sim.sh` | no; Docker on an arm64 host | oos-firewall (an explicit list, none: this network only, the IPv4 and IPv6 prefixes on the link), `udhcpc.script` and `oos-net6` in an arm64 container with the image's busybox and nft; `oos-net6` and `oos-net6 off` on the interfaces of a second one (IPv6 on, and off on all but lo) |
 | `ssh-sim.sh` | no; Docker on an arm64 host | `/bin/oos-ssh` and Dropbear in an arm64 container: password, key, scp, sftp and the guards |
 | `usb-sim.sh` | no; Docker, QEMU | `/bin/oos-usb` in a virtual machine with simulated disks, pulled while mounted |
-| `wlan-sim.sh` | no; Docker, QEMU | the WLAN path in a virtual machine with simulated radios and access points |
+| `wlan-sim.sh` | no; Docker, QEMU | the WLAN path in a virtual machine with simulated radios and access points, using exactly one oos-ui test executable from a successful build for that run |
 | `gel-sim.sh [do_update.sh]` | no; Docker on a Linux kernel with loop devices | the USB install file through the steps of the stock update, on a file laid out like a stock card, attached as a loop device that sysfs shows on the board's SD controller (the installer takes no file); the file's name, the stock partition table and the places of boot, recovery and backup are those of the family `OOS_BOARD` (its `etc/oos-board`) |
 | `image-manifest.py IMAGE DTB INITRAMFS` | no | what an image build put into the image, one line per file, to compare two builds; the DTB is `boot/out/<OOS_IMAGE_NAME>.dtb` of the family |
 | `deps-check.sh` | no; network | the pinned sources of `rootfs/deps.lock` against their upstream release listings |
@@ -99,7 +99,9 @@ from `OOS_CAL_DIR` (default `local/cal`) and touch no scope.
 | `ssh-keys.py --data-dir DIR add / list / remove` | an offline mounted data directory only | manage Ed25519 public keys without a network connection; [SSH setup](../docs/ssh.md) |
 
 `lib/` holds what several scripts source: `adb.sh` (connect to a stock system as root), `sim.sh` (the image's busybox,
-`rootfs/out/busybox`, and the virtual machine of the sims), `docker.sh` (the base images with their digests, the Buildx and arm64 checks, and the build
+`rootfs/out/busybox`, and the virtual machine of the sims. `sim_qemu` streams the guest console to stdout and `DIR/log`.
+It returns QEMU's exit status on failure, or the log capture status if QEMU succeeds), `docker.sh` (the base images
+with their digests, the Buildx and arm64 checks, and the build
 images tagged with a hash of their Dockerfile and requested platform, with their explicit platform checked before use), `board.sh` (the board family of `OOS_BOARD`,
 checked, and the families of the tree, `dho` first), `portable.sh` (what differs between Linux, macOS and the BSDs: a
 SHA-1 or SHA-256 digest from whichever tool the computer has, and the order of `sort -V`, which the sort of OpenBSD
