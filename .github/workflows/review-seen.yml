@@ -23,4 +23,6 @@ jobs:
         env:
           PR: ${{ github.event.pull_request.number }}
           EVENT: ${{ github.event_name }}
-        run: echo "$EVENT on #$PR; gate-review.yml answers the gate"
+        # a block, so that YAML does not read the " #" of the text as the start of a comment
+        run: |
+          echo "$EVENT on pull request $PR; gate-review.yml answers the gate"
