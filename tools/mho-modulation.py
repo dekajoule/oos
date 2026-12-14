@@ -33,13 +33,17 @@ connected to the generator's output then). It writes mho-modulation-<model>-<dat
 `---- oos modulation ----`, is what OOS reads.
 --phase records only the carrier and the generator's phase instead (about 1 minute for each generator): the phase
 stepped from 0 to 270 degrees, then the stock system's Align Phase (both generators started in step), with both
-generators' blocks read at each step, so that a word Align Phase sets on the other generator shows too.
+generators' blocks read at each step, so that a word Align Phase sets on the other generator shows too. A word Align
+Phase sets only for a moment is gone by the read after the step: with `mho-poll` of the release next to this script
+(from mho-dev-102 on), --phase also watches both generators' words while one more Align Phase runs (read only, every
+pass about a millisecond), and lists every change it saw.
 --dry-run only prints the steps.
 """
 import argparse
 import datetime
 import importlib.util
 import os
+import subprocess
 import sys
 import time
 
@@ -107,6 +111,36 @@ def phase_plan(n):
     steps += [("align phase", [align]), ("align phase again", [align]), ("phase=90 before align", [f"{p}:PHASe 90"]),
               ("align phase at 90", [align]), ("phase=0 after align", [f"{p}:PHASe 0"])]
     return steps
+
+
+# --phase: how long mho-poll watches, and when in that time Align Phase is sent (seconds)
+WATCH_SECONDS, WATCH_COMMAND_AT = 4, 1.0
+
+
+def watch_words():
+    """The words mho-poll watches while Align Phase runs: both generators' blocks with their output, amplitude and
+    offset words, and the DAC link's reset and sync words."""
+    return block_regs(1) + block_regs(2) + [0x2_003c, 0x1_0120]
+
+
+def watch_align(adb, scpi, poll, command):
+    """Runs mho-poll (pushed from `poll`, read only) over `watch_words` while `command` (Align Phase, in the spelling
+    the scope took) is sent once, about `WATCH_COMMAND_AT` s into the watch. Returns ([(microseconds since mho-poll's
+    start, address, value)] of every change after the first read, mho-poll's loop time in us), or None when mho-poll
+    left no complete file."""
+    remote, log = MC.POLL_REMOTE, MC.POLL_LOG
+    subprocess.run(["adb", "-s", adb.target, "push", poll, remote], capture_output=True, timeout=60)
+    adb.sh(f"chmod 755 {remote}; rm -f {log}")
+    words = ",".join(f"{w:x}" for w in watch_words())
+    adb.sh(f"nohup {remote} --seconds {WATCH_SECONDS} --wait 2 --words {words} {log} > /dev/null 2>&1 &")
+    time.sleep(WATCH_COMMAND_AT)
+    scpi.write(command)
+    scpi.errors()
+    time.sleep(WATCH_SECONDS + 1.5 - WATCH_COMMAND_AT)
+    events, meta = MC.parse_poll(adb.sh(f"cat {log}; rm -f {log} {remote}", timeout=60))
+    if not meta:
+        return None
+    return [(t, a, v) for t, a, v in events if t > 0], meta.get("loop_us", 0.0)
 
 
 def block_regs(n):
@@ -314,7 +348,7 @@ def record_generator(adb, scpi, n, quick, extra, out, part, phase=False):
     addrs = block_regs(n) + (block_regs(3 - n) if phase else [])
     part += [f"gen {n}", f"keep {state_line(keep)[6:]}"]
     steps = plan(n, quick, extra, phase)
-    prev, volatile = None, set()
+    prev, volatile, align = None, set(), None
     try:
         for i, (name, commands) in enumerate(steps):
             print(f"  G{n} {i + 1:3}/{len(steps)} {name}")
@@ -323,6 +357,8 @@ def record_generator(adb, scpi, n, quick, extra, out, part, phase=False):
                 s, r = run_command(scpi, c)
                 sent.append(s)
                 refused += r
+                if name == "align phase" and not any(x.startswith(s + ":") for x in r):
+                    align = s
             time.sleep(0.3)
             state = {k: scpi.query(f":SOURce{n}:{nodes[k]}?") for k in nodes}
             regs = read_regs(adb, addrs)
@@ -332,6 +368,20 @@ def record_generator(adb, scpi, n, quick, extra, out, part, phase=False):
             out.append(f"G{n} " + summary_line(name, diff) + (f"; refused: {'; '.join(refused)}" if refused else ""))
             part += setting_lines(name, sent, refused, state_line(state), regs)
             prev = regs
+        poll = os.path.join(HERE, "mho-poll")
+        if phase and align and os.path.exists(poll):
+            print(f"  G{n} watching the words while Align Phase runs ({WATCH_SECONDS + 2} s)")
+            got = watch_align(adb, scpi, poll, align)
+            if got is None:
+                out.append(f"G{n} align watch: mho-poll left no complete file")
+            else:
+                changes, loop_us = got
+                out.append(f"G{n} align watch ({align} at about {WATCH_COMMAND_AT * 1000:.0f} ms, a pass every "
+                           f"{loop_us:.0f} us): " + (", ".join(f"+{t / 1000:.1f} ms 0x{a:x}=0x{v:08x}"
+                                                              for t, a, v in changes) or "no word changed"))
+                part += [f"watch {align}", *(f"change {t} 0x{a:x} 0x{v:08x}" for t, a, v in changes), "endwatch"]
+        elif phase and align:
+            out.append(f"G{n} align watch: left out, no mho-poll next to this script")
     finally:
         back = restore_commands(n, keep, nodes)
         refused, differ = [], []

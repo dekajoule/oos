@@ -229,6 +229,35 @@ class Part(unittest.TestCase):
         self.assertEqual(sum(adb.reads, []), (mm.block_regs(2) + mm.block_regs(1)) * len(steps))
         self.assertIn(":SOURce2:PHASe 1", scope.sent, "the phase set back")
 
+    # Break it catches: the watch missing a generator's block or the DAC link words, the command not sent while
+    # mho-poll runs, the first read of each word (time 0) taken for a change, a cut-off file taken as a whole one.
+    def test_the_align_watch_reads_both_generators_and_lists_the_changes_while_it_runs(self):
+        words = mm.watch_words()
+        self.assertTrue(set(mm.block_regs(1)) | set(mm.block_regs(2)) <= set(words))
+        self.assertIn(0x10120, words)
+
+        class Adb:
+            target = "scope"
+
+            def __init__(self, log):
+                self.log, self.cmds = log, []
+
+            def sh(self, cmd, timeout=None):
+                self.cmds.append(cmd)
+                return self.log if cmd.startswith("cat ") else ""
+
+        log = "0 0x130038 0x00000000\n1200000 0x2003c 0x00000001\n1200010 0x2003c 0x00000000\npolls 4000\nloop_us 900\nmarker 0\nend\n"
+        scope = FakeScpi({":SOURce1:PHASe:SYNChronize"})
+        adb = Adb(log)
+        with mock.patch.object(mm.time, "sleep"), mock.patch.object(mm.subprocess, "run") as run:
+            changes, loop = mm.watch_align(adb, scope, "/x/mho-poll", ":SOURce1:PHASe:SYNChronize")
+        self.assertEqual(run.call_args[0][0][-2:], ["/x/mho-poll", mm.MC.POLL_REMOTE])
+        self.assertTrue(any("--words" in c and "130000" in c and "230000" in c for c in adb.cmds))
+        self.assertEqual(scope.sent, [":SOURce1:PHASe:SYNChronize"])
+        self.assertEqual((changes, loop), ([(1200000, 0x2003c, 1), (1200010, 0x2003c, 0)], 900))
+        with mock.patch.object(mm.time, "sleep"), mock.patch.object(mm.subprocess, "run"):
+            self.assertIsNone(mm.watch_align(Adb("0 0x130038 0x0\n"), scope, "/x/mho-poll", "x"))
+
 
 if __name__ == "__main__":
     unittest.main()

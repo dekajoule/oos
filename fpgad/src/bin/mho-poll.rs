@@ -11,12 +11,14 @@
 //!       waits up to S s (default 30) for /dev/xdma0_bypass, then watches for N s (default 40) and writes OUT: one
 //!       line `MICROSECONDS OFFSET VALUE` per change (hex), then `polls`, `loop_us`, `marker` and `end`. At its time
 //!       zero it writes `mho-poll t0` into the kernel's trace buffer (trace_marker), when tracing is on. `--words`
-//!       watches those offsets (hex, below 0x40000) on every pass instead of the link reset and the sync enable: to
-//!       follow how the stock system arms a single (protocols/mho-acquisition.md section 12).
+//!       watches those offsets (hex, within BAR1's 16 MiB) on every pass instead of the link reset and the sync
+//!       enable: to follow how the stock system arms a single (protocols/mho-acquisition.md section 12), or what its
+//!       generators' Align Phase writes (their blocks at 0x130000 and 0x230000, section 12.5). The window mapped
+//!       reaches the highest offset watched.
 
 #[cfg(target_os = "linux")]
 fn main() {
-    use oos_hal::mho::acq::WINDOW_USED;
+    use oos_hal::mho::acq::{BAR_LEN, WINDOW_USED};
     use oos_hal::mho::bus::{Bar1, Bus};
     use std::time::{Duration, Instant};
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -28,11 +30,21 @@ fn main() {
         eprintln!("usage: mho-poll [--seconds N] [--wait S] [--words A,B,...] OUT");
         std::process::exit(2);
     };
+    const BRIDGE: u32 = 0x3000;
+    let words: Option<Vec<u32>> = args.iter().position(|a| a == "--words").and_then(|i| args.get(i + 1)).map(|v| {
+        v.split(',')
+            .filter_map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok())
+            .filter(|&w| (w as usize) < BAR_LEN && w % 4 == 0)
+            .collect()
+    });
+    // the window: the acquisition's, or up to the highest word watched (page-aligned)
+    let high = words.iter().flatten().map(|&w| w as usize + 4).max().unwrap_or(0);
+    let len = WINDOW_USED.max(high.div_ceil(0x1000) * 0x1000);
     // the device comes back after the PCIe host and xdma were loaded again: open it only then, so that this watcher
     // never holds it while they are unloaded
     let t = Instant::now();
     let mut bar = loop {
-        match Bar1::open_read_only(WINDOW_USED) {
+        match Bar1::open_read_only(len) {
             Ok(b) => break b,
             Err(e) if t.elapsed() > Duration::from_secs(wait) => {
                 eprintln!("mho-poll: /dev/xdma0_bypass: {}", e);
@@ -41,13 +53,6 @@ fn main() {
             Err(_) => std::thread::sleep(Duration::from_millis(1)),
         }
     };
-    const BRIDGE: u32 = 0x3000;
-    let words: Option<Vec<u32>> = args.iter().position(|a| a == "--words").and_then(|i| args.get(i + 1)).map(|v| {
-        v.split(',')
-            .filter_map(|w| u32::from_str_radix(w.trim().trim_start_matches("0x"), 16).ok())
-            .filter(|&w| (w as usize) < WINDOW_USED && w % 4 == 0)
-            .collect()
-    });
     let every = if words.is_some() { 1 } else { 32 };
     let others = words.unwrap_or_else(|| vec![0x2003c, 0x10120]);
     let start = Instant::now();

@@ -230,7 +230,9 @@ its stock system took `:MOD:TYPe FM` and went on answering AM). `--extra` also s
 `mho-modulation-<model>-<date>.txt` to issue #1019; the first part of it lists, for each step, the words that changed.
 
 `--phase` records only the generators' phase instead (about one minute each): the phase from 0 to 270 degrees and the
-stock system's Align Phase, which starts both generators in step, with both generators' words read at each step. OOS
+stock system's Align Phase, which starts both generators in step, with both generators' words read at each step; with
+the release's `mho-poll` next to it (from mho-dev-102 on) it also watches both generators' words while one more Align
+Phase runs, about once a millisecond (reading only), since Align Phase leaves no word behind (issue #1160). OOS
 has no phase setting for the generators yet (issue #1160): on its screen the two generators' phase to each other is
 whatever it was when each was last set.
 
