@@ -890,6 +890,122 @@ mod imp {
         }
     }
 
+    #[cfg(test)]
+    mod readback_tests {
+        use super::*;
+
+        // Receive the same arena descriptor as the real helper and acknowledge each message on the socket.
+        // Set pixels even without demand to model a version 2 helper writing its memory targets.
+        const PEER: &str = r"
+import array
+import mmap
+import os
+import socket
+import struct
+import sys
+
+magic, version, hello, target, frame, done, frame_size, readback_field = map(int, sys.argv[1:])
+
+with socket.socket(fileno=0) as sock:
+    sock.settimeout(60)
+
+    def recv(size):
+        data = bytearray()
+        while len(data) < size:
+            part = sock.recv(size - len(data))
+            if not part:
+                raise EOFError(f'GPU message ended after {len(data)} of {size} bytes')
+            data.extend(part)
+        return data
+
+    def ack():
+        sock.sendall(struct.pack('=8I', magic, done, 0, 0, 0, 0, 0, 0))
+
+    fds = array.array('i')
+    hello_size = struct.calcsize('=4IQ')
+    header, control, flags, _ = sock.recvmsg(hello_size, socket.CMSG_SPACE(fds.itemsize))
+    assert not flags & socket.MSG_CTRUNC, 'truncated arena descriptor'
+    [(level, kind, descriptor)] = control
+    assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+    fds.frombytes(descriptor)
+    [fd] = fds
+    with os.fdopen(fd, 'r+b') as arena_file:
+        msg_magic, msg_version, msg_kind, _, arena_size = struct.unpack(
+            '=4IQ', header + recv(hello_size - len(header))
+        )
+        assert (msg_magic, msg_version, msg_kind) == (magic, version, hello)
+        with mmap.mmap(arena_file.fileno(), arena_size) as arena:
+            ack()
+            for index in (0, 2):
+                msg_magic, kind, actual, w, h, pitch, _, memory = struct.unpack('=8I', recv(32))
+                assert (msg_magic, kind, actual, w, h, pitch, memory) == (magic, target, index, 2, 1, 8, 1)
+                ack()
+
+            for index, demand, replies in ((0, 0, 1), (0, 1, 0), (2, 1, 2), (0, 1, 1)):
+                msg = recv(frame_size)
+                assert struct.unpack_from('=3I', msg) == (magic, frame, index)
+                actual, offset = struct.unpack_from('=2I', msg, readback_field)
+                assert actual == demand, f'target {index}: demand {actual}, expected {demand}'
+                assert offset % 4 == 0 and offset + 8 <= arena_size, f'invalid offset {offset}'
+                struct.pack_into('=2I', arena, offset, 0x112233 + index, 0x445566 + index)
+                # Publish both pending frames before either can be collected.
+                for _ in range(replies):
+                    ack()
+";
+
+        #[test]
+        fn gpu_readback_ticket_follows_demand_and_target() {
+            let mut command = Command::new("python3");
+            command.args(["-I", "-c", PEER]).args(
+                [
+                    MAGIC as usize,
+                    VERSION as usize,
+                    K_HELLO as usize,
+                    K_TARGET as usize,
+                    K_FRAME as usize,
+                    K_DONE as usize,
+                    std::mem::size_of::<FrameMsg>(),
+                    std::mem::offset_of!(FrameMsg, readback),
+                ]
+                .map(|value| value.to_string()),
+            );
+            let mut gpu = Gpu::spawn(command, Instant::now()).expect("start readback peer").g;
+            gpu.wait(START_DEADLINE).expect("readback peer hello");
+            for index in [0, 2] {
+                gpu.target_memory(index, 2, 1).expect("register memory target");
+            }
+
+            let sentinel = 0xabcdef;
+            let mut canvas = Canvas::new(2, 1);
+            canvas.px.fill(sentinel);
+            let ticket = gpu.submit(0, None, &[], false).expect("submit without demand");
+            assert!(!ticket.reads());
+            gpu.collect(ticket, Some(&mut canvas)).expect("collect without demand");
+            assert_eq!(canvas.px, [sentinel; 2]);
+
+            // Both arena halves are in use before collecting either ticket.
+            let panel = gpu.submit(0, None, &[], true).expect("submit panel");
+            let monitor = gpu.submit(2, None, &[], true).expect("submit monitor");
+            assert!(panel.reads());
+            assert!(monitor.reads());
+            gpu.collect(panel, Some(&mut canvas)).expect("collect panel");
+            assert_eq!(canvas.px, [0x112233, 0x445566]);
+            gpu.collect(monitor, Some(&mut canvas)).expect("collect monitor");
+            assert_eq!(canvas.px, [0x112235, 0x445568]);
+
+            let mut wrong_size = Canvas::new(1, 2);
+            wrong_size.px.fill(sentinel);
+            let ticket = gpu.submit(0, None, &[], true).expect("submit with demand");
+            assert!(ticket.reads());
+            assert_eq!(gpu.collect(ticket, Some(&mut wrong_size)).unwrap_err(), "read-back canvas of another size");
+            assert_eq!(wrong_size.px, [sentinel; 2]);
+
+            gpu.sock.set_read_timeout(Some(Duration::from_secs(60))).expect("set peer exit deadline");
+            assert_eq!(gpu.sock.read(&mut [0]).expect("readback peer must close its socket"), 0);
+            assert!(gpu.child.wait().expect("reap readback peer").success());
+        }
+    }
+
     /// The start against fake helpers (`sh`): each answers, fails or exits when the test opens its FIFO, so nothing
     /// depends on how fast the computer is; the time of the deadline is injected.
     #[cfg(test)]
