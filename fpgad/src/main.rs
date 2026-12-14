@@ -17,7 +17,7 @@ oos_hal::if_board! { mho:
     use mho as board;
 }
 // the MHO900's PCIe and xdma loader; the DHO800/DHO900 has its own in `dho::bringup`
-#[cfg(oos_board = "mho")]
+#[cfg(all(oos_board = "mho", any(target_os = "linux", test)))]
 mod pcie;
 
 fn main() {
