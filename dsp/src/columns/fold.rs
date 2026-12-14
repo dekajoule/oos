@@ -27,6 +27,17 @@ pub fn diff_span(band: &mut [u16], width: usize, column: usize, first: usize, la
     band[close] = band[close].wrapping_sub(weight);
 }
 
+/// Add `weight` to the pixels `first..=last` of one column in a band of saturating pixels (`fold_dot_bands`), the
+/// Dots counterpart of `diff_span` in the same packed layout. Every add saturates on its own, so a pixel takes any
+/// number of dots and ends at `u16::MAX` at most, as the direct adds of the same dots.
+#[inline(always)]
+pub fn dot_span(band: &mut [u16], width: usize, column: usize, first: usize, last: usize, weight: u16) {
+    for row in first..=last {
+        let cell = &mut band[row * width + column];
+        *cell = cell.saturating_add(weight);
+    }
+}
+
 /// At most this many unit-count records may be pending in a signed difference plane.
 pub const MAX_DIFFERENCE_RECORDS: usize = i16::MAX as usize;
 
@@ -131,6 +142,59 @@ pub fn fold_packed_bands(
     band_cols: usize,
     rows: Range<usize>,
 ) -> Result<(), InvalidFoldGeometry> {
+    let Some((extended_height, band_cols, rows)) = packed_geometry(map, acc, width, height, band_cols, rows)? else {
+        return Ok(());
+    };
+    for (band_index, band) in acc.chunks_mut(band_cols * extended_height).enumerate() {
+        let column = band_index * band_cols;
+        let band_width = band.len() / extended_height;
+        fold_band(map, band, width, height, band_width, column, rows.clone(), 1);
+    }
+    Ok(())
+}
+
+/// Add bands of saturating pixels (`dot_span`) into a row-major map with saturating adds, and clear them.
+///
+/// The layout, the geometry and the dirty range are those of `fold_packed_bands`; the closing row is not used. The
+/// entries are pixels, not differences: no prefix sum runs across them, so nothing can wrap, however many dots one
+/// pixel collected, and the map ends as with the direct saturating adds of every dot (all weights are positive). Only
+/// the rows of `rows` are added and cleared; the dots must lie within them. Invalid buffer geometry leaves both
+/// buffers untouched.
+pub fn fold_dot_bands(
+    map: &mut [u16],
+    acc: &mut [u16],
+    width: usize,
+    height: usize,
+    band_cols: usize,
+    rows: Range<usize>,
+) -> Result<(), InvalidFoldGeometry> {
+    let Some((extended_height, band_cols, rows)) = packed_geometry(map, acc, width, height, band_cols, rows)? else {
+        return Ok(());
+    };
+    for (band_index, band) in acc.chunks_mut(band_cols * extended_height).enumerate() {
+        let column = band_index * band_cols;
+        let band_width = band.len() / extended_height;
+        for row in rows.clone() {
+            let offset = row * width + column;
+            let cells = &mut band[row * band_width..(row + 1) * band_width];
+            for (pixel, cell) in map[offset..offset + band_width].iter_mut().zip(cells) {
+                *pixel = pixel.saturating_add(std::mem::take(cell));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The checks of both folds: the rows of a band with its closing row, the band width within the map, and the dirty
+/// range clamped to the map; None for an empty range or an empty map.
+fn packed_geometry(
+    map: &[u16],
+    acc: &[u16],
+    width: usize,
+    height: usize,
+    band_cols: usize,
+    rows: Range<usize>,
+) -> Result<Option<(usize, usize, Range<usize>)>, InvalidFoldGeometry> {
     let extended_height = height.checked_add(1).ok_or(InvalidFoldGeometry)?;
     if band_cols == 0
         || width.checked_mul(height) != Some(map.len())
@@ -141,16 +205,9 @@ pub fn fold_packed_bands(
     let start = rows.start.min(height);
     let end = rows.end.min(height);
     if start > end || width == 0 {
-        return Ok(());
+        return Ok(None);
     }
-
-    let band_cols = band_cols.min(width);
-    for (band_index, band) in acc.chunks_mut(band_cols * extended_height).enumerate() {
-        let column = band_index * band_cols;
-        let band_width = band.len() / extended_height;
-        fold_band(map, band, width, height, band_width, column, start..end, 1);
-    }
-    Ok(())
+    Ok(Some((extended_height, band_cols.min(width), start..end)))
 }
 
 /// The fold loop of both callers. Always inlined, so `fold_packed_bands` (the Lines fold of every picture) gets

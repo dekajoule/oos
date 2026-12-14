@@ -1301,6 +1301,8 @@ mod acquisition_tests;
 #[cfg(test)]
 mod average_native_tests;
 #[cfg(test)]
+mod fast_path_sum_tests;
+#[cfg(test)]
 mod menu_tests;
 #[cfg(test)]
 mod newest_counted_once_tests;

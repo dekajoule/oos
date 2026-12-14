@@ -88,9 +88,14 @@ restated here.
 
 The fold is exact only while the running sum of one pixel stays below 65,536. The difference entries and the running
 row are `u16` (`diff_span`, `fold_t`): they wrap, and only the add to the map saturates. With weight 24 the sum holds up
-to 2,730 records over one pixel in a step, and `fold_packed_bands` leaves that to its caller. The plan's grant limit of
-32,767 records a step is a planning figure, not this bound. The entry type does not give it, no code enforces it, and it
-does not cover weight 24.
+to 2,730 spans over one pixel in a step, and `fold_packed_bands` leaves that to its caller. The frame loop's fast path
+(`Ui::fast_draw_all`) bounds it: one call folds at most `QUEUE_MAX` (256) frames, and a frame puts at most two spans of
+weight 24 on a column of a channel, so a pixel collects at most 12,288; a constant assertion next to `FAST_WEIGHT`
+(`ui/src/ui/acquire.rs`) fails the build when the queue or the weight outgrows it. Dots have no such bound, since one
+column of a dense frame can hold thousands of samples on one row. The fast path therefore collects them as saturating
+pixels in the same packed layout (`dot_span`, `fold_dot_bands`), which cannot wrap. The grant of `RecordBand`
+(32,767 records) bounds unit counts, not weighted sums: its plane holds counts of at most one per record and pixel, and
+the weight is applied with a saturating multiply in the fold.
 
 ## Step 6: bands
 

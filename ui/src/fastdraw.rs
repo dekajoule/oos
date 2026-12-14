@@ -217,7 +217,9 @@ pub fn add_spans_t(band: &mut [u16], h: usize, c_lo: usize, s: &Spans, wgt: u16)
     }
 }
 
-/// `deposit_dots` into a band of the collecting differences (`add_spans_t`): only the samples of its columns.
+/// `deposit_dots` into a band of collected dots (`dot_span`, `fold_dots_t`): only the samples of its columns. Pixels
+/// with saturating adds, not differences: a column of a dense frame holds thousands of samples on one row, and their
+/// weights summed as differences wrapped past 65,535.
 pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Map, wgt: u16) {
     if v.is_empty() || m.x_per_sample <= 0.0 {
         return;
@@ -239,7 +241,7 @@ pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Ma
             let r = (x * m.y_per_volt + m.y0).round();
             // NaN fails both comparisons
             if r >= 0.0 && r < h as f32 {
-                diff_span(band, bw, xc, r as usize, r as usize, wgt);
+                oos_dsp::columns::dot_span(band, bw, xc, r as usize, r as usize, wgt);
             }
         }
         ka = kb.max(ka);
@@ -251,6 +253,19 @@ pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Ma
 /// instructions), rows with nothing running pass the map by.
 pub fn fold_t(map: &mut [u16], acc: &mut [u16], w: usize, h: usize, band_cols: usize, rows: std::ops::Range<usize>) {
     oos_dsp::columns::fold_packed_bands(map, acc, w, h, band_cols, rows).expect("invalid packed fold geometry");
+}
+
+/// `fold_t` for the bands of collected dots (`deposit_dots_t`, `dot_span`): the rows `rows` added to the map and
+/// cleared, no sums down the columns.
+pub fn fold_dots_t(
+    map: &mut [u16],
+    acc: &mut [u16],
+    w: usize,
+    h: usize,
+    band_cols: usize,
+    rows: std::ops::Range<usize>,
+) {
+    oos_dsp::columns::fold_dot_bands(map, acc, w, h, band_cols, rows).expect("invalid packed fold geometry");
 }
 
 /// The first fold: differences column by column (`h + 1` a column), summed down the columns in tiles (the reference
@@ -1736,9 +1751,9 @@ mod tests {
                 {
                     let m = Map { ti, x_per_sample: xps, x0, y_per_volt: 1.0, y0 };
                     let projection = Projection { ti, x_per_sample: xps, x0, y_per_volt: 1.0, y0 };
-                    // At most 256 samples, so the collected weight fits u16 even if all hit one pixel.
-                    // A dirty destination can still saturate during the fold.
-                    for weight in [0, 1, 255] {
+                    // At most 256 samples: the weight 4,096 puts over 65,535 on a pixel of the flat record,
+                    // which saturates (as differences it wrapped); a dirty destination saturates during the fold.
+                    for weight in [0, 1, 255, 4_096] {
                         for dirty in [false, true] {
                             let initial: Vec<u16> =
                                 (0..w * h).map(|i| if dirty { u16::MAX - (i % 17) as u16 } else { 0 }).collect();
@@ -1767,7 +1782,7 @@ mod tests {
                                 for (i, band) in acc.chunks_mut(bc * (h + 1)).enumerate() {
                                     deposit_dots_t(band, h, i * bc, &volts, &m, weight);
                                 }
-                                fold_t(&mut packed, &mut acc, w, h, bc, 0..h);
+                                fold_dots_t(&mut packed, &mut acc, w, h, bc, 0..h);
                                 assert_eq!(packed, expected, "packed bands {bc} {context}");
                                 assert!(acc.iter().all(|&x| x == 0), "uncleared accumulator {context}");
                             }

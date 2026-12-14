@@ -30,7 +30,9 @@ mod dots;
 mod fold;
 
 pub use dots::deposit_dots;
-pub use fold::{diff_span, fold_packed_bands, InvalidFoldGeometry, RecordBand, MAX_DIFFERENCE_RECORDS};
+pub use fold::{
+    diff_span, dot_span, fold_dot_bands, fold_packed_bands, InvalidFoldGeometry, RecordBand, MAX_DIFFERENCE_RECORDS,
+};
 
 /// One lane of an interleaved record in native unsigned words.
 #[derive(Clone, Copy, Debug)]

@@ -1630,8 +1630,11 @@ impl Ui {
             .filter(|(c, _)| on.contains(c))
             .map(|(c, (a, b))| (c, a, b))
             .collect();
+        // dots were collected as pixels (`fast_deposit_t`), lines as differences
+        let dots = m.dots.yt();
         crate::fastdraw::par_each(helpers, pairs, |(c, map, acc)| {
-            crate::fastdraw::fold_t(map, acc, w, h, band_cols, rows[c].0..rows[c].1)
+            let fold = if dots { crate::fastdraw::fold_dots_t } else { crate::fastdraw::fold_t };
+            fold(map, acc, w, h, band_cols, rows[c].0..rows[c].1)
         });
         let (a, b) = ((t1 - t0).as_secs_f32() * 1e3, t1.elapsed().as_secs_f32() * 1e3);
         self.fast.t_ab.0 += 0.05 * (a - self.fast.t_ab.0);
@@ -1762,8 +1765,21 @@ fn rec_rows(m: &Model, h: usize, c: usize, v: &[f32]) -> (usize, usize) {
     (a.max(0.0) as usize, (b.max(-1.0) + 1.0).min(h as f32) as usize)
 }
 
-/// Channel `c` of a placed frame into a band of its collected differences (`fastdraw::diff_span`): the columns
-/// `c_lo ..` of a map `w` x `h`, `h + 1` rows of them.
+/// The weight of a frame in the fast path's maps.
+pub(super) const FAST_WEIGHT: u16 = 24;
+
+/// The bound that keeps the collected lines exact. A call of `Ui::fast_draw_all` folds at most `QUEUE_MAX` frames
+/// (`Source::drain_newest`). A dense frame puts one span on a column of a channel (`fastdraw::spans`); a screen record
+/// one span a column between two points that are not finite (`oos_dsp::lines`, `wave::trace_points`), and of a frame's
+/// finite samples those lie only beyond its ends, so two spans a column at most. A pixel thus collects at most
+/// `QUEUE_MAX * 2 * FAST_WEIGHT` (`Trace::record` puts the same weight) between folds, 12,288, and its wrapping sum of
+/// differences is exact. Dots have no such bound (a column of a dense frame holds thousands of samples on one row):
+/// they are collected as saturating pixels.
+const _: () = assert!(crate::board::QUEUE_MAX * 2 * FAST_WEIGHT as usize <= u16::MAX as usize);
+
+/// Channel `c` of a placed frame into a band of its collected differences (`fastdraw::diff_span`) or, with dots, of
+/// its collected pixels (`oos_dsp::columns::dot_span`, so no sum can wrap): the columns `c_lo ..` of a map `w` x
+/// `h`, `h + 1` rows of them.
 pub fn fast_deposit_t(
     m: &Model,
     (w, h): (usize, usize),
@@ -1782,16 +1798,17 @@ pub fn fast_deposit_t(
                 let bw = band.len() / (h + 1);
                 let c_hi = (c_lo + bw) as i32;
                 let trace = crate::wave::Trace::record(c, m, rec);
+                let put = if m.dots.yt() { oos_dsp::columns::dot_span } else { crate::fastdraw::diff_span };
                 crate::wave::trace_columns(w, h, &trace, (c_lo as i32, c_hi), |cx, r0, r1, wt| {
-                    crate::fastdraw::diff_span(band, bw, cx as usize - c_lo, r0 as usize, r1 as usize, wt);
+                    put(band, bw, cx as usize - c_lo, r0 as usize, r1 as usize, wt);
                 });
             }
         }
         FastPlan::Raw { drawn: false, .. } => {}
         FastPlan::Raw { ti, spans, .. } => match &spans[c] {
-            Some(s) => crate::fastdraw::add_spans_t(band, h, c_lo, s, 24),
+            Some(s) => crate::fastdraw::add_spans_t(band, h, c_lo, s, FAST_WEIGHT),
             None if !f.ch[c].is_empty() => {
-                crate::fastdraw::deposit_dots_t(band, h, c_lo, &f.ch[c], &raw_map(m, w, h, c, f, *ti), 24)
+                crate::fastdraw::deposit_dots_t(band, h, c_lo, &f.ch[c], &raw_map(m, w, h, c, f, *ti), FAST_WEIGHT)
             }
             None => {}
         },
