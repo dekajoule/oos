@@ -4,6 +4,9 @@
 //! The statistics of the measurements over a batch whose newest record the deposit workers draw (draw-pipeline plan,
 //! step 2a): each frame counted once. The other tests of the acquisition are in `acquisition_tests.rs`.
 
+// the DHO800/DHO900's own frames and board; the MHO900 build runs its board's tests (`board::mho`)
+#![cfg(oos_board = "dho")]
+
 use super::*;
 use crate::board::pipe::{Counters, DecodeInto, Feed, RawBatch, Workers};
 use crate::board::Frame;

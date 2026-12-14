@@ -1,6 +1,9 @@
 // Copyright (C) 2026 dekajoule
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+// the DHO800/DHO900's own frames and board; the MHO900 build runs its board's tests (`board::mho`)
+#![cfg(oos_board = "dho")]
+
 use super::*;
 use crate::board::dho::profile::PROFILE;
 

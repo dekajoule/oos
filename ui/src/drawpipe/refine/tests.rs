@@ -4,6 +4,9 @@
 //! The tests of the edge refinement on a frame read at the full rate (`Frame::full_rate`, `wave::trig_near_only`):
 //! the fast path from the volts and from the read-out words, and the record path, run on the host.
 
+// the DHO800/DHO900's own frames and board; the MHO900 build runs its board's tests (`board::mho`)
+#![cfg(oos_board = "dho")]
+
 use super::super::tests::{frames_of, model};
 use super::super::*;
 

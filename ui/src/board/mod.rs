@@ -928,13 +928,13 @@ mod boundary {
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
         let mut files = Vec::new();
         rs_files(&src, &mut files);
-        // files declared as `#[cfg(test)] mod name;`, or for one family's tests `#[cfg(all(test, ...))] mod name;`
+        // files declared as `#[cfg(test)] mod name;`
         let mut test_only = Vec::new();
         for f in &files {
             let t = std::fs::read_to_string(f).unwrap();
             let l: Vec<&str> = t.lines().collect();
             for w in l.windows(2) {
-                if w[0].trim() == "#[cfg(test)]" || w[0].trim().starts_with("#[cfg(all(test, ") {
+                if w[0].trim() == "#[cfg(test)]" {
                     if let Some(n) = w[1].trim().strip_prefix("mod ").and_then(|r| r.strip_suffix(';')) {
                         test_only.push(child_dir(f).join(format!("{}.rs", n)));
                         test_only.push(child_dir(f).join(n).join("mod.rs"));

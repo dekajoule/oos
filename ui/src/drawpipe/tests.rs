@@ -4,6 +4,9 @@
 //! The tests of the deposit pipeline (`drawpipe`): the workers, the claims, the mailbox and the merge, the
 //! counters, the codes path and `keep_out`, run on the host. A test of a new part of the pipeline goes here.
 
+// the DHO800/DHO900's own frames and board; the MHO900 build runs its board's tests (`board::mho`)
+#![cfg(oos_board = "dho")]
+
 use super::*;
 use oos_hal::dho::hz;
 use oos_hal::dho::seq::Settings;

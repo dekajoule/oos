@@ -648,8 +648,7 @@ mod tests {
     }
 }
 
-// on the DHO's own files: the made-up set (`madeup::file`) is built for that family's tests only
-#[cfg(all(test, oos_board = "dho"))]
+#[cfg(test)]
 mod set_tests;
 
 #[cfg(test)]

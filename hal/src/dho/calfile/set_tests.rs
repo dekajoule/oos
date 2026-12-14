@@ -4,6 +4,9 @@
 //! The calibration set (self-cal.md 7.3) on a temporary folder with synthetic payloads: the shared check, the legacy
 //! flat files, a publication, and a publication cut at every step that changes the card.
 
+// the DHO's made-up calibration set (`madeup::file`), built for that family's tests only
+#![cfg(oos_board = "dho")]
+
 use super::*;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

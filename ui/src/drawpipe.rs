@@ -1947,8 +1947,7 @@ pub mod average;
 use average::average_frame;
 mod average_codes;
 
-// on the DHO800/DHO900's own frames and board: the MHO900 build runs its board's tests (`board::mho`)
-#[cfg(all(test, oos_board = "dho"))]
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]
