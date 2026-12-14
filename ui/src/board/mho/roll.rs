@@ -4,10 +4,11 @@
 //! Roll on the MHO900, in software: from `ROLL_TDIV` with Auto Roll on, the board records one division at a time
 //! without waiting for a trigger (the TPU's auto trigger after `AUTO_TICKS`), and each record goes into a ring of ten
 //! divisions whose newest point is at the right edge of the screen, at the time it was taken. Between two records the
-//! board is armed and read again, about 60 to 130 ms per division without points (assumed from the phase jumps on the
-//! screenshots of issue #1160): that time stays a gap in the trace (NaN points, which end the line). Appended back to back, the records bent a slow sine into a
-//! faster, broken one. The stock system rolls with a read-out in chunks that OOS does not know yet
-//! (protocols/mho-acquisition.md section 12.3). **Not yet verified on hardware.**
+//! board is armed and read again, about 50 ms without points per record: that time stays a gap in the trace (NaN
+//! points, which end the line). Appended back to back, the records bent a slow sine into a faster, broken one;
+//! placed at their time, a 1 Hz sine keeps its shape and frequency (**verified on the unit**, an MHO934, issue
+//! #1160). The stock system rolls with a read-out in chunks that OOS does not know yet (protocols/mho-acquisition.md
+//! section 12.3), without the gaps.
 
 use crate::board::Frame;
 use crate::model::NCH;
