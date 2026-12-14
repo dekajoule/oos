@@ -48,6 +48,7 @@ pub(super) enum Action {
     EyeClose,
     MeasureFloat,
     MeasureDock(StripDock),
+    MeasureClose,
 }
 
 #[cfg(test)]
@@ -1079,7 +1080,9 @@ impl Ui {
                 ("Dock right".into(), Action::MeasureDock(StripDock::Right)),
                 ("Dock below".into(), Action::MeasureDock(StripDock::Under)),
                 ("Dock left".into(), Action::MeasureDock(StripDock::Left)),
+                ("Dock above".into(), Action::MeasureDock(StripDock::Above)),
                 ("Add measurements".into(), Action::Menu(MenuId::MeasAdd)),
+                ("Close measurements".into(), Action::MeasureClose),
             ]
         } else {
             let mut rows = vec![
@@ -1090,7 +1093,12 @@ impl Ui {
                 ("Close zoom".into(), Action::ZoomClose),
                 ("Single acquisition".into(), Action::Single),
                 ("Run / Stop".into(), Action::Run),
-                ("Float measurements".into(), Action::MeasureFloat),
+                // the card shown (floating or docked) is closed from here as from its own menu
+                if self.results_panel() {
+                    ("Close measurements".into(), Action::MeasureClose)
+                } else {
+                    ("Float measurements".into(), Action::MeasureFloat)
+                },
             ];
             for source in self.trace_sources().into_iter().take(5) {
                 let id = match source {
@@ -1223,6 +1231,13 @@ impl Ui {
                 self.results.on = true;
                 self.relayout();
             }
+            // the card goes and the strip shows the measurements again, as `:MEASure:STATistic:DISPlay OFF`: the
+            // statistics keep counting (the Statistics item of the Measure menu starts them over), and the card keeps
+            // its place for later
+            Action::MeasureClose => {
+                self.results.on = false;
+                self.relayout();
+            }
         }
     }
     pub(super) fn workspace_draw(&self, cv: &mut Canvas) {
@@ -1330,7 +1345,14 @@ impl Ui {
                 let origin = match panel {
                     Panel::Eye => self.eye_pane_rect(),
                     Panel::Measurements => match self.results_rects() {
-                        Some((head, body)) => Rect::new(head.x, head.y, head.w, head.h + body.h),
+                        // a card docked under or above the plot is wider than a floating one: the floating card
+                        // starts under the finger, not at the left end of the band
+                        Some((head, body)) => {
+                            let w = head.w.min(self.lay().results_w);
+                            // a card of that width already keeps its place under the finger
+                            let left = if head.w > w { x - (x - head.x).min(w - HEADER) } else { head.x };
+                            Rect::new(left, head.y, w, head.h + body.h)
+                        }
                         None => return false,
                     },
                     Panel::Plot => self.plot.grid,
