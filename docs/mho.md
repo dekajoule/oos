@@ -236,7 +236,9 @@ scales every unit's generators as one MHO98's, and on an MHO934 under the stock 
 scope as `/oos/mho-modulation.txt` and restart the acquisition (`oos-mho-live off`, then `oos-mho-live`). Each generator
 then takes the amplitude word and the offset code the stock system set on this unit for a 1 Vpp sine at 0 V, and the
 offset code at +0.3 V for the offset's slope; the log (`oos-mho-report`) names the scale each generator took. A value
-more than 10 % from the fixed scale is not taken. **Not yet verified on hardware.**
+more than 10 % from the fixed scale is not taken. **Verified on the unit:** hernan2800's MHO934 with mho-dev-101 and
+its own recording, generator 1 at 1 kHz and 1 Vpp into CH1, read 354.3 mV AC rms (a sine of 1 Vpp: 353.6 mV), with the
+rms equal to the AC rms (no offset).
 
 ## Working on the MHO900
 

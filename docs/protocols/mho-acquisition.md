@@ -2145,7 +2145,8 @@ off left generator 1 unchanged (1.036 Vpp).
     1 MOhm) the AC rms read 348.2 mV, under the stock system 353.8 mV, an external generator 354.2 mV under OOS
     (**verified on the unit**): OOS's amplitude word was 1.7 % smaller than the stock system's. From mho-dev-101 OOS takes each
     generator's scale from the unit's `tools/mho-modulation.py` recording when `/oos/mho-modulation.txt` is there
-    (`afg::Scale::recorded`).
+    (`afg::Scale::recorded`); **verified on the unit** on the first MHO934 with its recording: 354.3 mV AC rms for 1 Vpp
+    at 1 kHz, the rms equal to it.
   - Amplitude and offset: the amplitude word at 10 mVpp to 20 Vpp (0x7dcf, 0x5010, 0xc871, 0x7d96, 0x4f4a, 0xc635,
     0x7c2a, 0xf850, 0xb32b, 0x706f, 0xe172 at 0.01, 0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20 Vpp) steps in each
     gear of the relays (not seen here: they are set over the board's controller). The offset code (0x10100, bits
