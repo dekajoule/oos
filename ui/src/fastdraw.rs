@@ -217,9 +217,13 @@ pub fn add_spans_t(band: &mut [u16], h: usize, c_lo: usize, s: &Spans, wgt: u16)
     }
 }
 
-/// `deposit_dots` into a band of collected dots (`dot_span`, `fold_dots_t`): only the samples of its columns. Pixels
-/// with saturating adds, not differences: a column of a dense frame holds thousands of samples on one row, and their
-/// weights summed as differences wrapped past 65,535.
+/// The weight of a frame in the fast path's maps (`Ui::fast_draw_all`, `wave::Trace::record`).
+pub const FAST_WEIGHT: u16 = 24;
+
+/// `deposit_dots` into a band of collected dots (`fold_dots_t`): only the samples of its columns. Pixels with
+/// saturating adds, not differences: a column of a dense frame holds thousands of samples on one row, and their
+/// weights summed as differences wrapped past 65,535. A run of samples on one row of a column is counted and added
+/// once (the same sum, saturated).
 pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Map, wgt: u16) {
     if v.is_empty() || m.x_per_sample <= 0.0 {
         return;
@@ -233,17 +237,30 @@ pub fn deposit_dots_t(band: &mut [u16], h: usize, c_lo: usize, v: &[f32], m: &Ma
     if c1 <= c0 {
         return;
     }
+    let add = |band: &mut [u16], row: usize, xc: usize, n: u32| {
+        if n > 0 {
+            let cell = &mut band[row * bw + xc];
+            *cell = cell.saturating_add(n.saturating_mul(wgt as u32).min(u16::MAX as u32) as u16);
+        }
+    };
     let mut ka = first(c0);
     for c in c0..c1 {
         let kb = first(c + 1);
         let xc = c as usize - c_lo;
+        // the run of dots on one row: row, count
+        let (mut row, mut n) = (0usize, 0u32);
         for &x in &v[ka..kb.max(ka)] {
             let r = (x * m.y_per_volt + m.y0).round();
             // NaN fails both comparisons
             if r >= 0.0 && r < h as f32 {
-                oos_dsp::columns::dot_span(band, bw, xc, r as usize, r as usize, wgt);
+                if r as usize != row {
+                    add(band, row, xc, n);
+                    (row, n) = (r as usize, 0);
+                }
+                n += 1;
             }
         }
+        add(band, row, xc, n);
         ka = kb.max(ka);
     }
 }

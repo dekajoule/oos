@@ -1243,10 +1243,11 @@ pub struct Trace<'a> {
 }
 
 impl<'a> Trace<'a> {
-    /// Channel `c` of `rec` at the time base of `m`, weight 24 a point: how the fast path draws a screen record.
+    /// Channel `c` of `rec` at the time base of `m`, weight `FAST_WEIGHT` a point: how the fast path draws a screen
+    /// record.
     pub fn record(c: usize, m: &'a Model, rec: &'a Record) -> Self {
-        let view = (m.time_per_div(), m.delay);
-        Trace { c, m, view, rec_t0: rec.t0, dt: rec.dt, v: &rec.ch[c], w: 24, z: None, pairs: rec.pairs }
+        let (view, w) = ((m.time_per_div(), m.delay), crate::fastdraw::FAST_WEIGHT);
+        Trace { c, m, view, rec_t0: rec.t0, dt: rec.dt, v: &rec.ch[c], w, z: None, pairs: rec.pairs }
     }
 }
 
