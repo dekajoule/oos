@@ -72,8 +72,15 @@ impl Redact {
     /// One line, redacted; control characters become spaces.
     pub fn line(&self, s: &str) -> String {
         let mut s: String = s.chars().map(|c| if c.is_control() && c != '\t' { ' ' } else { c }).collect();
+        // A word is found in a run of characters whose lower cases together are its own, so in the lower case of
+        // the whole line; most lines hold none of the words and skip the scan of `replace_ci`, which allocates for
+        // each character.
+        let mut low = lower(&s);
         for w in &self.known {
-            s = replace_ci(&s, w, REMOVED, w.chars().count() < 4);
+            if low.contains(&lower(w)) {
+                s = replace_ci(&s, w, REMOVED, w.chars().count() < 4);
+                low = lower(&s);
+            }
         }
         let s = mask(&s, |b, i| {
             userinfo_at(b, i).or_else(|| ipv6_at(b, i)).or_else(|| mac_at(b, i)).or_else(|| ipv4_at(b, i))
@@ -100,6 +107,15 @@ pub fn private_key(k: &str) -> bool {
     let k = k.trim().trim_start_matches(['#', ' ']).to_ascii_lowercase();
     !k.contains(char::is_whitespace)
         && (PRIVATE_PREFIXES.iter().any(|p| k.starts_with(p)) || PRIVATE_PARTS.iter().any(|p| k.contains(p)))
+}
+
+/// The lower case of each character of `s`, one after the other.
+fn lower(s: &str) -> String {
+    if s.is_ascii() {
+        s.to_ascii_lowercase()
+    } else {
+        s.chars().flat_map(char::to_lowercase).collect()
+    }
 }
 
 /// `s` with every occurrence of `w` replaced, case ignored (also of letters that are not ASCII); with `alone` only

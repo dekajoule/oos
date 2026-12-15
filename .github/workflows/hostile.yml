@@ -26,15 +26,27 @@ jobs:
       fail-fast: false
       matrix:
         # the inputs a parser: what takes a few minutes of tests on a runner (measured on a laptop on 2026-11-18 with
-        # these numbers: hal 1 min, dsp and ui about 8 min each; a runner is slower)
+        # these numbers: hal 1 min, dsp and ui about 8 min each; a runner is slower). ui is two jobs, the program
+        # and its layers (ui/system, ui/remote, ...): cargo runs their test programs one after the other, and together
+        # they outgrew the time limit (2026-12-15, laptop: 14 and 11 min of tests, each set by its slowest test)
         include:
-          - crate: hal
+          - name: hal
+            crate: hal
             iters: 1000000
-          - crate: dsp
+            scope: --workspace
+          - name: dsp
+            crate: dsp
             iters: 2000000
-          - crate: ui
+            scope: --workspace
+          - name: ui
+            crate: ui
             iters: 1000000
-    name: hostile:${{ matrix.crate }}
+            scope: -p oos-ui
+          - name: ui-layers
+            crate: ui
+            iters: 1000000
+            scope: --workspace --exclude oos-ui
+    name: hostile:${{ matrix.name }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -43,14 +55,19 @@ jobs:
           persist-credentials: false
       # the Rust that rust-toolchain.toml names (ADR 0045)
       - run: rustup toolchain install --no-self-update
-      - name: The hostile-input tests of ${{ matrix.crate }} with ${{ matrix.iters }} inputs a parser
+      - name: The hostile-input tests of ${{ matrix.name }} with ${{ matrix.iters }} inputs a parser
         env:
           CRATE: ${{ matrix.crate }}
           OOS_HOSTILE_ITERS: ${{ matrix.iters }}
-        run: cd "$CRATE" && cargo test --locked --workspace hostile
+          SCOPE: ${{ matrix.scope }}
+        # SCOPE is a list of cargo arguments, split on purpose
+        run: cd "$CRATE" && cargo test --locked $SCOPE hostile
   report:
     needs: [hostile]
-    if: failure() && github.event_name != 'pull_request'
+    # a job that runs out of its time is cancelled, not failed (2026-12-15): that is reported too
+    if: >-
+      always() && github.event_name != 'pull_request' &&
+      (needs.hostile.result == 'failure' || needs.hostile.result == 'cancelled')
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
@@ -64,7 +81,8 @@ jobs:
         run: |
           body="The hostile-input run of $(date -u +%Y-%m-%d) failed ($HOSTILE). The log of the crate that failed names
           the parser and prints the input; the same input fails in \`cargo test hostile\` with the OOS_HOSTILE_ITERS of
-          the workflow (docs/adr/process/0047).
+          the workflow (docs/adr/process/0047). A job that ran out of its time limit ends as cancelled: its log names
+          the test that was still running.
 
           $RUN"
           n=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "in:title \"Hostile-input run failed\"" \
