@@ -13,6 +13,9 @@
 //!
 //! `rsig` is the last of the further header lines, so the package's own signature (`sig`, by any key of
 //! keys/update.pub) covers the statement too. A build without this module keeps the lines and ignores them (`pkg`).
+//! The hex digits are lowercase and `rsig` has one space between its two values: the one spelling `sign` writes. The
+//! release key does not sign its own `rsig` line, and anyone can sign a header again with the public community key,
+//! so any other spelling of a statement is refused as malformed rather than read as the same statement.
 
 use super::ed25519;
 use super::hash::{hex, unhex};
@@ -89,6 +92,16 @@ pub fn tag_ok(tag: &str) -> bool {
             .is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
 }
 
+/// `N` bytes written as exactly `2N` lowercase hex digits, the spelling `hash::hex` writes: no space before, after or
+/// between them, no capital (`hash::unhex` trims and takes both cases, which a statement must not). Digits only, so
+/// nothing is trimmed and the length of what `unhex` returns is the length of the text.
+fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    unhex(s)?.try_into().ok()
+}
+
 /// The provenance of a package whose header checked (`pkg::verify_header`). Err: the package claims to be a release
 /// and the claim does not hold, which no setting lets through.
 pub fn provenance(m: &Manifest, keys: &[[u8; 32]]) -> Result<Provenance, String> {
@@ -109,14 +122,10 @@ pub fn provenance(m: &Manifest, keys: &[[u8; 32]]) -> Result<Provenance, String>
     if !tag_ok(&tag) {
         return bad("the release is not a tag vX.Y.Z");
     }
-    let Some(attestation) = unhex(a[0]).and_then(|b| <[u8; 32]>::try_from(b).ok()) else {
+    let Some(attestation) = lower_hex::<32>(a[0]) else {
         return bad("the attestation is not 32 hex bytes");
     };
-    let parts = s[0].split_once(' ').and_then(|(k, g)| {
-        let key: [u8; 8] = unhex(k)?.try_into().ok()?;
-        let sig: [u8; 64] = unhex(g)?.try_into().ok()?;
-        Some((key, sig))
-    });
+    let parts = s[0].split_once(' ').and_then(|(k, g)| Some((lower_hex::<8>(k)?, lower_hex::<64>(g)?)));
     let Some((key, sig)) = parts else {
         return bad("rsig is not a key id and a signature");
     };
@@ -185,6 +194,7 @@ mod tests {
         assert_eq!(admit(&plain, &rk, false), Ok(Provenance::None));
         assert!(admit(&plain, &rk, true).unwrap_err().contains("installs only releases"));
         assert!(admit(&m, &rk, true).is_ok());
+        assert_eq!(m.extra.last().unwrap().1, sign(&REL, &m), "the statement is the spelling sign writes");
     }
 
     #[test]
@@ -268,6 +278,99 @@ mod tests {
         assert!(tag_ok("v0.3.0") && tag_ok("v1.2.3-rc.1") && tag_ok("v10.0.0+b2"));
         // as long as tools/release-verify.py takes it: the header bounds the length
         assert!(tag_ok(&format!("v1.2.{}", "1".repeat(40))));
+    }
+
+    /// The header of `oos-0.3.0-rc.1.oosupd` as the release job of `image.yml` wrote it: signed with the community key,
+    /// its statement with the release key of keys/release.pub.
+    const RC1: &str = "OOS-UPDATE 1\n\
+        target dho900-recovery\n\
+        build 20261213-132136 kernel 6.12.115+\n\
+        kernel 6.12.115+\n\
+        size 49080320\n\
+        sha256 f434e821a9f48fe8dbb2865932dfea4b5e22747b16eb7a891ffb6dc95535c9c7\n\
+        trial kexec\n\
+        handoff slot-v1\n\
+        staged-key f73d56d8b05852c2fbbb2bcc79ac03420d885df19df3c5405e0958485191ffcf\n\
+        release v0.3.0-rc.1\n\
+        attestation ec395b808c9b92d13d63b08f16fc6b427eb122985c7e470f5091194f5a872df5\n\
+        rsig 23cf1546103e31fe 18cbf582fc16a09e7cbf5ba19b485a9446f0470350e055b328fdf37bcb54dea95b10e43f864242c222d4331\
+        305d8e8de7a94995a5d61dc43b586cf09696cf901\n\
+        key 1d64e92f58d378be\n\
+        sig 4054209b72c139313e326a88115be59c76408052480ad53c48c6795c04a62dedc70e91cfbbc3b4f0ece82eb3153039a75c76c2ad14\
+        00a56ab166664c0da90a00\n\n";
+
+    #[test]
+    fn a_real_release_header_is_a_release() {
+        let h = crate::update::pkg::verify_header(RC1.as_bytes(), &crate::update::trusted_keys()).unwrap();
+        let rk = crate::update::release_keys();
+        let p = provenance(&h.manifest, &rk).unwrap();
+        assert!(matches!(&p, Provenance::Release { tag, .. } if tag == "v0.3.0-rc.1"), "{p:?}");
+        // and the spelling the tree writes is the release job's, byte for byte
+        let (k, g) = h.manifest.extra.last().unwrap().1.split_once(' ').unwrap();
+        assert_eq!((k.len(), g.len()), (16, 128));
+        let Provenance::Release { key, attestation, .. } = p else { unreachable!() };
+        assert_eq!(h.manifest.extra.last().unwrap().1, format!("{} {}", hex(&key), g));
+        assert_eq!(h.manifest.extra[h.manifest.extra.len() - 2].1, hex(&attestation));
+    }
+
+    #[test]
+    fn a_statement_in_another_spelling_is_refused() {
+        // anyone can sign a header again with the public community key, and the release key does not sign its own
+        // rsig line: the statement is taken only in the one spelling `sign` writes
+        let rc1 = crate::update::pkg::verify_header(RC1.as_bytes(), &crate::update::trusted_keys()).unwrap().manifest;
+        let ours = manifest(&release_pkg("v0.3.0"));
+        // the header only: rc1 names an image of 47 MiB
+        let resign = |m: &Manifest| {
+            let p = crate::update::pkg::sign_manifest(&SEED, m, b"").unwrap();
+            crate::update::pkg::verify_header(&p, &[ed25519::public_key(&SEED)]).unwrap().manifest
+        };
+        for (m, rk) in [(rc1, crate::update::release_keys()), (ours, vec![ed25519::public_key(&REL)])] {
+            assert!(matches!(provenance(&resign(&m), &rk), Ok(Provenance::Release { .. })), "re-signed as it was");
+            let rsig = m.extra.last().unwrap().1.clone();
+            let att = m.extra[m.extra.len() - 2].1.clone();
+            let (k, g) = rsig.split_once(' ').unwrap();
+            let rsigs = [
+                format!("{k}  {g}"),
+                format!(" {rsig}"),
+                format!("{rsig} "),
+                format!("{k}\t{g}"),
+                format!("{k} {g}\t"),
+                rsig.to_uppercase(),
+                format!("{} {g}", k.to_uppercase()),
+                format!("{k} {}", g.to_uppercase()),
+                format!("{k} {}", &g[..126]),
+                format!("{k} {g}00"),
+                format!("{} {g}", &k[..14]),
+                format!("{k}00 {g}"),
+                format!("{k}{g}"),
+                format!("{k} {g} {g}"),
+                String::new(),
+                " ".into(),
+            ];
+            for v in rsigs {
+                let mut x = m.clone();
+                x.extra.last_mut().unwrap().1 = v.clone();
+                let e = provenance(&resign(&x), &rk).unwrap_err();
+                assert!(e.contains("RELEASE STATEMENT INVALID") && e.contains("rsig"), "rsig {v:?}: {e}");
+            }
+            for v in [att.to_uppercase(), format!(" {att}"), format!("{att} "), format!("{att}\t"), att[..62].into()] {
+                let mut x = m.clone();
+                let n = x.extra.len();
+                x.extra[n - 2].1 = v.clone();
+                let e = provenance(&resign(&x), &rk).unwrap_err();
+                assert!(e.contains("RELEASE STATEMENT INVALID") && e.contains("32 hex"), "attestation {v:?}: {e}");
+            }
+        }
+    }
+
+    #[test]
+    fn lower_hex_takes_only_the_spelling_hex_writes() {
+        assert_eq!(lower_hex::<2>("00ff"), Some([0, 255]));
+        assert_eq!(lower_hex::<1>(&hex(&[0xab])), Some([0xab]));
+        for s in ["00FF", "00Ff", " 00ff", "00ff ", "00\tff", "0ff", "00ff0", "000ff", "", "+0ff", "-0ff", "00fg"] {
+            assert_eq!(lower_hex::<2>(s), None, "{s:?}");
+        }
+        assert_eq!(lower_hex::<0>(""), Some([]));
     }
 
     #[test]

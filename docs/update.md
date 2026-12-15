@@ -298,6 +298,10 @@ attestation <SHA-256 of the Sigstore bundle that attests oos-<version>.img>
 rsig <release key id, 16 hex digits> <Ed25519 by the release key, 128 hex digits>
 ```
 
+The hex digits are lowercase and `rsig` has exactly one space between its two values, with none before or after: the
+release key does not sign its own `rsig` line and anyone can sign a header again with the community key, so a
+statement in any other spelling is refused as malformed.
+
 The release key signs `OOS-RELEASE 1`, a newline, and the header from `target` to the line before `rsig`: build,
 kernel, size, the image's SHA-256, the other further lines, the tag and the attestation. The package signature (`sig`)
 covers these lines too. Its public part is in `keys/release.pub`, apart from the keys a scope installs with
