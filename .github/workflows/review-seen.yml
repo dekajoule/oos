@@ -1,0 +1,28 @@
+# A review, or a review comment edited or deleted, on a pull request: this workflow only notes that it happened, and
+# gate-review.yml, which starts when this run is done, answers the gate of every open pull request on main, with the
+# scripts as they are on main and a token that may write statuses and labels.
+#
+# It asks for no permission and runs no code at all, of the pull request or of main: a run that a review by GitHub
+# Copilot starts gets a token that may not write, and a workflow that asked for more ended before its first job
+# (`startup_failure`, 19 times from 2026-12-10 to 2026-12-14 when gate.yml took these events). A fork's pull request
+# gets such a token too.
+name: Review seen
+on:
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [edited, deleted]
+permissions: {}
+jobs:
+  seen:
+    if: github.repository == 'dekajoule/oos'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: A review of the pull request
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          EVENT: ${{ github.event_name }}
+        # a block, so that YAML does not read the " #" of the text as the start of a comment
+        run: |
+          echo "$EVENT on pull request $PR; gate-review.yml answers the gate"

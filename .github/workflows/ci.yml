@@ -158,6 +158,14 @@ jobs:
         with:
           persist-credentials: false
       - run: rustup toolchain install --no-self-update
+      # its own cache (an arm64 host, the musl target): the build and the kernels' test took 160 s of the job's 6 min
+      # without one (2026-12-14)
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: gpu
+          # pull requests read the cache of main and write none
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          workspaces: ui -> target
       - name: oos-ui for the scope, which draws the test scripts (static aarch64 musl)
         working-directory: ui
         run: cargo build --release --target aarch64-unknown-linux-musl

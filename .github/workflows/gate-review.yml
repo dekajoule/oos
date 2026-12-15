@@ -1,14 +1,14 @@
-# The gate after a review of a fork's pull request (#333). A review or a resolved comment starts gate.yml, but on a
-# fork's pull request that run gets a token that cannot write labels or statuses, and gate.yml leaves its job out
-# there. This workflow starts when that run is done: `workflow_run` runs on main, with the scripts as they are on main
-# and a token that may write, and answers every open pull request as the scheduled run does. So `owner` and `review`
-# follow an approval or a resolved thread within a minute or two instead of the next quarter of an hour.
+# The gate after a review (#333). A review or a resolved comment starts review-seen.yml, which asks for no permission
+# and runs nothing: a run that a review by Copilot or on a fork's pull request starts gets a token that cannot write
+# labels or statuses. This workflow starts when that run is done: `workflow_run` runs on main, with the scripts as they
+# are on main and a token that may write, and answers every open pull request as the scheduled run does. So `owner`
+# and `review` follow an approval or a resolved thread within a minute or two instead of the next quarter of an hour.
 #
 # No code of the pull request runs here, as in gate.yml.
 name: Gate after a review
 on:
   workflow_run:
-    workflows: [Gate]
+    workflows: [Review seen]
     types: [completed]
 permissions:
   contents: read
@@ -19,9 +19,7 @@ concurrency:
   group: gate-all
 jobs:
   gate:
-    if: >-
-      github.repository == 'dekajoule/oos' &&
-      startsWith(github.event.workflow_run.event, 'pull_request_review')
+    if: github.repository == 'dekajoule/oos'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:

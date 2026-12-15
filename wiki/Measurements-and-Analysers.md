@@ -84,7 +84,7 @@ beside it opens its settings as above, **Clear all** removes every measurement. 
 | **Refs** | The reference levels for edges: 10/90 or 20/80 % of the amplitude. |
 | **Statistics** | The statistics card over the plot (below). |
 | **Labels on trace** | Draws on the trace what each measurement measures (below). |
-| **Dock** | Where the strip stands: **Under** the plot, **Left**, **Right** or **Above** it. |
+| **Dock** | Where the strip and a docked statistics card stand: **Under** the plot, **Left**, **Right** or **Above** it. |
 | **Idle** | For Burst Width: the gap that ends a burst; `period` takes it from the signal. |
 | **Tsetup**, **Thold** | For Setup+Hold: the setup and hold time the clock edges are checked against. |
 | **Outside** | For Time Outside Level: above the high level, below the low level, or both. |
@@ -101,6 +101,15 @@ counts the values taken into the statistics: quick measurements can take one per
 record one per record, so the count can differ from one measurement to the next (the Count column of the Results pane
 shows each); `Screen` or `Full record` is the gate. With more measurements than fit, **Prev** and **Next** page
 through them (`1-8 / 9`). A tap on the title folds the card to one line and opens it again.
+
+A long press on the plot (or a right click) offers **Float measurements**, which shows the card over the plot, and
+**Close measurements** while it is shown. A long press on the card's title offers **Float measurements**, **Dock
+right**, **Dock below**, **Dock left**, **Dock above**, **Add measurements** and **Close measurements**. A docked card
+takes its room from the plot instead of covering the traces, and moves the strip to the same side (**Dock** in the
+Measure settings). Dragging the card by its title moves it; let go of it on an edge of the plot (marked **Dock** while
+you drag) and it docks there. **Close measurements** hides the card as **Statistics Off** does, but the statistics
+keep counting, so a card shown again goes on from where it was (switching **Statistics** in the Measure settings
+starts them over).
 
 A record of more than 262144 points is measured beside the screen, and a row says `Computing` until its value is
 there. While the scope runs and records come faster than they are measured, the rows show the value of the last record

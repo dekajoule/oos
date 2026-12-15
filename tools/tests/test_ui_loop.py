@@ -171,7 +171,8 @@ class Loop(Unit):
             while time.monotonic() < end:
                 try:
                     os.killpg(pgid, 0)
-                except ProcessLookupError:
+                # macOS answers EPERM for a group whose processes have all exited but are not reaped yet
+                except (ProcessLookupError, PermissionError):
                     return True
                 time.sleep(0.05)
             return False
@@ -218,7 +219,8 @@ class Loop(Unit):
                     finally:
                         try:
                             os.killpg(p.pid, 9)
-                        except ProcessLookupError:
+                        # macOS answers EPERM, not ESRCH, for a group whose leader has exited
+                        except (ProcessLookupError, PermissionError):
                             pass
 
     def test_a_run_of_600_s_clears_the_exits_before_it(self):
@@ -529,7 +531,8 @@ class DeployStop(Unit):
             (self.d / "tmp/oos-ui.off").touch()
             try:
                 os.killpg(p.pid, 9)
-            except ProcessLookupError:
+            # macOS answers EPERM, not ESRCH, for a group whose leader has exited
+            except (ProcessLookupError, PermissionError):
                 pass
             p.wait(timeout=10)
 
