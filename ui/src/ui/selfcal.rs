@@ -252,9 +252,13 @@ impl Ui {
     }
 
     /// The channel of the remote start (`selfcal`, `:CALibrate:STARt`): 0 = All, a number above the model's channels
-    /// its last channel; anything else (empty, negative, `CH2`, `2.0`) is none.
+    /// its last channel, also one too large for `usize`; anything else (empty, negative, `CH2`, `2.0`) is none.
     fn cal_ch_arg(arg: &str, channels: usize) -> Option<usize> {
-        arg.parse::<usize>().ok().map(|c| c.min(channels))
+        let digits = arg.strip_prefix('+').unwrap_or(arg);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(digits.parse::<usize>().map_or(channels, |c| c.min(channels)))
     }
 
     /// The channel indices a run calibrates: every channel of the model for All, else the one chosen.
@@ -348,7 +352,9 @@ mod tests {
             assert_eq!(Ui::cal_ch_arg("1", channels), Some(1), "{model}");
             assert_eq!(Ui::cal_ch_arg("4", channels), Some(n), "{model}");
             assert_eq!(Ui::cal_ch_arg("9", channels), Some(n), "{model}");
-            for bad in ["x", "", "CH2", "-1", "2.0", " 2"] {
+            assert_eq!(Ui::cal_ch_arg("+1", channels), Some(1), "{model}");
+            assert_eq!(Ui::cal_ch_arg("99999999999999999999999", channels), Some(n), "{model}: above usize");
+            for bad in ["x", "", "+", "CH2", "-1", "2.0", " 2", "1e3"] {
                 assert_eq!(Ui::cal_ch_arg(bad, channels), None, "{model} {bad:?}");
             }
         }
