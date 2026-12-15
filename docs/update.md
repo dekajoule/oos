@@ -10,7 +10,9 @@ then the power-on as trial start, confirmed. After the install the scope restart
 (on by default since 2026-12-15, [ADR 0123](adr/system/0123-an-update-restarts-by-itself-after-its-kexec-install.md)):
 verified on the unit on a DHO924S only, 3 of 3 kexec installs on 2026-12-15 and 6 of 6 on a contributor's DHO924S;
 not yet verified on hardware on a DHO800. `update.warm_restart = off` in `/oos/system.conf` is the way back: the
-install start then ends at a message to power-cycle. Acquisition stays off in the install kernel. The first kexec run
+install start then ends at a message to power-cycle. Only the value `off` stops the restart: `OFF`, `0`, `false`, `no`
+and an empty value restart (unlike the on/off keys of oos-ui, which also take `false` and `0`). Acquisition stays off
+in the install kernel. The first kexec run
 had shown that the network links and the display must stop first (step 3): the package arrived damaged and the display
 stayed dark. In the kexec start the kernel warns twice
 while the PCIe driver loads (`its_build_mapti_cmd`, `its_build_inv_cmd`: the interrupt translation tables of the
@@ -96,8 +98,10 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
 4. The new image's rcS: `oos-oneshot`, `/oos` mounted, then `oos-update boot` finds the install word and handoff and
    runs the ordinary install from there: rollback slot, `recovery`, read back, `OOSK`. This start is no trial start:
    its device tree and loader path are the old build's, and the display comes up from another state. The watcher
-   judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10. Then rcS closes
-   the data partition and requests a warm restart (a failed `reboot` is retried once as `reboot -f`). With
+   judges nothing in it. After a successful write with `OOSK` verified, `boot` exits with status 10. Then rcS writes
+   a line to the kernel log, which the panel and the serial console show (`oos: update installed, restarting into it.
+   Still here after two minutes: switch off at the mains, ...`; a restart that hangs after rcS can show nothing
+   else), closes the data partition and requests a warm restart (a failed `reboot` is retried once as `reboot -f`). With
    `update.warm_restart = off`, or when both restarts fail, it ends rcS and waits for a power cycle. Both paths end
    before starting the board, UI or watcher. The restart cannot loop: it starts from the loader, whose command line
    has no install word, so that start is the trial start and runs the ordinary rcS. An install start that ends
@@ -440,8 +444,11 @@ Install on a running OOS:
   without `--no-kexec` (`kexec_stage` returns before it)
 
 The scope restarts into the new build by kexec, which installs itself (about a minute), then restarts by itself into
-its trial start; System > Update shows the result. On the DHO924S the trial start confirmed itself within about two
-minutes of the install command. With `update.warm_restart = off`, or when the restart fails, the install stops
+its trial start; System > Update shows the result. On the DHO924S the restart came about 45 s after the install
+command and the trial start confirmed itself about 85 s after the restart's start-up: about two to two and a half
+minutes in all. Leave the scope on until then: a power cycle before the confirmation leaves the trial start
+unconfirmed, so stock starts next (in persist mode too: only a confirmed start arms OOS again), and the next OOS start
+rolls the update back. With `update.warm_restart = off`, or when the restart fails, the install stops
 instead: the screen says "The update is installed" and to switch the scope off and on; power-cycle into its trial
 start. The install start runs the new build's own rcS, so an older build keeps its own rule: a downgrade to 0.3.0-rc.1
 stops at a shell prompt and waits for the power cycle unless `update.warm_restart = on`. If the screen stays dark

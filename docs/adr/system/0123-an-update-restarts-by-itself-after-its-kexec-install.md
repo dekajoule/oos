@@ -19,9 +19,17 @@ says the update is installed and asks to switch the scope off and on.
 With `update.warm_restart = on` rcS closes the data partition and restarts by `reboot` (once more as `reboot -f` when
 that fails); a restart that fails falls back to the message. Evidence:
 
-- Verified on the unit, DHO924S, 2026-12-15: 3 of 3 kexec installs with `update.warm_restart = on` restarted by
-  themselves, an upgrade and a downgrade among them, both of which confirmed their trial start. The same session ran
-  one install with the setting unset, which ended at the message screen as designed.
+- Verified on the unit, DHO924S, 2026-12-15, builds before this record (the setting opt-in, unset meaning off): 3 of 3
+  kexec installs with `update.warm_restart = on` restarted by themselves. Two of them are recorded with their trial
+  start: an upgrade and a downgrade, and both confirmed. One install with the setting unset ended at the message
+  screen, as that earlier rule said.
+- Verified on the unit, DHO924S, 2026-12-15, a build with this record's rcS (byte for byte):
+  - without the key: the scope restarted by itself about 43 s after the install command, and the trial start
+    confirmed itself at about 86 s of uptime. No message was shown, and there was no `/tmp/oos-install.end` and no
+    `oos-console`.
+  - with `update.warm_restart = off`: the install start stopped and did not restart. The scope answered ping, without
+    SSH, as an install start does. What the panel showed is not yet confirmed. This run shows that `off` is honoured;
+    it is no evidence for the default.
 - A contributor's DHO924S: 6 of 6 kexec installs with the setting restarted by themselves and confirmed their trial
   (98 to 102 s from the install command to the confirmation).
 - Not yet verified on hardware on a DHO800 (DHO804): no install with the setting has run there. Nothing on the
@@ -49,6 +57,20 @@ owner accepted the default on 15 December 2026 with the DHO924S runs only.
   kernel command line and the handoff in RAM. The restart goes through the loader, whose command line has no install
   word, so the next start is the trial start, counted and judged as any other (a second unconfirmed start rolls back).
 - A downgrade to a build before this record runs that build's install start, which still waits for a power cycle.
+- The start after the install is the trial start now, not a stop the user ends by switching off. A user who
+  switches off and on before the confirmation (about two minutes, out of habit or from older notes) leaves the
+  trial unconfirmed: stock starts next, and the next OOS start rolls the update back. The documents and the install
+  texts say to leave the scope on until it has confirmed.
+- A restart that hangs after rcS has ended (in init's shutdown or the kernel) can show no message. Before it
+  requests the restart, rcS writes a line to the kernel log, which the panel and the serial console show: the update
+  is installed, and to switch off and on if the screen still shows this after two minutes. The kernel log never
+  waits for a console, so the line cannot hold up the restart.
+- Only the value `off` stops the restart; `OFF`, `0`, `false`, `no` and an empty value restart. That is the rule
+  of the other keys whose way back is `off`, and it fails toward the verified default.
+- Not verified: the warm restart of an image with the UHS device tree, when the install start ran the card at
+  1.8 V (`docs/boot.md` lists a warm restart from a card left at 1.8 V as not verified). This record adds no new kind
+  of restart; it only makes this one more frequent. A UHS unit that does not start after an update is a reason to look
+  here.
 - A DHO800 where the restart fails, hangs or starts the wrong build is a reason to look again; until a run there, the
   documents say it is not yet verified on hardware on that model.
 

@@ -215,7 +215,7 @@ impl Ui {
             return Err(format!("{} could not be started, nothing installed", BIN));
         }
         Ok(if update::kexec::announced(&h.manifest) {
-            format!("signature ok, build {}: the scope restarts into it by kexec, installs it from there unless a check refuses it, and then restarts by itself into its trial start (about two minutes; System > Update shows the result). If the scope's screen asks for a power cycle instead, switch it off and on\n{}", b, pv)
+            format!("signature ok, build {}: the scope restarts into it by kexec, installs it from there unless a check refuses it, and then restarts by itself into its trial start (about two to two and a half minutes; leave it on until System > Update shows the result). If the scope's screen asks for a power cycle instead, switch it off and on\n{}", b, pv)
         } else {
             format!("signature ok, installing build {} (the result shows on the scope and on this page)\n{}", b, pv)
         })

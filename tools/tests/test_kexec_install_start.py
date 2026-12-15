@@ -99,7 +99,7 @@ class KexecInstallStart(unittest.TestCase):
             # /tmp/ first: the temporary directory is under /tmp on Linux, and the paths made for the
             # programs must not be rewritten again
             script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
-            script = script.replace("/oos/", f"{d}/oos/")
+            script = script.replace("/oos/", f"{d}/oos/").replace("/dev/kmsg", f"{d}/kmsg")
             script = script.replace("__LATER__", f'"{d}/bin/oos-board" early')
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                                env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
@@ -120,6 +120,12 @@ class KexecInstallStart(unittest.TestCase):
             self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
             log = d / "tmp/oos-update.log"
             self.assertEqual("warm restart failed" in (log.read_text() if log.exists() else ""), warm and not restarted)
+            # Break it catches: no line in the kernel log before the restart (a restart that hangs after rcS would leave
+            # the install's "Do not power off" on the panel), or one without a restart
+            kmsg = d / "kmsg"
+            said = ("<5>oos: update installed, restarting into it. Still here after two minutes: switch off at the"
+                    " mains, wait 30 seconds and switch on\n")
+            self.assertEqual(kmsg.read_text() if kmsg.exists() else None, said if warm else None)
             # Break it catches: an install start that stops without telling the panel to power-cycle (a shell prompt
             # that looked like a hung update), the installed and the failed case mixed up, or the message after a
             # warm restart that went through, or in an ordinary start
@@ -209,7 +215,7 @@ class KexecInstallStart(unittest.TestCase):
                 calls = d / "calls"
                 for name, code in (("oos-oneshot", oneshot), ("oos-mount-data", 0), ("oos-update", result),
                                    ("oos-mount-rigol", 0), ("sync", 0), ("oos-panic-count", count),
-                                   ("oos-watchdog", 0)):
+                                   ("oos-watchdog", 0), ("oos-data-close", 0), ("reboot", 0)):
                     f = d / "bin" / name
                     f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\necho "Off: counted"\nexit {code}\n')
                     f.chmod(0o755)
@@ -222,7 +228,8 @@ class KexecInstallStart(unittest.TestCase):
                 settings = d / "system.conf"
                 settings.write_text(f"boot.watchdog = {key}\n" if key else "")
                 script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
-                script = script.replace("/oos/", f"{d}/oos/")
+                # the restart after an install (the default) goes to the fakes, never to the host
+                script = script.replace("/oos/", f"{d}/oos/").replace("/dev/kmsg", f"{d}/kmsg")
                 r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
                                    env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
                                             OOS_PROC=str(d), OOS_CONF_FILES=str(settings)))
@@ -233,7 +240,9 @@ class KexecInstallStart(unittest.TestCase):
                 started = asked and count == 0
                 watchdog = ["oos-panic-count"] * asked + ["oos-watchdog"] * started
                 later = [] if install else ["oos-mount-rigol"]
-                self.assertEqual(got, ["oos-oneshot", "oos-mount-data", "oos-update boot", *watchdog, *later])
+                # a finished install restarts (update.warm_restart is not set here) before the watchdog's place
+                restart = ["oos-data-close close", "reboot"] if result == 10 else []
+                self.assertEqual(got, ["oos-oneshot", "oos-mount-data", "oos-update boot", *restart, *watchdog, *later])
                 for name, value in (("panic", "10"), ("softlockup_panic", "1")):
                     f = d / "sys/kernel" / name
                     self.assertEqual(f.read_text() if f.exists() else None, value + "\n" if started else None)

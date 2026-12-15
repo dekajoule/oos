@@ -28,6 +28,10 @@ if [ -x /bin/oos-update ]; then
 		# on the unit (ADR 0123). `update.warm_restart = off` waits for a power cycle instead. No loop: the restart
 		# starts from the loader, without the install word, so that start is the trial start, not an install start.
 		if [ "$(/bin/oos-conf update.warm_restart on)" != off ]; then
+			# on the panel and the serial console, in place of the install's "Do not power off" should the restart hang
+			# after rcS (no message can come then): through the kernel log, which never waits for a console
+			printf '<5>oos: %s %s\n' "update installed, restarting into it. Still here after two minutes:" \
+				"switch off at the mains, wait 30 seconds and switch on" 2>/dev/null > /dev/kmsg
 			/bin/oos-data-close close >> /tmp/oos-update.log 2>&1
 			# Retry a failed orderly restart once without the orderly stop.
 			if reboot >> /tmp/oos-update.log 2>&1 || reboot -f >> /tmp/oos-update.log 2>&1; then exit 0; fi
