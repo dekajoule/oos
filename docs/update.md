@@ -109,10 +109,11 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    and read back whole and only the state save after it failed, nothing is written back: the receiver settles the
    install as the next ordinary start does (`kexec::staged::settle_failed_install`, which runs `reconcile`), keeps the complete image and the rollback
    slot, and stock stays selected until an OOS start. The settlement goes by the build the handoff's signed header
-   names (the running build when it does not verify), not by the handoff in the state: it settles that build's
-   install and clears only that build's handoff. Another update that staged its
-   own handoff after the install's error (the install lets the update lock go when it returns) keeps it, and the
-   message names it. Host-tested only, not yet verified on hardware. A package that
+   names (the running build when it does not verify): the install the state records is settled when the kexec mark
+   names its build, as before, and also when that is the failed build while the mark names another build or none.
+   Only the failed build's handoff is cleared. Another update that staged its own handoff after the install's error
+   (the install lets the update lock go when it returns) keeps it, and the message names it. Host-tested only, not
+   yet verified on hardware. A package that
    fails its check stays at `/oos-kexec.oosupd` (RAM) until the next start, for a look at what damaged it. Failed
    installs and
    installs without a verified `OOSK` selection do not request the automatic restart. rcS ends every install start

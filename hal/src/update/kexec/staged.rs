@@ -177,13 +177,14 @@ fn reconcile_locked(
 }
 
 /// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about the install of `build` (the build the
-/// handoff's signed header names, which its mark and a cut install recorded) that returned an error: `reconcile` decides from the card, not from the error text. A complete recovery
-/// stays, an incomplete write goes back to the previous build, nothing pending leaves the card alone. The handoff of
-/// `build` is refused only when that settled; when `reconcile` failed the mark stays, so the next OOS start tries again.
-/// Settlement and refusal run under one update lock, but the install released it when it returned its error: another
-/// updater may have staged a handoff, or staged and refused one, in between. The install of `build` is settled all the
-/// same, and only its own handoff is cleared; a handoff of another build stays, and the message says so. `open` gives
-/// the card, opened only when an install is pending.
+/// handoff's signed header names, which its mark and a cut install recorded) that returned an error: `reconcile`
+/// decides from the card, not from the error text. A complete recovery stays, an incomplete write goes back to the
+/// previous build, nothing pending leaves the card alone. The handoff of `build` is refused only when that settled;
+/// when `reconcile` failed the mark stays, so the next OOS start tries again. Settlement and refusal run under one
+/// update lock, but the install released it when it returned its error: another updater may have staged a handoff,
+/// or staged and refused one, in between. The install of `build` is settled all the same, and only its own handoff
+/// is cleared; a handoff of another build stays, and the message says so. `open` gives the card, opened only when an
+/// install is pending.
 pub fn settle_failed_install(
     path: &Path,
     build: &str,

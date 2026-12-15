@@ -553,6 +553,77 @@ fn a_refusal_after_an_early_error_leaves_a_successor_staged_in_the_slot() {
     assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
 }
 
+/// A build id as `boot/build-dev-image.sh` writes it (`<time> kernel <release>`): several words, so its short form
+/// (`short`) is not the id the state's mark and entries carry. The receiver's own handoff is refused after an early
+/// error, and a cut write is settled while a successor's handoff came and went in the gap.
+#[test]
+fn a_build_id_of_several_words_settles_and_refuses_its_own_handoff() {
+    const BUILD: &str = "20261108-090000 kernel 6.12.115+";
+    const NEXT: &str = "20261109-090000 kernel 6.12.115+";
+    let capable = |build: &str, tag: u8| {
+        pkg::build_with(
+            &SEED,
+            build,
+            "6.12.115+",
+            &bootimg_dt(tag, 7),
+            &[kexec::LINE, slot::LINE, (slot::KEY, &hex(&pk()))],
+        )
+        .unwrap()
+    };
+    let install = |f: &Fake, card: &mut Card, package: &[u8]| {
+        slot::install(card, &f.state(), header(package), BUILD, &[pk()], &RUN).unwrap_err()
+    };
+    // an early error: nothing pending, the own handoff (mark and staged entry) refused
+    let f = ready("slot-words-early");
+    let package = capable(BUILD, 2);
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    assert_eq!(f.st().kexec.as_deref(), Some(BUILD));
+    f.poke(SLOT_LBA + 5, b"corrupt");
+    let e = install(&f, &mut f.card(), &package);
+    let m = slot::settle_failed_install(&f.state(), BUILD, &e, || panic!("no install is pending: no card"));
+    assert!(m.starts_with("Update 20261108-090000 ran") && !m.contains("left alone"), "{m}");
+    assert!(f.st().kexec.is_none() && f.st().staged.is_none());
+    // a cut write, and a successor that staged and refused its handoff in the gap: the previous build is back
+    let f = ready("slot-words-cut");
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut card = f.card();
+    card.cut = Some(Region::Recovery);
+    let e = install(&f, &mut card, &package);
+    let next = pkg::build_with(&SEED, NEXT, "6.12.115+", &bootimg_dt(3, 7), &[kexec::LINE]).unwrap();
+    drop(stage(&f, &next, Some(&tree(7)), None).unwrap());
+    kexec_clear(&f.state(), "fake loader refused").unwrap();
+    let m = slot::settle_failed_install(&f.state(), BUILD, &e, || Ok(f.card()));
+    assert!(m.contains("power cut") && !m.contains("FAILED"), "{m}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
+    assert!(f.st().trial.is_none() && f.st().kexec.is_none());
+}
+
+/// An ordinary start settles a cut kexec install that its mark names, while a staged entry of another build is in
+/// the state (a staging whose process ended before its mark was written): the settlement clears only the mark of
+/// the settled build, and `kexec_missed` in the same start reports the other build's entry and clears it.
+#[test]
+fn an_ordinary_settlement_leaves_a_stale_staged_entry_to_kexec_missed() {
+    let f = ready("slot-stale-staged");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut card = f.card();
+    card.cut = Some(Region::Recovery);
+    slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
+    let mut st = f.st();
+    assert_eq!((st.kexec.as_deref(), st.trial), (Some(KX_BUILD), Some(0)));
+    st.staged =
+        Some(Entry { build: "20261109-090000 kernel 6.12.115+".into(), sha256: [2; 32], len: 1000, release: None });
+    st.save(&f.state()).unwrap();
+    assert!(reconciled(&f).written);
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
+    let st = f.st();
+    assert!(st.kexec.is_none() && st.trial.is_none());
+    assert_eq!(st.staged.map(|e| e.build).as_deref(), Some("20261109-090000 kernel 6.12.115+"));
+    let m = kexec_missed(&f.state(), false).unwrap().expect("the stale entry is reported");
+    assert!(m.contains("20261109-090000") && m.contains("not installed"), "{m}");
+    assert!(f.st().staged.is_none());
+}
+
 // Break it catches: an error of the refusal dropped. The message then claimed a settled install while the handoff
 // stayed in the state. A directory where the state's temporary file goes makes the save fail, also for root.
 #[test]
