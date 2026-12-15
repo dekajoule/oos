@@ -140,6 +140,37 @@ fn a_full_rate_frame_of_the_other_slope_has_no_trigger_from_the_codes() {
     }
 }
 
+// Break it catches: the protocol trigger on a Peak detect frame measured from the read-out words reading other
+// samples than the decoded frame: the words' window (`CodeSamples::window`) decoded at other points, or the means of
+// neighbours (`trig::pair_means`, the Bus trigger's reading of points in turn) left out or taken twice on that path.
+#[test]
+fn a_bus_trigger_on_a_peak_frame_from_the_codes_equals_the_decoded_frame() {
+    let (mut m, peak, dt) = crate::trig::peak_tests::lin_in_peak_detect();
+    (m.trig_type, m.trig_src, m.trig_bus, m.trig_bus_val) = (TrigType::Bus, 0, BusWhat::Data, 0x30);
+    let n = peak.len();
+    let (bytes, _, s, mut p) = frames_of(1, n as u32, 1, &|_, _, i| f64::from(peak[i]));
+    // the points of a Peak detect record 0.4 us apart, below the scope's rate
+    p.rate = (1.0 / dt).round() as u64;
+    let f = crate::board::dho::hw::decode(&bytes, &s, &p, 0);
+    let mut g = Frame::default();
+    let lay = crate::board::dho::hw::codes_into(&bytes, &s, &p, 0, &mut g).expect("raw frame");
+    let cs = CodeSamples { bytes: &bytes, lay: &lay };
+    // the decoder's threshold between the levels of the line as the board decodes them
+    let (lo, hi) = f.ch[0].iter().fold((f32::MAX, f32::MIN), |(a, b), &v| (a.min(v), b.max(v)));
+    m.dec_thr = (lo + hi) / 2.0;
+    let (window, t_first) = (n as f64 * f.dt, -(f.pre as f64) * f.dt);
+    let at = |m: &Model| {
+        let a = crate::wave::trigger_point(&f, m, 3600, window, t_first);
+        let b = crate::wave::trigger_point_in(&g, &cs, m, 3600, window, t_first);
+        assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{:?}: decoded {a:?}, codes {b:?}", m.acq);
+        b
+    };
+    assert_eq!(at(&m), None, "as samples, no byte of the frame is read");
+    m.acq = AcqMode::Peak;
+    assert!((g.dt - dt).abs() < 1e-12 && (f.dt - dt).abs() < 1e-12, "both read at the Peak detect points' rate");
+    assert!(at(&m).is_some(), "by the means of neighbours the data byte 0x30 is found");
+}
+
 // Break it catches (step 8): a measurement view turning the workers' codes path off again (every frame decoded), or
 // statistics of a frame drawn from its codes that differ from the decoded frame's, leave frames out or count them
 // twice. The decode given to the pipe adds 1 V to every sample: a frame measured from it would show.

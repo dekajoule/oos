@@ -93,9 +93,13 @@ samples. Per-column sums (count, sum, sum of squares) would be about 78 KiB per 
 are 24 bytes.
 
 **Lines and Dots.** Lines as two difference entries a column per record, prefix-summed once a step; c records over a
-pixel give `min(pixel + 24 c, 65535)`, equal to c saturating adds because every add is positive. `i16` entries bound
-a step's grant at 32,767 records. Dots as a separate `u16` plane with saturating adds; a band's Dots stay within the
-L1 data cache while a column's samples span at most about 32 rows.
+pixel give `min(pixel + 24 c, 65535)`, equal to c saturating adds because every add is positive. The fold needs the
+running sum of one pixel below 65,536: weighted entries of 24 (`diff_span`, `fold_packed_bands`, which leaves that to
+its caller) hold 2,730 records over one pixel in a step. Unit counts with the weight applied in the fold
+(`RecordBand`) hold a step's grant of 32,767 records (`MAX_DIFFERENCE_RECORDS`); 32,767 is a planning figure for the
+grant, not a bound of the weighted entries ([the cost note](fork/draw-column-pass-cost.md)). Dots as a separate `u16`
+plane with saturating adds; a band's Dots stay within the L1 data cache while a column's samples span at most about 32
+rows.
 
 **Plan and fill.** The planner gives a deadline and a grant; the board's fill wait is the deadline minus the measured
 read and the measured draw of the grant. ADR 0081's rules as they are today: a batch planned with at most
@@ -1363,14 +1367,16 @@ which the decoded frame and the read-out words (`drawpipe/measure.rs`, `CodeSamp
 trigger source is decoded in the near window of the smoothed edge search (all of it only where the near search cannot
 decide, as `refine_lane` does for the drawing), the nearest-event fallback decodes its windows, and a measured
 channel's screen window is decoded in pieces of 4096 samples (16 KiB, in the first-level cache) whose sums continue in
-the same 8 lanes; the channels without a measurement are not decoded at all. The record's trigger point and its
+the same 8 lanes; the channels without a measurement are not decoded for the statistics (the trigger source is decoded
+for the trigger search only). The record's trigger point and its
 `[floor, ceil)` window stay (open questions 3 and 4 of the sizing), and the sums stay the f64 sums of the decoded volts
 (open question 5): the values are those of the decoded frame bit for bit, so `Behaviour: unchanged`. Integer sums over
 the codes in the band pass ("changed: rounding") are left for a later PR, once the column pass and the bands are in.
 Proof: host tests `ui/src/drawpipe/tests/codes_measure.rs`
 (`measuring_from_the_codes_equals_measuring_the_decoded_frame`: trigger point and statistics as bits, five layouts,
-four signals, six trigger and delay set-ups; `a_measurement_view_keeps_the_codes_path`: through the pipe with a decode
-that is off by a volt, so a decoded frame would show). Not verified on hardware.
+four signals, six trigger and delay set-ups; `a_bus_trigger_on_a_peak_frame_from_the_codes_equals_the_decoded_frame`:
+the protocol trigger on a Peak detect frame, read by the means of neighbours; `a_measurement_view_keeps_the_codes_path`:
+through the pipe with a decode that is off by a volt, so a decoded frame would show). Not verified on hardware.
 
 Left for step 8: the statistics from the shared column pass (step 4) and its bands (step 6) instead of a second walk
 over the measured window; the frame loop's own statistics of the queue route (`fastdraw::Fold`, `fast_plan`) go with
