@@ -18,7 +18,7 @@
 //! so any other spelling of a statement is refused as malformed rather than read as the same statement.
 
 use super::ed25519;
-use super::hash::{hex, unhex};
+use super::hash::{hex, lower_hex};
 use super::pkg::{key_id, Manifest};
 
 /// First line of what a release key signs, so a release signature is never a package signature.
@@ -90,16 +90,6 @@ pub fn tag_ok(tag: &str) -> bool {
         && core.split('.').all(digits)
         && suffix
             .is_none_or(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'))
-}
-
-/// `N` bytes written as exactly `2N` lowercase hex digits, the spelling `hash::hex` writes: no space before, after or
-/// between them, no capital (`hash::unhex` trims and takes both cases, which a statement must not). Digits only, so
-/// nothing is trimmed and the length of what `unhex` returns is the length of the text.
-fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
-        return None;
-    }
-    unhex(s)?.try_into().ok()
 }
 
 /// The provenance of a package whose header checked (`pkg::verify_header`). Err: the package claims to be a release
@@ -311,6 +301,53 @@ mod tests {
         let Provenance::Release { key, attestation, .. } = p else { unreachable!() };
         assert_eq!(h.manifest.extra.last().unwrap().1, format!("{} {}", hex(&key), g));
         assert_eq!(h.manifest.extra[h.manifest.extra.len() - 2].1, hex(&attestation));
+    }
+
+    #[test]
+    fn a_package_signature_is_taken_only_in_the_spelling_sign_manifest_writes() {
+        use crate::update::kexec::{self, staged};
+        use crate::update::pkg::{build_with, sign_manifest, verify_header};
+        let keys = crate::update::trusted_keys();
+        // a dev package as `oos-update pack` writes it (boot/build-dev-image.sh), a release package, the rc.1 header
+        let pk = ed25519::public_key(&SEED);
+        let dev = build_with(&SEED, "20261215-120000", "6.12.115+", b"image", &[kexec::LINE, staged::LINE]).unwrap();
+        let rc1 = verify_header(RC1.as_bytes(), &keys).unwrap().manifest;
+        for (p, k) in [(dev, vec![pk]), (release_pkg("v0.3.0"), vec![pk]), (RC1.as_bytes().to_vec(), keys)] {
+            let h = verify_header(&p, &k).unwrap_or_else(|e| panic!("{e}"));
+            let at = p.windows(5).position(|w| w == b"\nsig ").unwrap() + 5;
+            assert_eq!(&p[at + 128..h.data_offset], b"\n\n");
+            let sig = std::str::from_utf8(&p[at..at + 128]).unwrap().to_string();
+            assert_eq!(hex(&lower_hex::<64>(&sig).unwrap()), sig, "the spelling `hex` writes");
+            // one capital: the first and the last letter
+            let cap = |i: usize| format!("{}{}{}", &sig[..i], sig[i..i + 1].to_uppercase(), &sig[i + 1..]);
+            let (first, last) = (sig.find(char::is_alphabetic).unwrap(), sig.rfind(char::is_alphabetic).unwrap());
+            let respelled = [
+                sig.to_uppercase(),
+                cap(first),
+                cap(last),
+                format!(" {sig}"),
+                format!("\t{sig}"),
+                format!("{sig} "),
+                format!("{sig}\t"),
+                format!("{sig}\r"),
+                format!("{sig}\u{a0}"),
+                format!("{sig}00"),
+                sig[..126].to_string(),
+                format!("0x{}", &sig[2..]),
+                format!("+{}", &sig[1..]),
+            ];
+            for v in respelled {
+                let mut q = p[..at].to_vec();
+                q.extend_from_slice(format!("{v}\n\n").as_bytes());
+                q.extend_from_slice(&p[h.data_offset..]);
+                let e = verify_header(&q, &k).unwrap_err();
+                assert!(e.contains("signature line is not 128 lowercase hex digits"), "sig {v:?}: {e}");
+            }
+        }
+        // the rc.1 header signed again as it stands is still taken, and still a release
+        let again = sign_manifest(&SEED, &rc1, b"").unwrap();
+        let m = verify_header(&again, &[pk]).unwrap().manifest;
+        assert!(matches!(provenance(&m, &crate::update::release_keys()), Ok(Provenance::Release { .. })));
     }
 
     #[test]

@@ -18,11 +18,11 @@
 //!
 //! Readable with `head -9`. The signature covers the header up to and including the newline before `sig`, and the
 //! header names the image's SHA-256, so it covers the image too. The signed size must end exactly at EOF.
-//! The line order is fixed (the parsed header must print back to exactly the signed bytes). Later versions can
-//! add `name value` lines between `sha256` and `key`.
+//! The line order is fixed (the parsed header must print back to exactly the signed bytes), and the unsigned `sig` line
+//! is taken only as `sign_manifest` writes it. Later versions can add `name value` lines between `sha256` and `key`.
 
 use super::ed25519;
-use super::hash::{hex, sha256, unhex, Sha256};
+use super::hash::{hex, lower_hex, sha256, unhex, Sha256};
 
 pub const MAGIC: &str = "OOS-UPDATE 1";
 pub const TARGET: &str = crate::target::ACTIVE.update_target;
@@ -198,8 +198,9 @@ pub fn verify_header(pkg: &[u8], keys: &[[u8; 32]]) -> Result<Header, String> {
     if sig_line.contains('\n') {
         return Err("signature line is not the last header line".into());
     }
-    let sig: [u8; 64] =
-        unhex(&sig_line[4..]).and_then(|v| v.try_into().ok()).ok_or("signature line is not 64 hex bytes")?;
+    // only the spelling `sign_manifest` writes: `sig`, one space, 128 lowercase hex digits, the newline. The line is
+    // not signed: in another spelling the same header would be another file, under another SHA-256
+    let sig: [u8; 64] = lower_hex(&sig_line[4..]).ok_or("signature line is not 128 lowercase hex digits")?;
     let mut m = Manifest {
         target: String::new(),
         build: String::new(),

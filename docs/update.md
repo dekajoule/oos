@@ -226,7 +226,9 @@ sig <Ed25519 over every byte above this line>
 <image>
 ```
 
-`head -9 file.oosupd` shows it. The signature covers the header, the header names the image's SHA-256. The `build`
+`head -9 file.oosupd` shows it. The signature covers the header, the header names the image's SHA-256. The `sig`
+line itself is not signed, so it is taken only as `oos-update pack` writes it: `sig`, one space, 128 lowercase hex
+digits and the newline; in any other spelling the same header would be another file. The `build`
 starts with the UTC build time; an older build than the installed one is refused unless `--downgrade`. Further
 `name value` lines stand between `sha256` and `key` (`trial kexec`, the kexec lines, a
 [release statement](#release-statement)); a build keeps the ones it does not know and ignores them.

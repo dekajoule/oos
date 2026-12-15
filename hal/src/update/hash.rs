@@ -107,6 +107,16 @@ pub fn unhex(s: &str) -> Option<Vec<u8>> {
     (0..s.len() / 2).map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).ok()).collect()
 }
 
+/// `N` bytes written as exactly `2N` lowercase hex digits, the spelling `hex` writes: no space before, after or
+/// between them, no capital (`unhex` trims and takes both cases, which a release statement and a package's `sig` line
+/// must not). Digits only, so nothing is trimmed and the length of what `unhex` returns is the length of the text.
+pub fn lower_hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    if !s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return None;
+    }
+    unhex(s)?.try_into().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
