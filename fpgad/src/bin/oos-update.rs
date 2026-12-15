@@ -1016,7 +1016,7 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
         }
         Err(e) => {
             // settled from the card, not from the error text (`kexec::staged::settle_failed_install`)
-            let m = kexec::staged::settle_failed_install(p, &short, &e, || Ok(c));
+            let m = kexec::staged::settle_failed_install(p, &build, &e, || Ok(c));
             notice(&m);
             // kept in RAM until the next start: what damaged it shows in the bytes
             tell(&format!("the handoff stays at {} until the next start", file));
