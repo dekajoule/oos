@@ -133,7 +133,8 @@ the way back. With the FPGA link down (or one the board could not stop) the way 
 scope restarts warm. The watchdog went back to its kicker before the first step (below). Every step is tried, also
 after one before it failed: each failure is written as it happens to the output of `oos-update` (the update job's
 log, `/tmp/oos-update.job`, from the GUI or the web) and to the kernel log as `oos-update: undo <step>: <error>`, and
-the notice ends with `undo failed in N of its steps: <step>, ...`, naming each in order (`kexec::undo` in
+the notice ends with `undo failed in N of its steps: #<place> <step>: <error>; ...`, one entry for each failed step, in
+order (the first failure first), with its place in the list of steps from 1 (`kexec::undo` in
 `hal/src/update/kexec/undo.rs`, the steps in `back` of `fpgad/src/bin/oos-update.rs`; host-tested with every
 combination of failing steps, not yet verified on hardware). `oos-update` then exits with status 1, or restarts warm
 as above. When the warm restart fails too (`reboot`, then `reboot -f`), the notice keeps all this and ends with

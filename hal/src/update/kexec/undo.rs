@@ -19,19 +19,20 @@ pub fn step<'a>(name: impl Into<String>, run: impl FnOnce() -> Result<(), String
 }
 
 /// Runs every step in order. `report` gets each failure when it happens, as `undo NAME: ERROR`; Err names every step
-/// that failed, in order.
+/// that failed, in order, as `#N NAME: ERROR` with N the step's place in the list from 1 (steps of one name stay
+/// apart, and the error of each is kept).
 pub fn run(steps: Vec<Step<'_>>, mut report: impl FnMut(&str)) -> Result<(), String> {
     let mut failed = Vec::new();
-    for s in steps {
+    for (i, s) in steps.into_iter().enumerate() {
         if let Err(e) = (s.run)() {
             report(&format!("undo {}: {}", s.name, e));
-            failed.push(s.name);
+            failed.push(format!("#{} {}: {}", i + 1, s.name, e));
         }
     }
     if failed.is_empty() {
         return Ok(());
     }
-    Err(format!("undo failed in {} of its steps: {}", failed.len(), failed.join(", ")))
+    Err(format!("undo failed in {} of its steps: {}", failed.len(), failed.join("; ")))
 }
 
 #[cfg(test)]
@@ -62,7 +63,7 @@ mod tests {
         let back = run(steps, |l| reports.push(l.to_string()));
         assert_eq!(*ran.borrow(), ["a", "b", "c", "d"]);
         assert_eq!(reports, ["undo b: b broke", "undo d: d broke"]);
-        assert_eq!(back, Err("undo failed in 2 of its steps: b, d".to_string()));
+        assert_eq!(back, Err("undo failed in 2 of its steps: #2 b: b broke; #4 d: d broke".to_string()));
         assert_eq!(run(vec![step("a", || Ok(()))], |_| panic!("nothing failed")), Ok(()));
     }
 }
