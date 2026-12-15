@@ -166,10 +166,7 @@ fn a_batch_whole_after_its_step_began_shows_in_that_step() {
     // the step: its holder lets the batch go once the merge waits for it (bounded, should the merge not wait)
     std::thread::scope(|sc| {
         sc.spawn(move || {
-            let t = std::time::Instant::now();
-            while pipe.waits.load(Ordering::Relaxed) == 0 && t.elapsed() < std::time::Duration::from_secs(10) {
-                std::thread::yield_now();
-            }
+            pipe.until_waiting();
             drop(b);
         });
         ui.step(1.0 / 30.0);

@@ -354,8 +354,9 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   acquisition) are counted in the pipeline's counters only; at short time bases they are the limit of batch mode: 4
   A53 draw about 3 k frames/s at 10 us/div (estimate above), fewer than the acquisition delivers.
   Admission (ADR 0081, verified on the unit 2026-11-25; from fumingcaps' fork, release v0.2.1): the workers measure their time per frame (a moving average per
-  batch and mapping, folds included) and grant the frames they draw in 33 ms; a batch planned with more than 4 frames
-  arms at most that many (at least 5), and before it arms the thread waits, drawing with the workers, while they hold
+  batch and mapping of the drawing alone, `draw_range`; since #952 the folds of the maps into the set for the screen
+  are not in it) and grant the frames they draw in 33 ms; a batch planned with more than 4 frames arms at most that many
+  (at least 5), and before it arms the thread waits, drawing with the workers, while they hold
   the buffers it needs (at most 200 ms, then as before). Unit 2026-11-25 before it, 1 channel at 5 ns/div: about
   53,000 frames/s delivered, 6,400 in the picture, the four workers 96 % busy. With it `dropped` loses the batches
   without a buffer (expected near 0) and `acquired` (frames read) falls towards `used`; to measure on the unit:

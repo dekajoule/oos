@@ -320,9 +320,10 @@ const RETAINED: usize = 2 * crate::board::QUEUE_MAX + 2;
 #[cfg(test)]
 const TEST_POOL: usize = 64;
 
-/// What a frame costs a worker under the current mapping: a moving average over its batches of the time from taking
-/// a batch to handing its maps on, per frame it drew (folds included), in nanoseconds; 0 while none is measured. With
-/// it what it was measured on: the kind of drawing and the bytes of a record, for a new view's first grant.
+/// What a frame costs a worker under the current mapping: a moving average over its batches of the time its drawing
+/// of a batch took (`draw_range`, without the time `take_set` took), per frame it drew, in nanoseconds; 0 while none is
+/// measured. The folds of its maps (`stage`, the batch's publication) are not in it. With it what it was measured on:
+/// the kind of drawing and the bytes of a record, for a new view's first grant.
 #[derive(Default)]
 struct Cost {
     gen: u64,
@@ -873,6 +874,9 @@ pub struct Pipe {
     /// tests: the waits `await_due` began (a test's drawer finishes a batch only once the merge waits for it)
     #[cfg(test)]
     waits: AtomicUsize,
+    /// tests: rung under the mailbox's lock when `await_due` begins a wait (`Pipe::until_waiting`)
+    #[cfg(test)]
+    wait_began: Condvar,
     /// batches fed so far: the next one's number (`Batch::id`)
     fed: std::sync::atomic::AtomicU64,
     /// batches the helper may take frames of, oldest first
@@ -951,6 +955,8 @@ impl Pipe {
             whole: Default::default(),
             #[cfg(test)]
             waits: Default::default(),
+            #[cfg(test)]
+            wait_began: Default::default(),
             fed: Default::default(),
             open: Default::default(),
             live: Default::default(),
@@ -1334,6 +1340,21 @@ impl Pipe {
         self.counters.exclude_from(&self.counters.drawing, Cause::ObsoleteView, n);
     }
 
+    /// Tests: returns once `await_due` waits (10 s at most, should it not): a handshake under the mailbox's lock, which
+    /// `await_due` holds from its count of the wait until its sleep begins, so the wait is never missed.
+    #[cfg(test)]
+    fn until_waiting(&self) {
+        let end = Instant::now() + Duration::from_secs(10);
+        let mut mb = Mail::lock(&self.mail);
+        while self.waits.load(Ordering::Relaxed) == 0 {
+            let left = end.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return;
+            }
+            mb = self.wait_began.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
+        }
+    }
+
     fn view_now(&self) -> (Option<Arc<View>>, u64) {
         let s = lock(&self.view);
         (s.view.clone(), s.stamp)
@@ -1347,7 +1368,9 @@ impl Pipe {
     /// record too). A batch meant for a later step is not waited for, and none while every scan-out buffer is in use
     /// (the merge holds then anyway). `own_ns`: what the step's work after the wait, drawing and showing its picture
     /// take. Draws nothing and takes no core from the drawers; a step that waits is counted with the wait and whether
-    /// its batch came (`Ledger::merge_waited`). Returns whether a batch became whole during the wait.
+    /// its batch came (`Ledger::merge_waited`). Returns whether a batch became whole during the wait. Only a set of
+    /// the current view counts as whole: one of an older view is left out by the merge (`fold`, `Pipe::merge`), and
+    /// does not end the wait for a batch due under the current one.
     pub fn await_due(&self, own_ns: u64) -> bool {
         let Some(at) = self.steps.read() else { return false };
         let now = self.steps.now_ns();
@@ -1356,6 +1379,8 @@ impl Pipe {
         if ledger::output_full(ledger) {
             return false;
         }
+        let gen = lock(&self.view).view.as_ref().map(|v| v.gen);
+        let current = |mb: &Mail| mb.full.as_ref().is_some_and(|a| Some(a.gen) == gen);
         let t0 = Instant::now();
         let end = t0 + Duration::from_nanos(until - now);
         let mut mb = Mail::lock(&self.mail);
@@ -1363,15 +1388,18 @@ impl Pipe {
         loop {
             let due = mb.flight.iter().any(|&(_, d)| d == 0 || d <= at.next_ns);
             let left = end.saturating_duration_since(Instant::now());
-            if mb.full.is_some() || !due || left.is_zero() {
+            if current(&mb) || !due || left.is_zero() {
                 break;
             }
             waited = true;
             #[cfg(test)]
-            self.waits.fetch_add(1, Ordering::Relaxed);
+            {
+                self.waits.fetch_add(1, Ordering::Relaxed);
+                self.wait_began.notify_all();
+            }
             mb = self.whole.wait_timeout(mb, left).unwrap_or_else(std::sync::PoisonError::into_inner).0;
         }
-        let whole = waited && mb.full.is_some();
+        let whole = waited && current(&mb);
         drop(mb);
         if waited {
             ledger.merge_waited(whole, t0.elapsed().as_nanos().min(u64::MAX as u128) as u64);

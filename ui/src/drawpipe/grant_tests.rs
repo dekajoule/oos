@@ -1613,10 +1613,7 @@ fn a_batch_due_whose_last_share_is_drawn_after_the_step_began_shows_in_that_step
     let got = std::thread::scope(|s| {
         // the drawer finishes once the merge waits (bounded, should the merge not wait)
         s.spawn(|| {
-            let t = Instant::now();
-            while pipe.waits.load(Ordering::Relaxed) == 0 && t.elapsed() < Duration::from_secs(10) {
-                std::thread::yield_now();
-            }
+            pipe.until_waiting();
             let v = pipe.view_now().0.expect("a view");
             let mut a = take_set(&pipe.mail, &mut None, &v, 0);
             draw_range(&fed, &lease, r, &v, (&mut a, &mut || None), &mut Frame::default(), 0);
@@ -1630,6 +1627,49 @@ fn a_batch_due_whose_last_share_is_drawn_after_the_step_began_shows_in_that_step
     });
     assert_eq!((got.frames, got.target, got.px), (10, Some(11), 0), "in its step, the maps swapped in");
     assert_eq!((rec.first_late(), ledger.lateness(), ledger.merge_waits()), (None, (0, 0), (1, 1)));
+}
+
+// Break it catches (review of #959): the merge's wait for a due batch ended by a whole set of an older view, which the
+// merge leaves out: the batch due under the current view then showed one step later, once after a view change.
+#[test]
+fn a_set_of_an_older_view_does_not_end_the_wait_for_a_batch_due_under_the_current_one() {
+    let (pipe, c, steps) = slow_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    // a batch not aimed at a step, drawn under the first view, held by its last holder
+    let (_, old) = admit_and_feed_free(&pipe, c, 5);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    // another view (another delay), measured as the first; a batch due at step 11's start, its last five still drawn
+    pipe.set_view(Some(&Model { delay: 1e-6, ..Default::default() }), 970, 448);
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, None, 0), 1, 10_000);
+    let (rec, fed) = admit_and_feed(&pipe, c, 10);
+    assert_eq!(rec.target, Some(11), "due at step 11's start");
+    for _ in 0..5 {
+        assert!(pipe.help(&mut helper));
+    }
+    pipe.help_done(&mut helper);
+    let (r, lease) = fed.claim(5).expect("the last five");
+    step_11(steps);
+    assert_eq!(merge_once(&pipe), Merged::default(), "nothing whole yet");
+    // the older view's batch whole now: its set is for the screen, and the merge leaves it out
+    drop(old);
+    let got = std::thread::scope(|s| {
+        s.spawn(|| {
+            pipe.until_waiting();
+            let v = pipe.view_now().0.expect("a view");
+            let mut a = take_set(&pipe.mail, &mut None, &v, 0);
+            draw_range(&fed, &lease, r, &v, (&mut a, &mut || None), &mut Frame::default(), 0);
+            drop(lease);
+            drop(stage(&pipe.mail, fed.id, a.expect("a set"), c));
+            drop(fed);
+        });
+        assert!(pipe.await_due(0), "the older view's set did not end the wait: the batch came in it");
+        merge_once(&pipe)
+    });
+    assert_eq!((got.frames, got.target), (10, Some(11)), "the current view's batch in its step");
+    assert_eq!(ledger.merge_waits(), (1, 1));
 }
 
 // Break it catches: the merge waiting for a batch meant for a later step (planned whole after the next step begins),
