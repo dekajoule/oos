@@ -823,6 +823,14 @@ fn run(out: &HwShared) {
                 continue;
             }
             hide(&mut f, &now);
+            if c.hidden {
+                // the screen cannot see the trigger's edge in a channel it does not hold: the board says it. A frame
+                // of NORMAL was triggered; in AUTO the edge is there or the timeout made the frame (issue #1185)
+                let auto = sweep_set.is_none_or(|s| s.0);
+                let mut g = lock(out);
+                g.readings_stamp = g.stamp;
+                g.trig_fired = Some((g.trig_fired.map_or(1, |x| x.0 + 1), Some(edges.found || !auto)));
+            }
         }
         publish(out, f, seq);
         std::thread::sleep(Duration::from_millis(PERIOD_MS));
@@ -1311,6 +1319,8 @@ struct EdgeLog {
     far_other: u32,
     /// the last frame's points and its trigger point
     at: (usize, usize),
+    /// the last frame had the set slope's edge near the trigger point (the board's trigger fired there)
+    found: bool,
 }
 
 /// How far the edge may lie from the trigger point: 1 % of the frame, at least 16 points.
@@ -1327,6 +1337,7 @@ impl EdgeLog {
             _ => tpu::Slope::Rising,
         };
         let mut show = true;
+        self.found = false;
         match e {
             Some(i) if i.abs_diff(f.pre) > far(f.ch[ch].len()) => {
                 self.far.push(i as i64 - f.pre as i64);
@@ -1335,6 +1346,7 @@ impl EdgeLog {
                 show = false;
             }
             Some(i) => {
+                self.found = true;
                 self.offsets.push(i as i64 - f.pre as i64);
                 f.pre = i;
             }
@@ -1651,10 +1663,14 @@ mod tests {
         let mut rising = at((0..1000).map(|i| if i < 501 { -0.5 } else { 0.5 }).collect());
         assert!(log.align(&mut rising, 0, t, 1.0, 0));
         assert_eq!(rising.pre, 501);
+        // the edge the board fired on is what the screen cannot see in a channel it does not hold (issue #1185)
+        assert!(log.found);
         let mut falling = at((0..1000).map(|i| if i < 501 { 0.5 } else { -0.5 }).collect());
         assert!(!log.align(&mut falling, 0, t, 1.0, 1));
+        assert!(!log.found, "the other slope's edge is not the set one");
         let mut flat = at(vec![0.5; 1000]);
         assert!(log.align(&mut flat, 0, t, 1.0, 2));
+        assert!(!log.found, "no edge: the frame of the auto timeout");
         assert_eq!((log.missing, log.other), (2, 1));
     }
 }
