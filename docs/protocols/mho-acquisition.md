@@ -2014,6 +2014,12 @@ back afterwards. **Verified on the unit** where not marked otherwise; one unit, 
   11 (AUTO 0x6080, NORMAL 0x6800). 0x4060/0x4064 never change (0x4c4b40 / 0x61a8).
 - The TPU's time units: holdoff 4 ns (100 ns: 25, 1 us: 250, 8 ns: 2), pulse width 1 ns (100 ns: 100), the idle time
   of the Nth-edge trigger 4 ns (1 us: 250). OOS's DHO800/DHO900 conversion scaled by 1.6 at 2 GHz gives the same.
+- A channel that is off still triggers. **Seen on an MHO934 under the stock system** (issue #1185): with the trigger
+  on CH1, CH1 off and a signal on CH2, it did not trigger on CH2 (AUTO swept, NORMAL waited), and with every channel
+  off it triggered on the channel chosen; the sample rate at that time base stayed 500 MSa/s. Up to mho-dev-102 OOS
+  recorded only the channels on and triggered on the first of them instead; from mho-dev-103 it records the
+  trigger's channel also when it is off, finds the edge on it and leaves it off the screen (the channel's combination
+  as with it on, so at fast time bases the rate may be that of one channel more; **not yet verified on hardware**).
 
 ### 12.2 Start
 

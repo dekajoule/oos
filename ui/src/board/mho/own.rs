@@ -123,7 +123,7 @@ fn asked(out: &HwShared) -> Option<Asked> {
         return Some(Asked { hold: true, auto: false, single: false, vertical: None });
     }
     let w = g.want.as_ref()?;
-    let ch4 = w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == ff::CHANNEL + 1)).flatten();
+    let ch4 = w.own_seeded.then(|| w.chans.iter().find(|c| c.ch == ff::CHANNEL + 1 && !c.hidden)).flatten();
     let vertical = ch4.map(|c| Wanted {
         scale_nv: ff::grid_key(c.scale),
         offset_nv: super::screen_nv(c.vertical.offset),
@@ -823,6 +823,7 @@ mod tests {
             vertical: oos_hal::mho::vertical::Vertical { offset, ac: false, bw_mhz: 0 },
             gnd: false,
             fifty: false,
+            hidden: false,
         }];
         w.trig.level = level;
         w.own_seeded = true;

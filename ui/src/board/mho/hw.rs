@@ -158,6 +158,8 @@ struct Shown {
     offset: f64,
     gnd: bool,
     gain: f64,
+    /// recorded for the trigger only (`Chan::hidden`): its points leave the frame before it is published
+    hidden: bool,
 }
 
 impl Now {
@@ -172,6 +174,7 @@ impl Now {
                 offset: c.vertical.offset,
                 gnd: c.gnd,
                 gain: p.gain(c.ch),
+                hidden: c.hidden,
             })
             .collect();
         let peak = p.fpga.iter().any(|w| w.0 == 0x1004 && w.1 & oos_hal::mho::settings::PEAK_1004 != 0);
@@ -192,7 +195,15 @@ impl Now {
     /// the middle.
     fn recorded(s: &snapshot::Snapshot, depth: u32) -> Now {
         Now {
-            shown: vec![Shown { ch: s.channel, scale: s.scale, probe: 1.0, offset: 0.0, gnd: false, gain: 1.0 }],
+            shown: vec![Shown {
+                ch: s.channel,
+                scale: s.scale,
+                probe: 1.0,
+                offset: 0.0,
+                gnd: false,
+                gain: 1.0,
+                hidden: false,
+            }],
             dt: 10.0 * s.timebase / depth as f64,
             n: depth,
             depth,
@@ -791,13 +802,16 @@ fn run(out: &HwShared) {
             f.la = read_la(&mut bar, &mut sh, &mut c2h, &mut buf, &now, seq % 50 == 1);
         }
         if let Some(r) = ring.as_mut() {
+            hide(&mut f, &now);
             // the record ended when the board said it was done (`acquire_variant`), before its read-out
             r.push(&f, done.duration_since(t0).as_secs_f64());
             f = r.frame();
         } else if let Some((t, c)) = trig_set {
+            // the edge is found on the trigger's channel, also when it is only recorded for the trigger
             if !edges.align(&mut f, c.ch - 1, t, c.scale * c.probe, seq) {
                 continue;
             }
+            hide(&mut f, &now);
         }
         publish(out, f, seq);
         std::thread::sleep(Duration::from_millis(PERIOD_MS));
@@ -1415,6 +1429,14 @@ fn thin(words: &[u16], pre: u32, k: u32) -> (Vec<u16>, u32) {
 /// A frame of the channels shown from their read-out `words`: volts as the stock system decodes them (section 5, the
 /// screen's offset at mid-code) times the probe's ratio, 0 V with GND coupling, every `k`-th point, the trigger at its
 /// sample of the window.
+/// Takes the channels recorded for the trigger only (`Shown::hidden`) out of `f`.
+fn hide(f: &mut Frame, now: &Now) {
+    for c in now.shown.iter().filter(|c| c.hidden) {
+        f.ch[c.ch - 1] = Vec::new();
+        f.basic[c.ch - 1] = BasicStats::default();
+    }
+}
+
 fn frame(words: &[Vec<u16>; 4], now: &Now) -> Frame {
     let mut f = Frame { dt: now.dt, envelope: now.peak, ..Frame::default() };
     for c in &now.shown {
@@ -1443,7 +1465,7 @@ mod tests {
             vec![],
             vec![32768; 10_000],
         ];
-        let shown = |ch, gnd| Shown { ch, scale: 0.1, probe: 10.0, offset: -0.2, gnd, gain: 1.1 };
+        let shown = |ch, gnd| Shown { ch, scale: 0.1, probe: 10.0, offset: -0.2, gnd, gain: 1.1, hidden: false };
         let now = Now {
             shown: vec![shown(2, false), shown(4, true)],
             dt: 2e-7,
@@ -1461,6 +1483,14 @@ mod tests {
         assert!((f.ch[1][0] - 0.0).abs() < 1e-3 && (f.ch[1][9999] - 3.0).abs() < 1e-3);
         assert!(f.ch[3].iter().all(|&v| v == 0.0), "GND reads 0 V");
         assert_eq!((f.pre, f.dt, f.acq.1), (5000, 2e-7, 10_000));
+        // a channel recorded for the trigger only: in the frame for the edge's search, out of it before it is shown
+        let mut now = now;
+        now.shown[0].hidden = true;
+        let mut f = frame(&words, &now);
+        assert_eq!(f.ch[1].len(), 10_000, "the trigger's channel is there for the edge");
+        hide(&mut f, &now);
+        assert!(f.ch[1].is_empty() && !f.basic[1].valid);
+        assert_eq!(f.ch[3].len(), 10_000, "a channel shown stays");
     }
 
     // Break it catches: CH1's words taken for CH2 when both are recorded, a single channel's words split.

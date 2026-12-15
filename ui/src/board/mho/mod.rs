@@ -61,7 +61,8 @@ pub struct Want {
 
 /// One channel on: its number (1 to 4), its scale at the BNC in V/div, the probe's ratio (the frames are volts at the
 /// probe tip), offset at the BNC, AC coupling and bandwidth limit (`vertical::Vertical`), GND coupling (a flat line at
-/// 0 V, the board stays at DC) and 50 ohm (`vertical::fifty`: at the scales recorded).
+/// 0 V, the board stays at DC) and 50 ohm (`vertical::fifty`: at the scales recorded). `hidden`: a channel that is off
+/// but the trigger's source, recorded for the trigger and not shown (as the stock system triggers on it, issue #1185).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chan {
     pub ch: usize,
@@ -70,10 +71,11 @@ pub struct Chan {
     pub vertical: oos_hal::mho::vertical::Vertical,
     pub gnd: bool,
     pub fifty: bool,
+    pub hidden: bool,
 }
 
-/// The edge trigger: its channel (1 to 4; the first channel on when that one is off), its level in V at the probe tip
-/// and its slope.
+/// The edge trigger: its channel (1 to 4; recorded also when it is off, `Chan::hidden`), its level in V at the probe
+/// tip and its slope.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Trig {
     pub ch: usize,
@@ -113,8 +115,9 @@ impl Board for Mho {
     }
 
     fn want(&self, m: &Model) -> Self::Want {
+        // the trigger's channel is recorded also when it is off: the stock system triggers on it (issue #1185)
         let chans = (0..4)
-            .filter(|&c| m.ch[c].on)
+            .filter(|&c| m.ch[c].on || c == m.trig_src)
             .map(|c| {
                 let k = &m.ch[c];
                 let probe = (k.probe as f64).max(1e-9);
@@ -129,6 +132,7 @@ impl Board for Mho {
                     },
                     gnd: k.coupling == Coupling::Gnd,
                     fifty: k.coupling == Coupling::Dc50,
+                    hidden: !k.on,
                 }
             })
             .collect();
@@ -652,6 +656,22 @@ mod tests {
         // the limits measured on a unit (issue #4): a sine to 100 MHz, the other shapes to 25 MHz
         assert!(m.sine >= 100e6 && m.square >= 25e6 && m.ramp >= 25e6 && m.pulse >= 25e6);
         assert!(m.sine > m.square);
+    }
+
+    // Break it catches (issue #1185): the trigger's channel left out when it is off, so the board triggered on the
+    // first channel on while the screen named the other; a channel off that is not the trigger's recorded; the
+    // trigger's channel shown although it is off.
+    #[test]
+    fn the_triggers_channel_is_recorded_when_it_is_off_and_not_shown() {
+        let mut m = Model::default();
+        (m.ch[0].on, m.ch[1].on, m.ch[2].on, m.ch[3].on, m.trig_src) = (false, true, false, false, 0);
+        let w = Mho.want(&m);
+        let got: Vec<(usize, bool)> = w.chans.iter().map(|c| (c.ch, c.hidden)).collect();
+        assert_eq!(got, [(1, true), (2, false)]);
+        assert_eq!(w.trig.ch, 1);
+        m.trig_src = 1;
+        let got: Vec<(usize, bool)> = Mho.want(&m).chans.iter().map(|c| (c.ch, c.hidden)).collect();
+        assert_eq!(got, [(2, false)], "the trigger on a channel that is on");
     }
 
     fn at(v: f32) -> usize {
