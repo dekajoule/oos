@@ -601,14 +601,14 @@ mod tests {
             assert!(shared.lock().unwrap().cal_req.is_none(), "the first run's request is not replaced");
             assert_eq!(testkit::toast_text(&f.ui), Some("Self-cal is running"));
         }
-        f.ui.selfcal_remote("2", false);
+        f.ui.selfcal_remote("2", false).unwrap();
         assert!(shared.lock().unwrap().cal_req.is_none());
         // Cancel reaches the first run; once its result is taken, Start is offered again
         f.ui.activate(Item::CalCancel);
         assert!(shared.lock().unwrap().cal_cancel);
         shared.lock().unwrap().cal_result = Some(Err("cancelled".into()));
         // a start between the posted result and the frame that takes it neither clears the result nor runs again
-        f.ui.selfcal_remote("2", false);
+        f.ui.selfcal_remote("2", false).unwrap();
         assert!(shared.lock().unwrap().cal_req.is_none(), "no second run before the result is taken");
         assert!(shared.lock().unwrap().cal_result.is_some(), "the first run's result is kept");
         f.ui.cal_poll();
@@ -808,7 +808,7 @@ mod tests {
         let mut f = Fixture::new("cal");
         let shared: crate::board::HwShared = Default::default();
         f.swap(Ui::new(Source::Hw { shared: shared.clone(), seen: 0 }));
-        f.ui.selfcal_remote("1", false);
+        f.ui.selfcal_remote("1", false).unwrap();
         // the acquisition thread takes the request (hw.rs) and has not reported progress yet
         assert!(shared.lock().unwrap().cal_req.take().is_some());
         f.ui.close_begin(PowerAction::Off);
@@ -827,7 +827,7 @@ mod tests {
         let mut f = Fixture::new("caldrop");
         let shared: crate::board::HwShared = Default::default();
         f.swap(Ui::new(Source::Hw { shared: shared.clone(), seen: 0 }));
-        f.ui.selfcal_remote("1", false);
+        f.ui.selfcal_remote("1", false).unwrap();
         f.ui.close_begin(PowerAction::Restart);
         assert!(shared.lock().unwrap().cal_req.is_none(), "dropped");
         std::fs::write(f.dir.join("tmp/oos-usb.closed"), "idle\n").unwrap();

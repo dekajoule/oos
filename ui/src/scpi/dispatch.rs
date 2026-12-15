@@ -663,15 +663,18 @@ impl Scpi {
             if kw(nodes[1], "STATus") && query {
                 return Some(t(&ui.cal_status_text()));
             }
-            // :CALibrate:STARt 0..n[,ZERO]   (0 = all channels of the model, n its last; the inputs must be disconnected)
+            // :CALibrate:STARt 0..n[,ZERO]   (0 = all channels of the model, n its last, a larger number n too; the
+            // inputs must be disconnected). Anything else is -224 and starts nothing (#1192).
             if kw(nodes[1], "STARt") && !query {
                 let mut it = arg.split(',');
-                let ch = it.next().unwrap_or("0").trim();
-                ui.selfcal_remote(ch, it.next().is_some_and(|z| kw(z.trim(), "ZERO")));
+                let ch = it.next().unwrap_or("").trim();
+                if ui.selfcal_remote(ch, it.next().is_some_and(|z| kw(z.trim(), "ZERO"))).is_err() {
+                    self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
+                }
                 return Some(None);
             }
             if kw(nodes[1], "CANCel") && !query {
-                ui.selfcal_remote("cancel", false);
+                ui.selfcal_remote_cancel();
                 return Some(None);
             }
         }

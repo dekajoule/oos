@@ -59,3 +59,26 @@ fn idn_with_a_build_file_keeps_four_fields() {
     assert_eq!(build_of(" \n"), None);
     assert_eq!(build_of(",;\n"), None);
 }
+
+// Break it catches (#1192): `:CALibrate:STARt` with a channel that is not a number (a typo such as `CH2`, an empty or
+// negative one) running All without an error; the error lost while the start is refused; a number above the model's
+// channels refused instead of running its last channel.
+#[test]
+fn a_self_cal_start_without_a_channel_number_is_refused() {
+    let shared: crate::board::HwShared = Default::default();
+    let mut ui = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+    let mut s = Scpi::open(0);
+    let cv = Canvas::new(crate::ui::W, crate::ui::H);
+    for bad in ["CH2", "-1", "2.0", "CH2,ZERO", ""] {
+        line(&mut s, &mut ui, &cv, format!(":CALibrate:STARt {bad}").trim_end());
+        let want = format!("-224,\"Illegal parameter value\" {bad}");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), want, "{bad:?}");
+        assert!(shared.lock().unwrap().cal_req.is_none(), "{bad:?} started a run");
+        assert_eq!(line(&mut s, &mut ui, &cv, ":CALibrate:STATus?"), "idle", "{bad:?}");
+    }
+    line(&mut s, &mut ui, &cv, ":CALibrate:STARt 9");
+    assert_eq!(line(&mut s, &mut ui, &cv, ":SYSTem:ERRor?"), "0,\"No error\"");
+    assert_eq!(shared.lock().unwrap().cal_req.as_ref().unwrap().0, vec![crate::model::n_ch() - 1]);
+    line(&mut s, &mut ui, &cv, ":CALibrate:CANCel");
+    assert!(shared.lock().unwrap().cal_cancel);
+}

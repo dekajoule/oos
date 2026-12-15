@@ -499,7 +499,7 @@ The switch of the logic analyser, its command and its place in a setup file. It 
 | `:LA:STATe[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `la` (on) | LA | The logic analyser, where the model has the LA port: its 16 lines are recorded with the channels. `ENABle` is another name of `STATe`. |
 <!-- settings:la:end -->
 
-`:IDENtify?` returns the app's signal identification. Calibration commands `:CALibrate:STARt 0..n[,ZERO]` (0 = all channels of the model, n = its number of channels; a larger number means channel n), `:CALibrate:STATus?`, `:CALibrate:CANCel` operate the self-calibration workflow; start requires the appropriate disconnected-input setup. They are not passive diagnostic reads.
+`:IDENtify?` returns the app's signal identification. Calibration commands `:CALibrate:STARt 0..n[,ZERO]` (0 = all channels of the model, n = its number of channels; a larger number means channel n; anything that is not a whole number from 0 up, such as `CH2`, `-1`, `2.0` or no argument, is `-224,"Illegal parameter value"` and starts nothing), `:CALibrate:STATus?`, `:CALibrate:CANCel` operate the self-calibration workflow; start requires the appropriate disconnected-input setup. They are not passive diagnostic reads.
 
 `:SYSTem:STATe?`'s `dma timeouts` counts C2H transfers that fail with a timeout: mandatory analog reads,
 raw replays, STOP views and final reads, roll/scan chunks, segment stamps and waveforms, and optional LA,

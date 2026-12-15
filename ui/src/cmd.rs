@@ -136,7 +136,12 @@ pub fn run(ui: &mut Ui, line: &str) -> Out {
         "close" => ui.script_close(),
         "holdsave" if w.len() > 1 => ui.hold_save(num(w[1]).into()),
         "holdsetup" if w.len() > 1 => ui.hold_setup(num(w[1]).into()),
-        "selfcal" if w.len() > 1 => ui.selfcal_remote_full(w[1], w[2..].contains(&"zero"), w[2..].contains(&"adc")),
+        "selfcal" if w.get(1) == Some(&"cancel") => ui.selfcal_remote_cancel(),
+        "selfcal" if w.len() > 1 => {
+            if let Err(e) = ui.selfcal_remote_full(w[1], w[2..].contains(&"zero"), w[2..].contains(&"adc")) {
+                eprintln!("oos-ui: {}: {}", line.trim(), e);
+            }
+        }
         "storedir" if w.len() > 1 => ui.files.dir = w[1].into(),
         "textsize" if w.len() > 1 => match TEXT_SIZES.iter().find(|t| t.name().eq_ignore_ascii_case(w[1])) {
             Some(&t) => ui.m.text_size = t,

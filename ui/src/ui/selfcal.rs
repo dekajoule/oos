@@ -198,23 +198,30 @@ impl Ui {
         self.cal_status()
     }
 
-    /// Remote test hook (`/tmp/oos-ui.ctl`: `selfcal 0..n [zero]` with n the channels of the model, `selfcal cancel`):
-    /// starts without the dialog.
-    pub fn selfcal_remote(&mut self, arg: &str, zero: bool) {
+    /// Remote start (`:CALibrate:STARt`, the control FIFO's `selfcal 0..n [zero] [adc]`, n the channels of the
+    /// model): starts without the dialog. An argument that is not a channel number starts nothing and changes nothing
+    /// on the page (#1192): a run of All takes up to about 80 minutes, a typo must not start it.
+    pub fn selfcal_remote(&mut self, arg: &str, zero: bool) -> Result<(), String> {
         self.selfcal_remote_full(arg, zero, false)
     }
 
     /// `selfcal_remote` with the ADC core calibration.
-    pub fn selfcal_remote_full(&mut self, arg: &str, zero: bool, adc: bool) {
+    pub fn selfcal_remote_full(&mut self, arg: &str, zero: bool, adc: bool) -> Result<(), String> {
+        let n = n_ch();
+        let Some(ch) = Self::cal_ch_arg(arg, n) else {
+            return Err(format!("{arg:?} is not a channel: 0 for All, 1 to {n} for one"));
+        };
         self.cal.adc = adc;
-        if arg == "cancel" {
-            self.cal_activate(Item::CalCancel);
-            return;
-        }
-        self.cal.ch = Self::cal_ch_arg(arg, n_ch());
+        self.cal.ch = ch;
         self.cal.zero = zero;
         self.cal.armed = Some(self.now);
         self.cal_activate(Item::CalStart);
+        Ok(())
+    }
+
+    /// Remote cancel (`:CALibrate:CANCel`, `selfcal cancel`): as Cancel on the page.
+    pub fn selfcal_remote_cancel(&mut self) {
+        self.cal_activate(Item::CalCancel);
     }
 
     /// Close begins (drain.rs): a run the acquisition thread has not taken yet is dropped, one still measuring is
@@ -244,10 +251,10 @@ impl Ui {
         (ch as i32 + d).rem_euclid(channels as i32 + 1) as usize
     }
 
-    /// The channel of the remote start (`selfcal`, `:CALibrate:STARt`): 0 or text that is not a number = All, a number
-    /// above the model's channels its last channel.
-    fn cal_ch_arg(arg: &str, channels: usize) -> usize {
-        arg.parse::<usize>().unwrap_or(0).min(channels)
+    /// The channel of the remote start (`selfcal`, `:CALibrate:STARt`): 0 = All, a number above the model's channels
+    /// its last channel; anything else (empty, negative, `CH2`, `2.0`) is none.
+    fn cal_ch_arg(arg: &str, channels: usize) -> Option<usize> {
+        arg.parse::<usize>().ok().map(|c| c.min(channels))
     }
 
     /// The channel indices a run calibrates: every channel of the model for All, else the one chosen.
@@ -336,17 +343,45 @@ mod tests {
             for c in 1..=n {
                 assert_eq!(Ui::cal_plan(c, channels), vec![c - 1], "{model}");
             }
-            // a remote number above the model's channels is its last one, text is All
-            assert_eq!(Ui::cal_ch_arg("4", channels), n, "{model}");
-            assert_eq!(Ui::cal_ch_arg("9", channels), n, "{model}");
-            assert_eq!(Ui::cal_ch_arg("x", channels), 0, "{model}");
+            // a remote number above the model's channels is its last one; what is not a number is no channel (#1192)
+            assert_eq!(Ui::cal_ch_arg("0", channels), Some(0), "{model}");
+            assert_eq!(Ui::cal_ch_arg("1", channels), Some(1), "{model}");
+            assert_eq!(Ui::cal_ch_arg("4", channels), Some(n), "{model}");
+            assert_eq!(Ui::cal_ch_arg("9", channels), Some(n), "{model}");
+            for bad in ["x", "", "CH2", "-1", "2.0", " 2"] {
+                assert_eq!(Ui::cal_ch_arg(bad, channels), None, "{model} {bad:?}");
+            }
         }
         // the page and the remote start take the unit's model (the host's is a DHO924S)
         let shared: crate::board::HwShared = Default::default();
         let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
         assert_eq!(u.cal_options(Item::CalCh).unwrap().len(), n_ch() + 1);
-        u.selfcal_remote("0", false);
+        u.selfcal_remote("0", false).unwrap();
         assert_eq!(crate::wave::hw(&shared).cal_req.as_ref().unwrap().0, (0..n_ch()).collect::<Vec<_>>());
+    }
+
+    // Break it catches (#1192): a remote start with a channel that is not a number running All (up to about
+    // 80 minutes), or leaving the page's Channels, AFE zero and ADC cores changed by the refused start; a number above
+    // the model's channels not running its last one.
+    #[test]
+    fn a_remote_start_without_a_channel_number_starts_nothing() {
+        let shared: crate::board::HwShared = Default::default();
+        let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        u.cal.ch = 1;
+        let e = u.selfcal_remote_full("CH2", true, true).unwrap_err();
+        assert_eq!(e, format!("\"CH2\" is not a channel: 0 for All, 1 to {} for one", n_ch()));
+        // the control FIFO's line, as `:CALibrate:STARt` (scpi/tests/system.rs)
+        for bad in ["CH2", "-1", "2.0", "all", "x1"] {
+            crate::cmd::run(&mut u, &format!("selfcal {bad} zero adc"));
+            assert!(crate::wave::hw(&shared).cal_req.is_none(), "{bad:?} started a run");
+            assert_eq!((u.cal.ch, u.cal.zero, u.cal.adc, u.cal.armed), (1, false, false, None), "{bad:?}");
+            assert!(!u.cal.busy && !u.cal_owned(), "{bad:?}");
+        }
+        crate::cmd::run(&mut u, "selfcal 9 zero");
+        assert_eq!(crate::wave::hw(&shared).cal_req.as_ref().unwrap().0, vec![n_ch() - 1]);
+        assert!(u.cal.zero && !u.cal.adc);
+        crate::cmd::run(&mut u, "selfcal cancel");
+        assert!(crate::wave::hw(&shared).cal_cancel);
     }
 
     #[test]
