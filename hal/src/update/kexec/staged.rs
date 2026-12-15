@@ -176,8 +176,8 @@ fn reconcile_locked(
     settle(path, st, &cur, open).map_err(|why| Failed { pending: true, why })
 }
 
-/// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about the install of `build` (the running
-/// build) that returned an error: `reconcile` decides from the card, not from the error text. A complete recovery
+/// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about the install of `build` (the build the
+/// handoff's signed header names, which its mark and a cut install recorded) that returned an error: `reconcile` decides from the card, not from the error text. A complete recovery
 /// stays, an incomplete write goes back to the previous build, nothing pending leaves the card alone. The handoff of
 /// `build` is refused only when that settled; when `reconcile` failed the mark stays, so the next OOS start tries again.
 /// Settlement and refusal run under one update lock, but the install released it when it returned its error: another

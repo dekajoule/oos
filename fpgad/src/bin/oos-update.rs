@@ -1015,8 +1015,11 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
             r.written
         }
         Err(e) => {
-            // settled from the card, not from the error text (`kexec::staged::settle_failed_install`)
-            let m = kexec::staged::settle_failed_install(p, &build, &e, || Ok(c));
+            // settled from the card, not from the error text (`kexec::staged::settle_failed_install`), for the build
+            // the handoff's signed header names: the one its mark and a cut install recorded in the state (the
+            // running build when the header does not verify, which ends the install before anything is written)
+            let named = pkg::verify_header(&pk, &keys).map_or_else(|_| build.clone(), |h| h.manifest.build);
+            let m = kexec::staged::settle_failed_install(p, &named, &e, || Ok(c));
             notice(&m);
             // kept in RAM until the next start: what damaged it shows in the bytes
             tell(&format!("the handoff stays at {} until the next start", file));

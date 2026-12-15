@@ -187,7 +187,9 @@ If the install that follows the kexec start fails, OOS reads the card to decide 
 `recovery` image that was written and read back whole is kept, also when saving the update state failed afterwards:
 the rollback slot stays and the next start counts it as a trial. A write that did not finish is reconciled back: the
 previous build is written to `recovery` again. If the card cannot be read to settle this, nothing is changed and the
-next OOS start tries again. This is covered by host tests only; it has not been verified on a unit.
+next OOS start tries again. Only the failed update's own kexec restart is cleared: another update prepared in the
+moment between the failed install and this check keeps its restart, and the message names it. This is covered by host
+tests only; it has not been verified on a unit.
 Staged installs are host-tested only and still need unit validation.
 The transaction and interruption rules are in
 [the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).
