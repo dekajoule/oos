@@ -2020,6 +2020,11 @@ back afterwards. **Verified on the unit** where not marked otherwise; one unit, 
   recorded only the channels on and triggered on the first of them instead; from mho-dev-103 it records the
   trigger's channel also when it is off, finds the edge on it and leaves it off the screen (the channel's combination
   as with it on, so at fast time bases the rate may be that of one channel more; **not yet verified on hardware**).
+  The stock system records the trigger's channel too: `tools/mho-settings.py` left the trigger on CH1 up to
+  mho-dev-103, and its recordings hold CH2, CH3 and CH4 alone at 2 GSa/s at 2 ns/div where CH1 alone has 4 GSa/s
+  (an MHO934 and an MHO954; under the stock system each channel alone with the trigger on it shows 4 GSa/s, issue
+  #1186). From mho-dev-104 the tool puts the trigger on the first channel on, and `--singles-only` records each
+  channel alone again (`/oos/mho-singles.txt`, laid over the earlier recording).
 
 ### 12.2 Start
 

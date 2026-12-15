@@ -4,7 +4,8 @@
 """Record what the stock MHO900 system sets for each setting, for OOS to set the same
 (docs/protocols/mho-acquisition.md, section 7).
 
-  mho-settings.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--yes] [--quick] [--extended | --trigger-only | --fifty-only]
+  mho-settings.py <scope-ip> [--adb-port 55555] [--scpi-port 5555] [--yes] [--quick]
+                  [--extended | --trigger-only | --fifty-only | --singles-only]
 
 Needs tools/mho-check.py next to it (its adb, SCPI, trace and register helpers) and the same set-up: network adb as
 root, SCPI on port 5555, the stock system running. Nothing may be connected to the inputs.
@@ -28,7 +29,10 @@ impedance. Last, for each channel alone with the trigger on it, the edge trigger
 scale, once with an offset and once on the falling slope: the TPU's level words then show the gain the stock system
 converts the level with. About 30 minutes more. --trigger-only takes only those trigger steps (about 6 minutes),
 --fifty-only only the 50 ohm steps (about 10 minutes) into a file of its own, mho-fifty-<model>-<date>.txt, which OOS
-reads as /oos/mho-fifty.txt next to an earlier recording.
+reads as /oos/mho-fifty.txt next to an earlier recording. --singles-only only each channel alone at every time base,
+with the trigger on it (about 8 minutes), into mho-singles-<model>-<date>.txt, which OOS reads as /oos/mho-singles.txt
+over an earlier recording: recordings before mho-dev-104 left the trigger on CH1, and the stock system then recorded
+CH2, CH3 and CH4 alone at the rate of two channels (issue #1186).
 
 Then it sets everything back, the depth included. About 12 minutes (--quick: fewer time bases, about 6). It writes
 mho-settings-<model>-<date>.txt; its last part, after `---- oos settings ----`, is what OOS reads.
@@ -68,9 +72,12 @@ def load_check():
 
 def channels_commands(on):
     """SCPI lines that leave exactly the channels in `on` switched on (each switched on before the others go off, so
-    that one channel is always on)."""
+    that one channel is always on), and the edge trigger on the first of them. The stock system goes on recording the
+    trigger's channel when it is off: with the trigger left on CH1, CH2 alone was recorded at 2 GSa/s where CH2 alone
+    with its own trigger takes 4 GSa/s (an MHO934 and an MHO954, issues #1185 and #1186)."""
     return ([f":CHANnel{n}:DISPlay ON" for n in on]
-            + [f":CHANnel{n}:DISPlay OFF" for n in (1, 2, 3, 4) if n not in on])
+            + [f":CHANnel{n}:DISPlay OFF" for n in (1, 2, 3, 4) if n not in on]
+            + [f":TRIGger:EDGE:SOURce CHANnel{on[0]}"])
 
 
 def plan(quick=False):
@@ -159,6 +166,18 @@ def extended_plan():
     return steps
 
 
+def singles_plan(quick=False):
+    """[(name, [SCPI commands], read the ADCs)] of --singles-only: each channel alone (the trigger on it) at every time
+    base, the ADCs read at the first, as `plan` has them."""
+    steps = []
+    for name, commands, read_adc in plan(quick)[1:]:
+        if name.startswith("CH1-4"):
+            break
+        if " scale=" not in name:
+            steps.append((name, commands, read_adc))
+    return steps
+
+
 def fifty_plan():
     """[(name, [SCPI commands], read the ADCs)] of the 50 ohm steps: for each channel alone at 200 us/div and 10 k
     points, at every scale first 1 Mohm (`CHn_impedance=OMEG_at=S`), then the switch to 50 ohm (`CHn_impedance=FIFTy
@@ -215,6 +234,9 @@ def main():
                     "channels at several time bases and the trigger level at every scale (about 20 minutes more)")
     ap.add_argument("--trigger-only", action="store_true",
                     help="only the trigger level at every scale of each channel (about 6 minutes)")
+    ap.add_argument("--singles-only", action="store_true",
+                    help="only each channel alone at every time base, the trigger on it, into "
+                    "mho-singles-<model>-<date>.txt (about 8 minutes)")
     ap.add_argument("--fifty-only", action="store_true",
                     help="only 50 ohm at every scale of each channel, into mho-fifty-<model>-<date>.txt (about 10 "
                     "minutes)")
@@ -238,6 +260,9 @@ def main():
     elif a.fifty_only:
         steps, a.extended = plan(a.quick)[:1] + fifty_plan(), True
         minutes = 10
+    elif a.singles_only:
+        steps = plan(a.quick)[:1] + singles_plan(a.quick)
+        minutes = 4 if a.quick else 8
     else:
         steps = plan(a.quick) + (extended_plan() + trigger_plan() if a.extended else [])
         minutes = (6 if a.quick else 15) + (30 if a.extended else 0)
@@ -303,10 +328,11 @@ def main():
         MC.restore(scpi, rep, keep, cmds)
         out += [f"{s} {k} {t}: {d}" for k, t, s, d in rep.results]
     out.append(f"took {time.time() - t_start:.0f} s")
-    target = "/oos/mho-fifty.txt" if a.fifty_only else "/oos/mho-settings.txt"
+    kind = "mho-fifty" if a.fifty_only else "mho-singles" if a.singles_only else "mho-settings"
+    target = f"/oos/{kind}.txt"
     out += ["", f"The part below is for OOS (copy the file to the scope as {target}); please leave it "
             "as it is.", *part, "end"]
-    fname = f"{'mho-fifty' if a.fifty_only else 'mho-settings'}-{model}-{datetime.datetime.now():%Y%m%d-%H%M%S}.txt"
+    fname = f"{kind}-{model}-{datetime.datetime.now():%Y%m%d-%H%M%S}.txt"
     with open(fname, "w") as f:
         f.write("\n".join(out) + "\n")
     print(f"written: {fname} - please attach it to the GitHub issue")

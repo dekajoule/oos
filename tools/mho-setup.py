@@ -33,6 +33,7 @@ FILES = [
     ("mho-settings-", "mho-settings.txt", True),
     ("mho-afe-init-", "mho-afe-init.txt", False),
     ("mho-fifty-", "mho-fifty.txt", False),
+    ("mho-singles-", "mho-singles.txt", False),
     ("mho-modulation-", "mho-modulation.txt", False),
 ]
 SSH = ["-o", "ConnectTimeout=10"]

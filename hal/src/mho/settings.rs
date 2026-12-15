@@ -594,6 +594,21 @@ impl Settings {
     }
 
     /// The settings whose names start with `prefix` followed by a number, by that number.
+    /// Lays a recording of each channel alone at every time base over this one (`tools/mho-settings.py
+    /// --singles-only`): for every channel `other` holds time bases of, its time bases and its `alone` setting here are
+    /// replaced by `other`'s; the rest (scales, combinations, offsets) stays. Recordings before mho-dev-104 left the
+    /// trigger on CH1, and the stock system then recorded CH2 to CH4 alone at the rate of two channels (issue #1186).
+    /// Returns the channels replaced.
+    pub fn overlay_singles(&mut self, other: Settings) -> Vec<usize> {
+        let chans: Vec<usize> = (1..=4).filter(|&c| !other.steps(c, "tdiv").is_empty()).collect();
+        let single = |name: &str| {
+            chans.iter().any(|c| name.starts_with(&format!("CH{}_tdiv=", c)) || name == format!("CH{}_alone", c))
+        };
+        self.list.retain(|x| !single(&x.name));
+        self.list.extend(other.list.into_iter().filter(|x| single(&x.name)));
+        chans
+    }
+
     fn named(&self, prefix: &str) -> Vec<(f64, &Setting)> {
         let mut v: Vec<(f64, &Setting)> = self
             .list
@@ -667,6 +682,29 @@ mod tests {
             "end\n".to_string(),
         ]
         .concat()
+    }
+
+    // Break it catches (issue #1186): a channel's time bases from the older recording kept next to the new ones (the
+    // nearest then one of either), a channel the new recording does not hold dropped, the scales replaced too.
+    #[test]
+    fn a_recording_of_each_channel_alone_replaces_its_time_bases_only() {
+        let mut s = Settings::parse(&file()).unwrap();
+        let st = |t: &str, r: &str| format!("on1=0 on2=1 tdiv={} srate={} mdepth=1.0000E+04", t, r);
+        let singles = "x\n---- oos settings ----\nformat 1\nmodel MHO934\nhwcode 3\n".to_string()
+            + &setting("CH2_alone", &st("1e-6", "4e9"), &[], false, &[])
+            + &setting("CH2_tdiv=5e-9", &st("5e-9", "4e9"), &[(0x10d0, 0x8001)], true, &[])
+            + "end\n";
+        let scales_before = s.steps(2, "scale").len();
+        let others_before: Vec<String> =
+            s.list.iter().filter(|x| !x.name.starts_with("CH2_")).map(|x| x.name.clone()).collect();
+        assert_eq!(s.overlay_singles(Settings::parse(&singles).unwrap()), [2]);
+        let tdivs: Vec<f64> = s.steps(2, "tdiv").into_iter().map(|x| x.0).collect();
+        assert_eq!(tdivs, [5e-9]);
+        assert_eq!(s.get("CH2_alone").and_then(|x| x.num("srate")), Some(4e9));
+        assert_eq!(s.steps(2, "scale").len(), scales_before);
+        let others: Vec<String> =
+            s.list.iter().filter(|x| !x.name.starts_with("CH2_")).map(|x| x.name.clone()).collect();
+        assert_eq!(others, others_before);
     }
 
     #[test]

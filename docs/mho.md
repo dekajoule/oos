@@ -522,6 +522,11 @@ measures at that one setting: the probe compensation signal on the snapshot's ch
    the recorded scale only; from mho-dev-68 at every scale `--extended` or `--fifty-only` recorded), from mho-dev-35 on the counter, generator 1 (square, noise, DC), roll and the logic
    analyser (protocols/mho-acquisition.md, section 11), and generator 2 like generator 1 (Gen 2 on the generator
    page, `:SOURce2:...`; section 12.5).
+   A recording made before mho-dev-104 left the trigger on CH1, so it holds CH2, CH3 and CH4 alone at the rate of two
+   channels (2 GSa/s where CH1 alone has 4 GSa/s, issue #1186). `mho-settings.py --singles-only` (about 8 minutes,
+   under the stock system) records each channel alone again with the trigger on it; copy the file to the scope as
+   `/oos/mho-singles.txt` (or put it into the `mho-setup-*` folder and run `mho-setup.py <scope-ip> install`): OOS
+   takes each channel's time bases from it and everything else from `/oos/mho-settings.txt`.
 
 What `mho-start` does, step by step, is in protocols/mho-acquisition.md section 10; `--dry` lists every step without
 touching the board. Only that setting is measured: the scale, time base and trigger keys still act on the demo's

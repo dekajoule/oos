@@ -16,7 +16,22 @@ class Steps(unittest.TestCase):
         self.assertEqual(len(ms.COMBOS), 15)
         cmds = ms.channels_commands((2, 4))
         self.assertEqual(cmds[:2], [":CHANnel2:DISPlay ON", ":CHANnel4:DISPlay ON"])
-        self.assertEqual(cmds[2:], [":CHANnel1:DISPlay OFF", ":CHANnel3:DISPlay OFF"])
+        self.assertEqual(cmds[2:4], [":CHANnel1:DISPlay OFF", ":CHANnel3:DISPlay OFF"])
+        # the trigger on a channel that is on: the stock system records the trigger's channel too (issue #1186)
+        self.assertEqual(cmds[4:], [":TRIGger:EDGE:SOURce CHANnel2"])
+
+    # Break it catches (issue #1186): --singles-only recording the scales too (minutes more), a channel left out, the
+    # trigger left on another channel than the one alone.
+    def test_the_singles_are_each_channel_alone_at_every_time_base_with_its_trigger(self):
+        steps = ms.singles_plan()
+        names = [n for n, _, _ in steps]
+        self.assertEqual(len(steps), 4 * (1 + len(ms.TIMEBASES) + 1))
+        self.assertFalse(any(" scale=" in n or n.startswith("CH1-4") for n in names))
+        for n in (1, 2, 3, 4):
+            alone = dict((x, c) for x, c, _ in steps)[f"CH{n} alone"]
+            self.assertIn(f":TRIGger:EDGE:SOURce CHANnel{n}", alone)
+            self.assertIn(f"CH{n} tdiv=2e-9", names)
+        self.assertEqual(sum(r for _, _, r in steps), 4, "the ADCs read once per channel")
 
     def test_the_plan_reads_the_adcs_where_the_sampling_changes_only(self):
         steps = ms.plan()

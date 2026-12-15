@@ -33,6 +33,9 @@ const SNAPSHOT: &str = "/oos/mho-snapshot.txt";
 const SETTINGS: &str = "/oos/mho-settings.txt";
 /// 50 ohm at every scale, when it was recorded on its own (`tools/mho-settings.py --fifty-only`)
 const FIFTY: &str = "/oos/mho-fifty.txt";
+/// Each channel alone at every time base with the trigger on it, recorded on its own (`tools/mho-settings.py
+/// --singles-only`): replaces those of `SETTINGS` (`Settings::overlay_singles`, issue #1186)
+const SINGLES: &str = "/oos/mho-singles.txt";
 /// With this file there, the time bases up to 20 us/div record at 4 GSa/s, thinned (`settings::plan_fast`), instead of
 /// at their own rate (`settings::plan`). On an MHO98 (mho-dev-26, issue #491) their own rate held the trigger better
 /// (the edge at the trigger point at every rate, 100 ns/div to 200 us/div), so it is the default.
@@ -429,6 +432,14 @@ fn open(status: &dyn Fn(String)) -> Option<(snapshot::Snapshot, Option<Settings>
         match Settings::parse(&t) {
             Ok(f) => st.list.extend(f.list.into_iter().filter(|x| x.name.contains("_impedance=FIFTy"))),
             Err(e) => status(format!("{}: {}; 50 ohm as {} has it", FIFTY, e, SETTINGS)),
+        }
+    }
+    if let (Some(st), Some(t)) = (settings.as_mut(), std::fs::read_to_string(SINGLES).ok()) {
+        match Settings::parse(&t) {
+            Ok(f) => {
+                eprintln!("oos-ui mho: {}: the time bases of CH{:?} alone from it", SINGLES, st.overlay_singles(f))
+            }
+            Err(e) => status(format!("{}: {}; each channel alone as {} has it", SINGLES, e, SETTINGS)),
         }
     }
     let bar = match Bar1::open_len(acq::WINDOW_USED) {
