@@ -171,6 +171,46 @@ fn a_bus_trigger_on_a_peak_frame_from_the_codes_equals_the_decoded_frame() {
     assert!(at(&m).is_some(), "by the means of neighbours the data byte 0x30 is found");
 }
 
+// Break it catches (#1193): a trigger type with a time condition measured from the read-out words in another part of
+// the record than on the decoded frame: the offset of the search window into the words (`CodeSamples::window`) left
+// out, taken twice or counted from the other end. The window of `trigger_point_in` begins well after sample 0 here
+// (the hardware point in the middle of 100,000 points, a span of a few ms at 2.5 MSa/s), and the event is only near
+// the hardware point, so a window read from another place finds none.
+#[test]
+fn a_pulse_runt_or_slope_trigger_from_the_codes_reads_the_window_where_the_decoded_frame_does() {
+    let (n, at) = (100_000usize, 200usize);
+    let pre = n / 2;
+    // CH1 at -1 V, with near the hardware point: a 4 us pulse to +1 V, a runt to 0 V, a rise to +1 V in 8 us
+    let pulse = |_k: usize, _c: usize, i: usize| if (pre + at..pre + at + 10).contains(&i) { 1.0 } else { -1.0 };
+    let runt = |_k: usize, _c: usize, i: usize| if (pre + at..pre + at + 10).contains(&i) { 0.0 } else { -1.0 };
+    let rise = |_k: usize, _c: usize, i: usize| (-1.0 + (i as f64 - (pre + at) as f64) / 10.0).clamp(-1.0, 1.0);
+    for (ty, sig, (level, level2), want) in [
+        (TrigType::Pulse, &pulse as &dyn Fn(usize, usize, usize) -> f64, (0.0, 0.0), pre + at + 10),
+        (TrigType::Runt, &runt, (0.5, -0.5), pre + at + 10),
+        (TrigType::Slope, &rise, (0.5, -0.5), pre + at + 15),
+    ] {
+        let (bytes, _, s, mut p) = frames_of(1, n as u32, 1, sig);
+        p.rate = 2_500_000;
+        let mut m = measured(1e-5, 1);
+        (m.trig_type, m.trig_src, m.trig_pol, m.slope) = (ty, 0, Pol::Pos, Slope::Rise);
+        (m.trig_level, m.trig_level2, m.trig_when, m.trig_t1) = (level, level2, WhenKind::Lt, 20e-6);
+        let f = crate::board::dho::hw::decode(&bytes, &s, &p, 0);
+        let mut g = Frame::default();
+        let lay = crate::board::dho::hw::codes_into(&bytes, &s, &p, 0, &mut g).expect("raw frame");
+        let cs = CodeSamples { bytes: &bytes, lay: &lay };
+        assert_eq!((f.pre, g.pre, f.dt.to_bits()), (pre, pre, g.dt.to_bits()), "{ty:?}");
+        // the search window of `trigger_point_in` begins after sample 0, past the whole span of the type
+        let near = (n / 10).max(2000);
+        let span = (crate::trig::span(&m) / f.dt).ceil() as usize;
+        assert!(pre > near + span + 10_000, "{ty:?}: the window begins at {}", pre - near - span);
+        let (window, t_first) = (n as f64 * f.dt, -(pre as f64) * f.dt);
+        let a = crate::wave::trigger_point(&f, &m, 3600, window, t_first);
+        let b = crate::wave::trigger_point_in(&g, &cs, &m, 3600, window, t_first);
+        assert_eq!(a.map(f64::to_bits), b.map(f64::to_bits), "{ty:?}: decoded {a:?}, codes {b:?}");
+        assert!(b.is_some_and(|b| (b - want as f64).abs() <= 2.0), "{ty:?}: {b:?}, the event ends at {want}");
+    }
+}
+
 // Break it catches (step 8): a measurement view turning the workers' codes path off again (every frame decoded), or
 // statistics of a frame drawn from its codes that differ from the decoded frame's, leave frames out or count them
 // twice. The decode given to the pipe adds 1 V to every sample: a frame measured from it would show.
