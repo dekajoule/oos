@@ -432,7 +432,7 @@ A reference can be a trigger, measurement, cursor, Math or decoder source like a
 | `:SYSTem:GRAPhics[?] CPU\|GPU` | System > Graphics |
 | `:SYSTem:AOUTput[?] TOUT\|PFAil\|OFF` | the rear AUX OUT: trigger out, pass/fail (where the mask or zone unit is there), or low |
 | `:SYSTem:LOG ON\|OFF` | measurement logger |
-| `:CALibrate:STARt 0..4[,ZERO]`, `:STATus?`, `:CANCel` | starts self-calibration: **inputs disconnected first**. Not a passive read |
+| `:CALibrate:STARt 0..n[,ZERO]`, `:STATus?`, `:CANCel` | starts self-calibration (0 = all channels of the model, n = 2 or 4): **inputs disconnected first**. Not a passive read |
 
 `:SYSTem:DEBug:*` commands exist for development; they read raw hardware blocks and are not a stable interface.
 

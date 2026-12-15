@@ -14,7 +14,7 @@ const WARM_UP_MIN: f64 = 30.0;
 /// UI state of the page.
 #[derive(Default)]
 pub struct State {
-    /// 0 = all channels, 1..4 = CHn
+    /// 0 = all channels of the model, 1..n = CHn (n = `n_ch()`)
     pub ch: usize,
     pub zero: bool,
     /// ADC core gain/offset calibration first (all inputs of the set disconnected)
@@ -80,7 +80,7 @@ impl Ui {
     pub(super) fn cal_options(&self, it: Item) -> Option<Vec<String>> {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect();
         Some(match it {
-            Item::CalCh => v(&["All", "CH1", "CH2", "CH3", "CH4"]),
+            Item::CalCh => Self::cal_ch_options(n_ch()),
             Item::CalZero | Item::CalAdc => v(&["Off", "On"]),
             _ => return None,
         })
@@ -136,7 +136,7 @@ impl Ui {
 
     pub(super) fn cal_adjust(&mut self, it: Item, d: i32) -> bool {
         match it {
-            Item::CalCh => self.cal.ch = (self.cal.ch as i32 + d).rem_euclid(5) as usize,
+            Item::CalCh => self.cal.ch = Self::cal_ch_step(self.cal.ch, d, n_ch()),
             Item::CalZero => self.cal.zero = !self.cal.zero,
             Item::CalAdc => self.cal.adc = !self.cal.adc,
             Item::CalStatus => {}
@@ -158,7 +158,7 @@ impl Ui {
                 };
                 if self.cal.armed.is_some_and(|t| self.now - t < 10.0) {
                     self.cal.armed = None;
-                    let chans: Vec<usize> = if self.cal.ch == 0 { (0..NCH).collect() } else { vec![self.cal.ch - 1] };
+                    let chans = Self::cal_plan(self.cal.ch, n_ch());
                     let mut g = crate::wave::hw(&sh);
                     (g.cal_req, g.cal_result, g.cal_cancel) = (Some((chans, self.cal.zero, self.cal.adc)), None, false);
                     drop(g);
@@ -198,7 +198,8 @@ impl Ui {
         self.cal_status()
     }
 
-    /// Remote test hook (`/tmp/oos-ui.ctl`: `selfcal 0..4 [zero]`, `selfcal cancel`): starts without the dialog.
+    /// Remote test hook (`/tmp/oos-ui.ctl`: `selfcal 0..n [zero]` with n the channels of the model, `selfcal cancel`):
+    /// starts without the dialog.
     pub fn selfcal_remote(&mut self, arg: &str, zero: bool) {
         self.selfcal_remote_full(arg, zero, false)
     }
@@ -210,7 +211,7 @@ impl Ui {
             self.cal_activate(Item::CalCancel);
             return;
         }
-        self.cal.ch = arg.parse::<usize>().unwrap_or(0).min(4);
+        self.cal.ch = Self::cal_ch_arg(arg, n_ch());
         self.cal.zero = zero;
         self.cal.armed = Some(self.now);
         self.cal_activate(Item::CalStart);
@@ -229,6 +230,31 @@ impl Ui {
             }
             // reset by the next start of a run, so a cancel with nothing running is harmless
             g.cal_cancel = true;
+        }
+    }
+
+    /// The Channels list for a model with `channels` analog inputs (`n_ch()`, from `platform().caps`): All, then
+    /// CH1..CHn.
+    fn cal_ch_options(channels: usize) -> Vec<String> {
+        std::iter::once("All".to_string()).chain((1..=channels).map(|c| format!("CH{c}"))).collect()
+    }
+
+    /// One step through the Channels list (All, CH1..CHn), cycling.
+    fn cal_ch_step(ch: usize, d: i32, channels: usize) -> usize {
+        (ch as i32 + d).rem_euclid(channels as i32 + 1) as usize
+    }
+
+    /// The channel of the remote start (`selfcal`, `:CALibrate:STARt`): 0 or text that is not a number = All, a number
+    /// above the model's channels its last channel.
+    fn cal_ch_arg(arg: &str, channels: usize) -> usize {
+        arg.parse::<usize>().unwrap_or(0).min(channels)
+    }
+
+    /// The channel indices a run calibrates: every channel of the model for All, else the one chosen.
+    fn cal_plan(ch: usize, channels: usize) -> Vec<usize> {
+        match ch.min(channels) {
+            0 => (0..channels).collect(),
+            c => vec![c - 1],
         }
     }
 
@@ -270,6 +296,58 @@ impl Ui {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn selfcal_offers_and_runs_only_the_channels_of_the_model() {
+        // #1173: a DHO802 or DHO812 has two analog inputs; its list, All and the remote start stop at CH2
+        let want = [
+            ("DHO802", 2),
+            ("DHO804", 4),
+            ("DHO812", 2),
+            ("DHO814", 4),
+            ("DHO824", 4),
+            ("DHO914", 4),
+            ("DHO914-EDU", 4),
+            ("DHO914S", 4),
+            ("DHO924", 4),
+            ("DHO924S", 4),
+            ("DHO924-EDU", 4),
+            // the series forced by hand when the model is unreadable
+            ("DHO900", 4),
+        ];
+        // every entry of the model table, so that a new model needs its line here
+        let table: Vec<&str> = oos_hal::dho::target::MODEL_TABLE.iter().map(|e| e.0).collect();
+        let listed: Vec<&str> = want.iter().map(|e| e.0).collect();
+        assert!(table.iter().all(|m| listed.contains(m)), "the model table {table:?} has a model not in {listed:?}");
+        for (model, n) in want {
+            let channels = oos_hal::model::lookup(model).unwrap().channels.min(NCH);
+            assert_eq!(channels, n, "{model}");
+            let names: Vec<String> = (1..=n).map(|c| format!("CH{c}")).collect();
+            assert_eq!(Ui::cal_ch_options(channels), [vec!["All".to_string()], names].concat(), "{model}");
+            // the knob cycles through All and the model's channels, both ways
+            let mut ch = 0;
+            for step in 1..=n + 1 {
+                ch = Ui::cal_ch_step(ch, 1, channels);
+                assert_eq!(ch, step % (n + 1), "{model}");
+            }
+            assert_eq!(Ui::cal_ch_step(0, -1, channels), n, "{model}");
+            // All runs every channel of the model, a single channel only itself
+            assert_eq!(Ui::cal_plan(0, channels), (0..n).collect::<Vec<_>>(), "{model}");
+            for c in 1..=n {
+                assert_eq!(Ui::cal_plan(c, channels), vec![c - 1], "{model}");
+            }
+            // a remote number above the model's channels is its last one, text is All
+            assert_eq!(Ui::cal_ch_arg("4", channels), n, "{model}");
+            assert_eq!(Ui::cal_ch_arg("9", channels), n, "{model}");
+            assert_eq!(Ui::cal_ch_arg("x", channels), 0, "{model}");
+        }
+        // the page and the remote start take the unit's model (the host's is a DHO924S)
+        let shared: crate::board::HwShared = Default::default();
+        let mut u = Ui::new(Source::Hw { shared: shared.clone(), seen: 0 });
+        assert_eq!(u.cal_options(Item::CalCh).unwrap().len(), n_ch() + 1);
+        u.selfcal_remote("0", false);
+        assert_eq!(crate::wave::hw(&shared).cal_req.as_ref().unwrap().0, (0..n_ch()).collect::<Vec<_>>());
+    }
 
     #[test]
     fn selfcal_status_failure_fits_its_row() {

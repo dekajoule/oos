@@ -663,7 +663,7 @@ impl Scpi {
             if kw(nodes[1], "STATus") && query {
                 return Some(t(&ui.cal_status_text()));
             }
-            // :CALibrate:STARt 0..4[,ZERO]   (0 = all channels; the inputs must be disconnected)
+            // :CALibrate:STARt 0..n[,ZERO]   (0 = all channels of the model, n its last; the inputs must be disconnected)
             if kw(nodes[1], "STARt") && !query {
                 let mut it = arg.split(',');
                 let ch = it.next().unwrap_or("0").trim();

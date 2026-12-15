@@ -31,10 +31,16 @@ Register notation as in `afe-settings.md`: `rNN` = AFE shadow of register NN, `W
 
 ### 1.1 UI side
 
-System > Self-cal offers: Channels (All, CH1..CH4), ADC cores (Off/On), AFE zero (Off/On), Start, Cancel, Status. Start
+System > Self-cal offers: Channels (All, CH1..CHn), ADC cores (Off/On), AFE zero (Off/On), Start, Cancel, Status. Start
 must be pressed twice within 10 s; the first press shows the preconditions (section 9). The run takes over the FPGA and the
 AFEs in the acquisition thread. A roll acquisition is stopped first. Status shows configurations done of total, the
 current channel and pass. Cancel ends the run at the next configuration and nothing is kept.
+
+n is the number of analog channels of the model, from the model table (`oos_hal::model::platform().caps.channels`):
+2 on a DHO802 and DHO812, 4 on the other models. All runs CH1..CHn; the remote start (`:CALibrate:STARt`, `selfcal`
+of the control FIFO) takes 0 for All and a number above n as CHn, so no run is asked for a channel the model does not
+have. OOS does not run the AFE zero item for channel index 3 on a 2-channel model (1.2); whether that index needs it
+is not yet verified on hardware.
 
 From the second press until the result is taken the run is owned: the item is Cancel, Status shows `starting ...`
 until the first progress, the top bar shows CAL, and another start (the page, the control FIFO, `:CALibrate:STARt`) is
