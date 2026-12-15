@@ -49,12 +49,25 @@ class KexecInstallStart(unittest.TestCase):
         loop = [line for line in rcs.splitlines() if "oos-ui-loop" in line and not line.startswith("#")]
         self.assertEqual(len(loop), 1)
         source += "\n__LATER__\n" + loop[0].replace(" &)", ")") + "\n"
-        for result, restart_result, setting in itertools.product((0, 1, 10), (0, 1), ("", "off", "on", "true")):
+        # the exit codes of `reboot` and `reboot -f` vary only after an install, the one start that may call them (every
+        # case checks the calls): the orderly restart works, only the forced one, neither
+        outcomes = [(0, (0, 0)), (1, (0, 0))] + [(10, restart) for restart in ((0, 0), (1, 0), (1, 1))]
+        for (result, restart), setting in itertools.product(outcomes, ("", "off", "on", "true")):
             for word, install in INSTALL_CASES:
-                self.check_start(source, result, restart_result, word, setting, install)
+                self.check_start(source, result, restart, word, setting, install)
 
-    def check_start(self, source, result, restart_result, word, setting, install):
-        with self.subTest(result=result, restart=restart_result, word=word, setting=setting), \
+    # Break it catches: another way to the status 10 that makes rcS restart, outside the install the kexec start made
+    # (a start whose receiver had nothing to install, or an ordinary start, would restart again and again)
+    def test_only_a_finished_kexec_install_exits_with_the_restart_status(self):
+        src = (ROOT / "fpgad/src/bin/oos-update.rs").read_text()
+        self.assertEqual(src.count("exit(10)"), 1)
+        boot = src.split("\nfn boot(", 1)[1].split("\n}\n", 1)[0]
+        arm = boot.split("Some(f) => {", 1)[1].split("None if word.is_some()", 1)[0]
+        self.assertRegex(arm, r"if finish_kexec\(a, &p, f\) \{\s*std::process::exit\(10\);")
+        self.assertIn(".filter(|(_, slot)| Path::new(", boot)
+
+    def check_start(self, source, result, restart, word, setting, install):
+        with self.subTest(result=result, restart=restart, word=word, setting=setting), \
                 tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
             (d / "bin").mkdir()
@@ -66,11 +79,15 @@ class KexecInstallStart(unittest.TestCase):
             limits.write_text("adc.clock_hz = 1300000000\n")
             calls = d / "calls"
             for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
-                               ("oos-data-close", 0), ("reboot", restart_result), ("oos-board", 0),
-                               ("oos-mount-rigol", 0), ("sync", 0), ("oos-ui", 0), ("oos-ui-loop", 0)):
+                               ("oos-data-close", 0), ("oos-board", 0), ("oos-mount-rigol", 0), ("sync", 0),
+                               ("oos-ui", 0), ("oos-ui-loop", 0)):
                 f = d / "bin" / name
                 f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
                 f.chmod(0o755)
+            f = d / "bin/reboot"
+            f.write_text(f'#!/bin/sh\necho "reboot $*" >> "$CALLS"\n'
+                         f'[ "$1" = -f ] && exit {restart[1]}\nexit {restart[0]}\n')
+            f.chmod(0o755)
             setsid = d / "bin/setsid"
             setsid.write_text('#!/bin/sh\nexec "$@"\n')
             setsid.chmod(0o755)
@@ -90,15 +107,19 @@ class KexecInstallStart(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stderr)
             got = [line.strip() for line in calls.read_text().splitlines()]
             self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
-            restart = ["reboot", "reboot -f"] if restart_result else ["reboot"]
+            tried = ["reboot", "reboot -f"] if restart[0] else ["reboot"]
+            restarted = restart != (1, 1)
             # an install start never reaches the oos-ui loop
             expected = [] if result == 10 or install else ["oos-mount-rigol", "sync", "oos-board early", "oos-ui-loop"]
-            opted_in = result == 10 and setting == "on"
-            self.assertEqual(got[3:], ["oos-data-close close", *restart] if opted_in else expected)
+            # Break it catches: the default back to off (no restart without the key), `off` not honoured, a restart
+            # after an install that did not finish or in an ordinary start (the start after the restart has no install
+            # word: a restart there would loop)
+            warm = result == 10 and setting != "off"
+            self.assertEqual(got[3:], ["oos-data-close close", *tried] if warm else expected)
             self.assertEqual((d / "oos/clock-try").exists(), result != 10 and not install)
             self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
-            if opted_in and restart_result:
-                self.assertIn("warm restart failed", (d / "tmp/oos-update.log").read_text())
+            log = d / "tmp/oos-update.log"
+            self.assertEqual("warm restart failed" in (log.read_text() if log.exists() else ""), warm and not restarted)
             # Break it catches: an install start that stops without telling the panel to power-cycle (a shell prompt
             # that looked like a hung update), the installed and the failed case mixed up, or the message after a
             # warm restart that went through, or in an ordinary start
@@ -106,7 +127,8 @@ class KexecInstallStart(unittest.TestCase):
             # the script's paths were moved under the temporary directory, the message's too
             told = end.read_text().replace(f"{d}/tmp/", "/tmp/").splitlines() if end.exists() else None
             power = "Switch the scope off at the mains, wait 30 seconds and switch it on again:"
-            if result == 10 and not (opted_in and restart_result == 0):
+            # a restart that failed (both requests refused) ends at the message, as `off` does
+            if result == 10 and not (warm and restarted):
                 self.assertEqual(told, [
                     "The update is installed.", power, "the new build then starts and confirms itself about 20 seconds"
                     " after start-up; nothing else to do."])

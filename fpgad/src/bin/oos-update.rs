@@ -15,7 +15,8 @@
 //!                                          the new image by kexec with recovery untouched; a capable image is staged
 //!                                          in the rollback slot first. That start
 //!                                          installs it (rollback slot, recovery, read back, OOS armed), then restarts
-//!                                          warm into its first trial start only with update.warm_restart = on.
+//!                                          warm into its first trial start (update.warm_restart = off: it waits for a
+//!                                          power cycle).
 //!                                          --no-kexec (also: no 'trial kexec') and --new-dt (another device tree,
 //!                                          which kexec cannot try) write it directly;
 //!                                          it starts on trial at the next power-on
@@ -1037,7 +1038,7 @@ fn finish_kexec(a: &Args, p: &Path, f: kexec::Flags) -> bool {
         }
     }
     notice(&format!(
-        "Update {} installed after its kexec start. Power-cycle into its trial start, or rcS restarts with update.warm_restart = on; it confirms itself about 20 s after the start-up",
+        "Update {} installed after its kexec start. rcS restarts into its trial start (with update.warm_restart = off: power-cycle into it); it confirms itself about 20 s after the start-up",
         short
     ));
     true
@@ -1203,7 +1204,7 @@ fn boot(a: &Args, mut report: impl FnMut(&str), keep_tree: impl FnOnce(&Args, bo
         // not a trial start: a failed install, or the install whose trial begins at the next ordinary start
         Some(f) => {
             if finish_kexec(a, &p, f) {
-                std::process::exit(10); // rcS restarts before acquisition only when opted in
+                std::process::exit(10); // rcS restarts before acquisition unless update.warm_restart = off
             }
             return;
         }

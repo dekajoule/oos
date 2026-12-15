@@ -16,17 +16,22 @@ curl --data-binary @oos-<version>.oosupd http://<scope>:8080/update
 
 The scope first restarts into the new build by itself (kexec), and the new build installs itself from there;
 a capable candidate is first verified, written to the rollback slot and read back while recovery stays intact.
-Legacy whole-package handoffs write no image before the kexec restart. After a successful install the screen says
-"The update is installed": switch off at the mains, wait 30 seconds and switch on, into the trial start. Updating
-to 0.3.0-rc.1 shows a blinking shell prompt at that point instead (no oos-ui, no network): the install has
-ended. Switch the scope off at the mains, wait 30 seconds and switch it on; the new build starts if it was installed
-(`oos-update status` shows the last event). Acquisition stays off in the install kernel. A kernel
-command line with a malformed [install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word)
-starts normally instead, without installing. Automatic warm restart is host-tested, not yet
-verified on hardware, and off by default.
-Set `update.warm_restart = on` in `/oos/system.conf` to opt in. If the screen stays dark or shows a kernel
-panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
-(stock in one-shot mode). Coming from 0.1.0, which installs directly: power-cycle after the install too.
+Legacy whole-package handoffs write no image before the kexec restart. After a successful install the scope restarts
+by itself into the new build's trial start, and the new build confirms itself about 20 seconds after its start-up:
+nothing to do, and no message on the screen. On a DHO924S that took less than two minutes from the install. The
+automatic restart ran on DHO924S units only so far; on a DHO800 it is not yet verified on hardware.
+
+To have the scope wait for you instead, set `update.warm_restart = off` in `/oos/system.conf`. Then, and also when the
+automatic restart fails, the screen says "The update is installed": switch off at the mains, wait 30 seconds and
+switch on, into the trial start. The install start runs the new build's own start-up, so an update to an older build
+(a downgrade) waits for the power cycle the way that build did. Updating to 0.3.0-rc.1 shows a blinking shell prompt
+at that point instead (no oos-ui, no network), unless `update.warm_restart = on` was set: the install has ended.
+Switch the scope off at the mains, wait 30 seconds and switch it on; the new build starts if it was installed
+(`oos-update status` shows the last event). Acquisition stays off in the install kernel. A kernel command line with a
+malformed [install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word) starts normally
+instead, without installing. If the screen stays dark or shows a kernel panic during the kexec start, switch off at
+the mains, wait 30 seconds and switch on: the previous OOS build starts (stock in one-shot mode). Coming from 0.1.0,
+which installs directly: power-cycle after the install too.
 
 A kexec start that was cut by a reset or hung leaves a short note for the next start (host-tested, not yet verified on
 hardware): `oos-update status` has a line `last kexec` and System > Update a short one, saying whether the load

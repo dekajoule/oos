@@ -24,8 +24,10 @@ ended() {
 if [ -x /bin/oos-update ]; then
 	/bin/oos-update boot >> /tmp/oos-update.log 2>&1
 	if [ "$?" = 10 ]; then
-		# The install was read back and OOS armed. Warm restart is opt-in until verified on hardware.
-		if [ "$(/bin/oos-conf update.warm_restart)" = on ]; then
+		# The install was read back and OOS armed: restart warm into its first trial start, on by default since it ran
+		# on the unit (ADR 0123). `update.warm_restart = off` waits for a power cycle instead. No loop: the restart
+		# starts from the loader, without the install word, so that start is the trial start, not an install start.
+		if [ "$(/bin/oos-conf update.warm_restart on)" != off ]; then
 			/bin/oos-data-close close >> /tmp/oos-update.log 2>&1
 			# Retry a failed orderly restart once without the orderly stop.
 			if reboot >> /tmp/oos-update.log 2>&1 || reboot -f >> /tmp/oos-update.log 2>&1; then exit 0; fi
