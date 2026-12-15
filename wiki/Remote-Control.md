@@ -43,7 +43,7 @@ own screen does not slow down for it. Pause stops the pictures, and a tab in the
 **From 0.1.6** the web remote, SCPI and VXI-11 no longer slow the scope down: on a DHO924S its screen stays at 30 frames a second with two browsers open (0.1.5: 16 with one), and the browser gets about 13 new pictures a second over Ethernet instead of 4 to 5. A script that keeps an SCPI connection open costs no frames either.
 
 **From 0.1.7** **System > Network > Remote services** switches the web remote, SCPI and VXI-11 on or off, each on its
-own. **From 0.2.4** HiSLIP has a switch there too, off by default: switch it on for VISA programs that want a
+own. **From 0.3.0** HiSLIP has a switch there too, off by default: switch it on for VISA programs that want a
 `hislip0` resource. On a computer the page shows HiSLIP with its actual port while it listens, or off while the port
 is unavailable; VXI-11 is off, and those two switches change nothing. **From 0.1.8** the live picture can be a JPEG made by the scope's video encoder (the button JPEG next
 to PNG): about 75 KB a picture against 115 KB, at under a third of the processor time of a PNG; text is a little less
@@ -69,7 +69,7 @@ The scope accepts up to two screenshot requests at once. If both capture slots a
 the tool returns `panel capture unavailable`. Both are JSON-RPC errors (`-32000`) carried in HTTP 200. A script can
 make a fresh call after either error or after HTTP 503. This scope behaviour is not yet verified on hardware.
 
-**From 0.2.4** the web remote answers every request it does not take: a request head over 16 KiB gets 431, more than
+**From 0.3.0** the web remote answers every request it does not take: a request head over 16 KiB gets 431, more than
 eight requests at once (six from one client address) get 503, and an answer the scope has no memory for just now gets
 503 too; one larger than 64 MiB (a `/wave.bin` of a very long record) gets 409: use Storage on the scope for it.
 

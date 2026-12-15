@@ -2,8 +2,28 @@
 
 ## 0.3.0
 
-Not released yet. The release candidates of 0.3.0 (the first: 0.3.0-rc.1) carry the changes below, a prerelease each,
-not the latest release; the release gives its date and a summary here (ADR 0119).
+Released on YYYY-MM-DD. Waveforms a second, a steadier picture, safer updates and tighter network defaults. Live display
+compression is on by default at slow time bases (from 5 us/div with one channel): the scope reads min/max pairs of the
+part of a record the screen shows instead of every sample, and the views it locks to the screen read their batches back
+to back; the entries below give what each step measured. At fast time bases the scope reads one batch per screen
+refresh, so the trace no longer flickers between thin and full pictures, and Display > Dots starts as Auto. Average in
+software shows and measures the average of the samples, as the stock firmware does, and a measurement of a clipped trace
+reads `----`. An update says whether it is a signed release of dekajoule/oos, and an install by kexec says on the screen
+when it is done and the scope is to be switched off and on. An empty **Allowed** now means this network only, IPv6 off
+really is off, and HiSLIP has a switch of its own, off by default. New: Menu > System > Report a problem, the FFT's
+span, centre and Vrms, the cursors on the Multipurpose knobs, the clipping warning, WPA3 and RTL8811AU sticks for WLAN,
+a journal on the data area. The fourth field of `*IDN?` carries the build after the version (Interface). Several ideas
+come from the fork yottabytesolutions/oos, named at each entry. 0.3.0-rc.1 was the candidate of this release.
+
+Known: with the batches read back to back (`acq.flow`, on by default), some pictures in Dots Auto hold two batches and
+look twice as dense as the others at minimum persistence; `acq.flow = off` gives even pictures. Measured against the
+fork yottabytesolutions/oos 0.2.2 on one DHO924S, 4 channels at 1 us/div in Peak detect read about 4 % fewer records a
+second. Unless `update.warm_restart = on`, an install by kexec ends with the screen saying that the update is installed:
+switch the scope off and on then. Going back to an earlier build by kexec, its screen may end on a shell prompt or a
+kernel line instead; switch off and on there too. `update.warm_restart = on` restarted by itself on a DHO924S and is not
+yet tried on a DHO800. Off by default and not yet verified on a scope: `boot.card_bus = sdr104`, `boot.watchdog`,
+`xdma.msi`, `acq.read_lead`, `analysis.background`, and `data.journal` for a data area made by an earlier build. Holding
+a history key to repeat was not yet tried on a scope.
 
 Added:
 
@@ -118,11 +138,22 @@ Added:
   instead of polling, as the stock system does, so one A53 core is no longer busy polling while the acquisition runs.
   Off by default until it is verified on a DHO924S; a start after an installed update, and an FPGA endpoint the kernel
   gives no MSI, keep polling ([FPGA boot](docs/protocols/fpga-boot.md#dma-completion-polling-msi-never-intx)).
+- **Menu > System > Report a problem**: one file with what a bug report needs (version, model without serial number,
+  settings, the end of the log, counters, a crash record, a screenshot), with serial numbers, addresses, names and
+  keys taken out; saved on a USB stick or kept on the scope, never sent
+  ([Reporting a Problem](wiki/Reporting-a-Problem.md)).
+- The control command `report <path>` writes a problem report of the screen into `/oos/reports` or onto the USB
+  stick: one uncompressed tar with what a bug report needs, with serial numbers, addresses, names and keys taken
+  out, never sent anywhere ([docs/report.md](docs/report.md)).
+- The problem report from a computer: `http://<scope>:8080/report.tar` (only from the Allowed networks) and
+  `:SYSTem:REPort?` (its JSON), with serial numbers, addresses, names and keys taken out
+  ([docs/report.md](docs/report.md), [Remote Control](wiki/Remote-Control.md)).
+- History: hold the back or forward panel key to browse stored records continuously, with increasing speed (#752).
 
 Interface:
 
 - The fourth field of `*IDN?` now names the image's build after the version
-  (`OOS,<model>,<serial>,oos-ui 0.2.5 build 20261201-100152`); the answer keeps four fields. A client that reads
+  (`OOS,<model>,<serial>,oos-ui 0.3.0 build 20261201-100152`); the answer keeps four fields. A client that reads
   the version from that field should take its second word. Without a build file (a computer) the field stays
   `oos-ui <version>`. The maintainer waived the notice period of ADR 0099 (see [SCPI reference](docs/scpi.md)).
 - MCP screenshots on the scope capture the next eligible submitted panel frame, including when Graphics uses
@@ -270,7 +301,6 @@ Changed:
   above 90 MiB is refused. Interrupted completion is reconciled before counting a trial.
   Failed reconciliation is retried after a counted or confirmed trial, without falsely reporting a missed install.
   Host-tested only; unit validation remains pending ([Updates](wiki/Updates-and-Going-Back.md)).
-
 - Preflight applies the install payload ceiling, and status identifies candidates in the staging slot.
 - Display: the one batch per screen refresh is kept only for the views where it shows as many records a second as
   reading batches back to back; for the others, such as several channels at 1 us/div or one channel at 200 ns/div, the
@@ -412,6 +442,26 @@ Changed:
 - Display: with the zoom on, the drawing workers draw the zoomed picture from the raw record as they draw the main
   one, where the zoom shows at least two points per pixel column, instead of converting every channel to volts
   first; the pictures are the same ([First Steps](wiki/First-Steps.md)).
+- Acquisition: the views the scope locks to the screen read their batches back to back, as the fork
+  yottabytesolutions/oos does, and still show each in a step of its own or with one other: 4 channels at 10 us/div about
+  890 records a second instead of 760 (+17 %). The trade: in Dots Auto, the default display, some pictures now hold two
+  batches and look twice as dense as the others at minimum persistence (the records a picture holds vary more: an SD of
+  25 % instead of 6 % at 5 us/div in the reference view, which reads 7 % more records a second). On by default;
+  `acq.flow = off` in `/oos/system.conf` is the way back to even pictures
+  ([ADR 0121](docs/adr/hardware/0121-aimed-batches-can-be-read-back-to-back-each-armed-right-after-the-read-before.md),
+  [ADR 0122](docs/adr/hardware/0122-aimed-batches-are-read-back-to-back-by-default.md)) (unit).
+- Display: the newest record of each batch is drawn by the deposit workers together with its batch in every view they
+  draw (several channels, Dots, Peak detect, High res, the zoom, the live compression), not only with channel 1 alone;
+  only the software Average leaves it to the screen, which blends it into the average. A batch shows in one picture
+  with its newest record instead of the newest one step earlier.
+- Update (security hardening): the signature line of an update package is taken only in the form `oos-update pack`
+  writes, lowercase hex digits after one space and nothing else on the line, as the release statement already is
+  ([update.md](docs/update.md#package-oosupd)).
+- Update (security hardening): a release statement is taken only in the exact form the release job writes, lowercase
+  hex digits and one space in `rsig`; a package whose statement is spelled any other way is refused as malformed
+  instead of being shown as a release ([update.md](docs/update.md#release-statement)).
+- **Screenshot** moved from the System group of the start menu to the Display group; Report a problem takes its
+  place ([First Steps](wiki/First-Steps.md#saving)).
 
 Fixed:
 
@@ -537,7 +587,6 @@ Fixed:
 - On a computer, HiSLIP releases both connection slots when the synchronous connection finishes closing. Accepted
   replies still drain in order after the client closes its write side, and closing the asynchronous connection first
   leaves the synchronous connection usable.
-- History: hold the back or forward panel key to browse stored records continuously, with increasing speed (#752).
 - The host scripts (`ui/tools/layout-check.sh`, `tools/deps-check.sh`, `tools/device-deploy.sh`,
   `tools/scope-binaries.sh`, the build scripts) take the hash tool the computer has, so they also find one on OpenBSD
   and NetBSD, which have neither `sha256sum` nor `shasum`; `tools/deps-check.sh` no longer needs `sort -V`, which
@@ -580,7 +629,7 @@ Fixed:
   scope now reads one batch of records per screen refresh, at the same moment in each, its records set by the time
   the refresh leaves, so pictures hold about the same number of records at the scope's full rate
   ([First Steps](wiki/First-Steps.md)).
-- The LXI identification (`/lxi/identification`) names the version of the oos-ui that runs, `oos-ui 0.2.3` for
+- The LXI identification (`/lxi/identification`) names the version of the oos-ui that runs, `oos-ui 0.3.0` for
   example, instead of `oos-ui 0.0.0` ([HTTP interface](docs/http.md)); so do the discovery records of a computer
   running `oos-ui --serve`.
 - The Math FFT no longer blinks or vanishes at a memory depth of 1M and more: it asks for the raw samples of deep
@@ -737,6 +786,34 @@ Fixed:
 - Acquisition: with `xdma.params = poll_mode=0` (MSI completion) a start after an installed update no longer times
   out on every record: a kernel started by kexec always loads xdma with polling and says so in the log
   ([FPGA boot](docs/protocols/fpga-boot.md)).
+- Display: with **Dots** on, the brightest parts of a dense trace (a flat stretch at slower time bases, where a column
+  holds over a hundred samples on one row) no longer turn dark: the screen's fast path summed their dots past the top
+  of the brightness and started again from zero ([First Steps](wiki/First-Steps.md)).
+- The I2C trace on the plot reads Peak detect and min/max records by the means of neighbouring points, as the
+  decoder table does, and no longer draws false words.
+- Updates: when an update started by kexec fails to install, settling it no longer clears a newer update that was
+  prepared at the same moment ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- The statistics card opened with **Float measurements** from the long-press menu can be closed again: its own
+  long-press menu and the plot's offer **Close measurements**. **Dock right**, **left**, **below** and **above** (also
+  by dragging the card to an edge) take it out of the plot with the card bottom bar too, not only with the compact
+  one, and a card dragged out of a dock under or above the plot stays under the finger
+  ([Measurements and Analysers](wiki/Measurements-and-Analysers.md#statistics)).
+- Mean and RMS in the live measurement row no longer disappear between raw reads during live display compression.
+- **System > Self-cal** lists only the channels of the model, and All and the remote start (`:CALibrate:STARt`)
+  calibrate only those, also with ADC cores on: a DHO802 or DHO812 offers CH1 and CH2 and no longer runs passes for
+  CH3 and CH4 ([First Steps](wiki/First-Steps.md#self-calibration)).
+- `:CALibrate:STARt` and the control FIFO's `selfcal` with a channel that is not a number (`CH2`, `-1`, an empty
+  one) no longer start a self-calibration of all channels, which takes up to about 80 minutes; SCPI answers error
+  -224 and nothing starts ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- The **Sources** popup (long press on the plot, or the Sources button of the compact bottom bar) lists the logic
+  analyser only on models with the LA port and the generator only on models with one, as the start menu does: a
+  DHO800 shows neither ([First Steps](wiki/First-Steps.md#the-screen)).
+- Updates: when an update has installed itself after its kexec restart, the screen says so and tells you to switch
+  the scope off and on, instead of showing a blinking shell prompt that looked like a hung or failed update; an install
+  that did not finish says so and what starts next
+  ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- Signed updates report overflowing image lengths and trailing bytes before reading the image
+  ([Signed updates with rollback](docs/update.md)).
 
 ## 0.2.3
 
