@@ -138,7 +138,7 @@ pub fn run(ui: &mut Ui, line: &str) -> Out {
         "holdsetup" if w.len() > 1 => ui.hold_setup(num(w[1]).into()),
         "selfcal" if w.get(1) == Some(&"cancel") => ui.selfcal_remote_cancel(),
         "selfcal" if w.len() > 1 => {
-            if let Err(e) = ui.selfcal_remote_full(w[1], w[2..].contains(&"zero"), w[2..].contains(&"adc")) {
+            if let Err(e) = ui.selfcal_remote_words(&w[1..]) {
                 eprintln!("oos-ui: {}: {}", line.trim(), e);
             }
         }

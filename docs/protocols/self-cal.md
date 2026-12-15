@@ -39,10 +39,12 @@ current channel and pass. Cancel ends the run at the next configuration and noth
 n is the number of analog channels of the unit (`oos_hal::model::platform().caps.channels`): from the model (2 on a
 DHO802 and DHO812, 4 on the other models), or from a `channels` line in the limits file (`docs/models.md` section 4).
 All runs CH1..CHn; the remote start (`:CALibrate:STARt`, `selfcal` of the control FIFO) takes 0 for All and a number
-above n as CHn, so no run is asked for a channel the model does not have. An argument that is not a whole number from
-0 up (`CH2`, `-1`, `2.0`, none) starts nothing: SCPI answers -224, the control FIFO prints an error line. With ADC cores on, All on a 2-channel model
+above n as CHn, so no run is asked for a channel the model does not have. With ADC cores on, All on a 2-channel model
 therefore calibrates gain records 0 and 1 and offset modes 0, 1 and 4 (mask 3 in 14.7, the same as the default on
-hardware version 4), not all 11 modes.
+hardware version 4), not all 11 modes. An argument that is not a whole number from 0 up (`CH2`, `-1`, `2.0`, none)
+starts nothing: SCPI answers -224, the control FIFO prints an error line. So does an option after the channel other
+than `ZERO` (SCPI, the second parameter, any letter case) or `zero` and `adc` (the control FIFO, each at most once,
+any letter case), and a third SCPI parameter.
 
 System > Self-cal and the remote start do not run the AFE zero item for channel index 3 on a 2-channel model (1.2);
 the new set keeps the stored values for that index. `oos-fpgad selfcal ... --ch 4` can still run it. Whether that index

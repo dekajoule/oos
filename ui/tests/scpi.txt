@@ -329,6 +329,9 @@ scpi $S/scpi-answers.txt :CALibrate:CANCel;:CALibrate:STATus?;:SYSTem:ERRor?
 # a self-calibration start with a channel that is not a number is -224 and starts nothing, not All (#1192)
 scpi $S/scpi-answers.txt :CALibrate:STARt CH2;:SYSTem:ERRor?;:CALibrate:STATus?
 scpi $S/scpi-answers.txt :CALibrate:STARt -1,ZERO;:SYSTem:ERRor?;:CALibrate:STATus?
+# so is a second parameter other than ZERO, and a third one (#1197)
+scpi $S/scpi-answers.txt :CALibrate:STARt 2,BOGUS;:SYSTem:ERRor?;:CALibrate:STATus?
+scpi $S/scpi-answers.txt :CALibrate:STARt 2,ZERO,ZERO;:SYSTem:ERRor?;:CALibrate:STATus?
 # a forced trigger in both spellings, each ending the single acquisition it arms
 scpi $S/scpi-answers.txt :TFORce;*OPC?;:TRIGger:STATus?
 scpi $S/scpi-answers.txt :TRIGger:FORCe;*OPC?;:TRIGger:STATus?
