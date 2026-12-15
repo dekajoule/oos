@@ -1672,6 +1672,32 @@ fn a_set_of_an_older_view_does_not_end_the_wait_for_a_batch_due_under_the_curren
     assert_eq!(ledger.merge_waits(), (1, 1));
 }
 
+// Break it catches (review of #1191): a wait for a batch due under the current view that ends without it, counted as
+// one whose batch came (`Ledger::merge_waited`) because a set of an older view is whole for the screen.
+#[test]
+fn a_wait_that_ends_with_only_an_older_views_set_whole_counts_no_batch_come() {
+    let (pipe, c, steps) = slow_pipe();
+    let ledger = pipe.pool.ledger().clone();
+    // a batch not aimed at a step, drawn under the first view, held by its last holder
+    let (_, old) = admit_and_feed_free(&pipe, c, 5);
+    let mut helper = Helper::default();
+    while pipe.help(&mut helper) {}
+    pipe.help_done(&mut helper);
+    // another view; a batch due at step 11's start, none of it drawn
+    pipe.set_view(Some(&Model { delay: 1e-6, ..Default::default() }), 970, 448);
+    let gen = lock(&pipe.view).gen;
+    lock(&pipe.cost).note((gen, None, 0), 1, 10_000);
+    let (rec, fed) = admit_and_feed(&pipe, c, 10);
+    assert_eq!(rec.target, Some(11), "due at step 11's start");
+    step_11(steps);
+    drop(old);
+    // the step's own 1,979 ms: a wait of 20 ms, which ends without the current view's batch
+    assert!(!pipe.await_due(1_979 * MS), "only the older view's set is whole");
+    assert_eq!(ledger.merge_waits(), (1, 0), "the wait counted, no batch came in it");
+    assert_eq!(merge_once(&pipe).frames, 0, "the older view's set left out");
+    drop(fed);
+}
+
 // Break it catches: the merge waiting for a batch meant for a later step (planned whole after the next step begins),
 // past the step's room, or while every scan-out buffer is in use; or a wait that ends without its batch hiding that
 // the step kept its picture. And (#998, the locked cadence) a batch whole before the step it is meant for merged early,
