@@ -24,7 +24,7 @@ automatic restart ran on DHO924S units only so far; on a DHO800 it is not yet ve
 To have the scope wait for you instead, set `update.warm_restart = off` in `/oos/system.conf`. Then, and also when the
 automatic restart fails, the screen says "The update is installed": switch off at the mains, wait 30 seconds and
 switch on, into the trial start. The install start runs the new build's own start-up, so an update to an older build
-(a downgrade) waits for the power cycle the way that build did. Updating to 0.3.0-rc.1 shows a blinking shell prompt
+(a downgrade) ends the way that build's own install start does. Updating to 0.3.0-rc.1 shows a blinking shell prompt
 at that point instead (no oos-ui, no network), unless `update.warm_restart = on` was set: the install has ended.
 Switch the scope off at the mains, wait 30 seconds and switch it on; the new build starts if it was installed
 (`oos-update status` shows the last event). Acquisition stays off in the install kernel. A kernel command line with a

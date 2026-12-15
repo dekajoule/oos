@@ -443,9 +443,10 @@ The scope restarts into the new build by kexec, which installs itself (about a m
 its trial start; System > Update shows the result. On the DHO924S the trial start confirmed itself within about two
 minutes of the install command. With `update.warm_restart = off`, or when the restart fails, the install stops
 instead: the screen says "The update is installed" and to switch the scope off and on; power-cycle into its trial
-start. If the screen stays dark after the restart, power-cycle: the previous build starts if the install did not
-finish. A package without `trial kexec`, `--no-kexec` and `--new-dt` write the image directly: then power-cycle to
-start it on trial.
+start. The install start runs the new build's own rcS, so an older build keeps its own rule: a downgrade to 0.3.0-rc.1
+stops at a shell prompt and waits for the power cycle unless `update.warm_restart = on`. If the screen stays dark
+after the restart, power-cycle: the previous build starts if the install did not finish. A package without
+`trial kexec`, `--no-kexec` and `--new-dt` write the image directly: then power-cycle to start it on trial.
 
 | command | |
 |---|---|
