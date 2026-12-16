@@ -723,7 +723,7 @@ impl Ui {
         if matches!(source, WaveId::Ch(c) if c >= n_ch() || !self.m.ch[c].on) {
             return None;
         }
-        let (w, dt, t0) = self.deskew_samples(source)?;
+        let (w, dt, t0) = self.cursor_samples(source)?;
         if w.is_empty() || !dt.is_finite() || dt <= 0.0 {
             return None;
         }
@@ -1292,3 +1292,7 @@ mod counter_tests {
         assert_eq!(q(&mut ui, ":COUNter:NDIGits 9;:COUNter:NDIGits?"), "6", "out of range: kept");
     }
 }
+
+#[cfg(test)]
+#[path = "tests/track_cursor_pairs.rs"]
+mod track_cursor_pairs;

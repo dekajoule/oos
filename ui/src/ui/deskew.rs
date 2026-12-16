@@ -104,6 +104,21 @@ impl Ui {
             }
         }
     }
+    /// The samples the Track cursor reads. On a record of minimum and maximum points in turn (`Record::alternates`)
+    /// the line is the mean of each pair (`trig::pair_means`), one value per pair: `dt` is doubled, `t0` is kept.
+    /// Every other source reads as `deskew_samples` gives it.
+    pub(super) fn cursor_samples(&self, source: WaveId) -> Option<(std::borrow::Cow<'_, [f32]>, f64, f64)> {
+        let (w, dt, t0) = self.deskew_samples(source)?;
+        let pairs = matches!(source, WaveId::Ch(c) if self.last[0].as_ref().is_some_and(|r| {
+            r.alternates() && std::ptr::eq(w.as_ptr(), r.ch[c].as_ptr())
+        }));
+        if !pairs {
+            return Some((w.into(), dt, t0));
+        }
+        let means = crate::trig::pair_means(w).into_iter().step_by(2).collect();
+        Some((std::borrow::Cow::Owned(means), dt * 2.0, t0))
+    }
+
     pub(super) fn auto_deskew(&mut self) {
         let center = self.view().1 as f64;
         let sources = (0..n_ch())
