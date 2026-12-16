@@ -50,19 +50,32 @@ under Context. Ending a failed helper also waits in the frame loop until the pro
 
 The frame loop owns it; no other thread starts, ends or reaps a helper.
 
-1. A failure is a failed frame or handover, or the helper's exit. The exit is an event: a process descriptor
-   (`pidfd`) of the helper is in the set the frame loop already waits on, so an exit is seen with no frame in work.
+1. A failure is a failed hello, frame or handover, or the helper's exit. The exit is an event: an event descriptor
+   (`eventfd`) of the helper is in the set the frame loop already waits on, so an exit is seen with no frame in work.
+   The helper's waiter signals it (below).
 2. On a failure the loop cancels the pending panel captures, kills the helper and goes on. It does not wait.
 3. The CPU draws the panel and the monitor from the next step, and remote commands and inputs are served as before.
-4. When the process descriptor reports the exit, the loop reaps the helper and releases what was held for it.
+4. When the event descriptor reports the exit, the loop reaps the helper and releases what was held for it.
 5. A new helper starts only after that reap, and not before the backoff has passed. The backoff is a deadline that
    the loop compares with its clock once a step.
 6. The start stays as it is: the CPU draws until the helper answers. The handover of the scan-out buffers that
    follows is part of the start: the loop sends a target and takes its answer when the socket has it. A restart adds
    no wait to the frame loop.
 
-No signal handler and no periodic `waitpid` is used. A helper whose process descriptor cannot be opened is a failed
-start.
+No signal handler and no periodic `waitpid` is used.
+
+### The exit event
+
+No helper exists without its exit event: what the event needs is made before the helper. A start makes the event
+descriptor and the helper's waiter, a thread that waits for the process number, and only then spawns the process. When
+one of the two cannot be made, no process is started and the start has failed. Handing the number to the waiting thread
+cannot fail for lack of a resource. When the spawn fails, the waiter ends.
+
+The waiter blocks in `waitid` with `WEXITED | WNOWAIT`, which reports the exit and leaves the process to be reaped. It
+then signals the event descriptor and ends. It neither reaps nor touches what the frame loop holds. Because only the
+loop reaps, and only after the signal, the process number is not reused while the waiter names it.
+
+Once the process exists, every failure ends it through steps 2 to 4, a failed hello included.
 
 ### Bound
 
@@ -101,6 +114,9 @@ CPU goes on drawing.
   scope runs.
 - Start the count again after a stretch without a failure: recovers on a long run, but no longer bounds the number of
   restarts.
+- A process descriptor (`pidfd`) opened after the spawn: opening it can fail, for example with no descriptor free,
+  and leaves a process whose exit nothing reports. Getting it from the spawn itself takes an own `fork` and `exec`, with
+  `unsafe` code, in a process with many threads.
 - Start the new helper beside the dying one: needs memory for two arenas and a release rule per helper for the
   buffers.
 
@@ -109,8 +125,9 @@ CPU goes on drawing.
 - The wait for a frame's answer (up to 1.5 s in `Gpu::collect`) is how a hung helper is found and is not changed
   here. A helper that hangs again after each restart costs that wait at most four times.
 - The tests drive the recovery with a stand-in helper and an injected clock: exit without a frame in work, exit with
-  one, a failed restart, the third failure, a setting change while a helper is dying, and no reuse of a buffer before
-  the reap.
+  one, an exit event that cannot be made (no process is started), a failed hello after the spawn (the helper is
+  reaped on its event), a failed restart, the third failure, a setting change while a helper is dying, and no reuse
+  of a buffer before the reap.
 - Showing the count or the state of the helper over SCPI is left to a later change, as experimental commands
   (ADR 0055). None is defined or implemented by this amendment.
 
