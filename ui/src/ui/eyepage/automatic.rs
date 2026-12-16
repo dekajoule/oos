@@ -764,6 +764,38 @@ mod performance_and_timing_tests {
         assert!(ui.azr.eye_res.is_some());
     }
 
+    /// STOP delivers no record, so only the poll sees a channel go off and come back while the worker runs.
+    #[test]
+    fn a_gap_seen_only_by_the_poll_rejects_pending_work() {
+        for role in ["source", "clock"] {
+            let (mut ui, requests, results) = controlled(1);
+            let mut rec = Ui::blank_record();
+            rec.dt = 1e-12;
+            rec.ch[0] = ui.refs[0].as_ref().unwrap().v.to_vec();
+            ui.last[0] = Some(rec.clone());
+            ui.m.ch[0].on = true;
+            ui.m.run = RunState::Stop;
+            ui.m.view = AView::Eye;
+            match role {
+                "source" => ui.m.eye_src = WaveId::Ch(0),
+                _ => ui.m.eye_b = Some(WaveId::Ch(0)),
+            }
+            ui.eye_update(&rec);
+            let old = requests.try_recv().unwrap();
+            let context = ui.auto_eye_context_key();
+            ui.m.ch[0].on = false;
+            ui.eye_auto_poll();
+            assert!(ui.azr.page.missing.is_some(), "{role}");
+            ui.m.ch[0].on = true;
+            assert_eq!(ui.auto_eye_context_key(), context, "the identity alone cannot reject the old job");
+            results.send(old.finish()).unwrap();
+            ui.eye_auto_poll();
+            assert_eq!(ui.azr.eye_auto.applied_results, 0, "{role}");
+            assert!(ui.azr.eye_res.is_none(), "{role}");
+            assert!(requests.try_recv().is_ok(), "the returned input is analysed afresh");
+        }
+    }
+
     #[test]
     fn unrelated_sim_revisions_do_not_stale_a_pending_immutable_reference_eye() {
         let (mut ui, requests, results) = controlled(1);
