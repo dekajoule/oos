@@ -35,6 +35,85 @@ that for every kind of screen.
 - Every new drawing primitive needs its command, its shader case in `oos-gpu.c` and the replay test.
 - `tools/device-test.py` `frame_rate_by_graphics_and_monitor` holds the frame rate and the GPU time on the unit.
 
+## Amendment 2026-12-16 (proposed): a failed helper is restarted a few times
+
+Not implemented. Until this amendment is accepted and implemented, the decision above holds as built: a helper that
+fails is ended, and the CPU draws until System > Graphics is changed.
+
+### Why
+
+One failed frame or one exit of the helper leaves the CPU drawing for the rest of the run, at the higher load given
+under Context. Ending a failed helper also waits in the frame loop until the process is reaped (`Drop for Gpu`,
+`ui/src/gpu.rs`), and that wait has no bound.
+
+### Recovery
+
+The frame loop owns it; no other thread starts, ends or reaps a helper.
+
+1. A failure is a failed frame or handover, or the helper's exit. The exit is an event: a process descriptor
+   (`pidfd`) of the helper is in the set the frame loop already waits on, so an exit is seen with no frame in work.
+2. On a failure the loop cancels the pending panel captures, kills the helper and goes on. It does not wait.
+3. The CPU draws the panel and the monitor from the next step, and remote commands and inputs are served as before.
+4. When the process descriptor reports the exit, the loop reaps the helper and releases what was held for it.
+5. A new helper starts only after that reap, and not before the backoff has passed. The backoff is a deadline that
+   the loop compares with its clock once a step.
+6. The start stays as it is: the CPU draws until the helper answers. The handover of the scan-out buffers that
+   follows is part of the start: the loop sends a target and takes its answer when the socket has it. A restart adds
+   no wait to the frame loop.
+
+No signal handler and no periodic `waitpid` is used. A helper whose process descriptor cannot be opened is a failed
+start.
+
+### Bound
+
+Three restarts, after 1 s, 5 s and 25 s, each counted from the failure before it. A restart whose start fails counts as
+one. When the third restarted helper fails, at its start or later, no further helper is started: the CPU draws, and the
+screen says that the GPU failed, as it does at each earlier failure. Changing System > Graphics starts the count again,
+as does a new start of `oos-ui`.
+
+Only a helper that had run is restarted. When the first start fails (no render node, no helper in the image, another
+protocol version) the CPU draws until the setting changes, as today.
+
+A setting change to CPU ends a running, starting or dying helper the same way and drops a restart that is waiting.
+Back on GPU, the new helper starts only once the old one is reaped. The end of `oos-ui` keeps its own bounded close
+(`Gpu::stopping`).
+
+### Memory and buffers across a restart
+
+- **At most one helper is not yet reaped.** The count of started and reaped helpers that releases scan-out buffers
+  (`ui/src/scanout.rs`, `HELPERS`) depends on it.
+- **Arena and tickets** belong to one helper. A new helper gets a new shared memory object and a new mapping, with an
+  empty glyph atlas and no remembered blocks, so every first upload is whole. The old arena is never handed to
+  another helper. Its tickets are dropped with the failure and are never collected from the new one.
+- **Scan-out buffers** are the display's and outlive the helper. A buffer the failed helper was filling stays charged,
+  and is neither shown nor written by the CPU, until that helper is reaped. Buffers already shown or queued for a flip
+  are not affected. Until the reap the CPU presents into the free buffers; with none free, the screen holds its
+  picture. A monitor is not closed while the helper still holds one of its buffers.
+- That a reaped helper's GPU jobs write no buffer any more is assumed (the kernel ends them when the render node is
+  closed); not yet verified on hardware.
+
+A helper that never exits (stuck in the kernel) is never reaped: it is not restarted, its buffers stay charged, and the
+CPU goes on drawing.
+
+### Alternatives
+
+- Restart without limit: a fault that recurs would repeat the failure, its wait and its message for as long as the
+  scope runs.
+- Start the count again after a stretch without a failure: recovers on a long run, but no longer bounds the number of
+  restarts.
+- Start the new helper beside the dying one: needs memory for two arenas and a release rule per helper for the
+  buffers.
+
+### Consequences
+
+- The wait for a frame's answer (up to 1.5 s in `Gpu::collect`) is how a hung helper is found and is not changed
+  here. A helper that hangs again after each restart costs that wait at most four times.
+- The tests drive the recovery with a stand-in helper and an injected clock: exit without a frame in work, exit with
+  one, a failed restart, the third failure, a setting change while a helper is dying, and no reuse of a buffer before
+  the reap.
+- Showing the count or the state of the helper over SCPI is left to a later change, as experimental commands
+  (ADR 0055). None is defined or implemented by this amendment.
+
 ## References
 
 [gpu/README.md](../../../gpu/README.md), `ui/src/gpu.rs`, `ui/src/gfx.rs` (`Cmd`, `Rec::replay`), `gpu/oos-gpu.c`.
