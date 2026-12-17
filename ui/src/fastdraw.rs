@@ -1601,10 +1601,11 @@ pub mod whole {
         }
 
         // Break it catches (`deposit_channels`, issue #1201): the columns' first samples worked out once and taken for a
-        // channel of another count of samples or another horizontal mapping, an edge off by a column (the first reached
-        // column, the end of the last), a channel's samples, rows or weight given to another's map, a channel left out
-        // or drawn twice, the rows it reports, short columns' extremes (`Samples::extremes` below `SHORT`) that differ
-        // from the board's kernel (NaN gaps), whichever of the two ways the spans are added.
+        // channel of another count of samples or another horizontal mapping (`ti`, `x0` or `x_per_sample`), an edge off
+        // by a column (the first reached column, the end of the last), a channel's samples, rows or weight given to
+        // another's map, a channel left out or drawn twice, the rows it reports, short columns' extremes
+        // (`Samples::extremes` below `SHORT`) that differ from the board's kernel (NaN gaps), whichever of the two ways
+        // the spans are added.
         #[test]
         fn deposit_channels_equals_each_channel_on_its_own() {
             let (w, h) = (970usize, 448usize);
@@ -1612,7 +1613,8 @@ pub mod whole {
             for n in [3_520usize, 1_408, 12_512, 801] {
                 let sig = signals(n);
                 for k in 0..sig.len() {
-                    // four channels of different signals; the last one shorter, on another time, or off
+                    // four channels of different signals; one shorter, on another time, at another place or scale of
+                    // the time axis, or off
                     let v: [&[f32]; 4] = std::array::from_fn(|c| &sig[(k + 2 * c) % sig.len()][..]);
                     for (xps, ti, x0) in [
                         (0.3104, n as f64 / 2.0 + 0.37, 485.0),
@@ -1622,7 +1624,9 @@ pub mod whole {
                         (0.0123, n as f64 * 0.9, 120.5),
                         (0.5, n as f64 + 30.0, 900.0),
                     ] {
-                        for (last, wgt, pre) in [(0, 24u16, 0u16), (1, 24, 0), (2, 1, 0), (3, 60_000, 30_000)] {
+                        let cases_of =
+                            [(0, 24u16, 0u16), (1, 24, 0), (2, 1, 0), (3, 60_000, 30_000), (4, 24, 0), (5, 1, 0)];
+                        for (last, wgt, pre) in cases_of {
                             let ys = [(-56.0f32, 224.0f32), (-560.0, 224.0), (37.0, 10.0), (-5.0, 447.6)];
                             let mut chans: [Option<(&[f32], Map)>; 4] = std::array::from_fn(|c| {
                                 let (y_per_volt, y0) = ys[c];
@@ -1632,6 +1636,11 @@ pub mod whole {
                                 1 => chans[3] = chans[3].map(|(s, m)| (&s[..n - 7], m)),
                                 2 => chans[3] = chans[3].map(|(s, m)| (s, Map { ti: m.ti + 0.5, ..m })),
                                 3 => chans[1] = None,
+                                4 => chans[2] = chans[2].map(|(s, m)| (s, Map { x0: m.x0 + 1.0, ..m })),
+                                5 => {
+                                    chans[0] =
+                                        chans[0].map(|(s, m)| (s, Map { x_per_sample: m.x_per_sample * 1.01, ..m }))
+                                }
                                 _ => {}
                             }
                             let mut got = vec![vec![pre; w * h]; 4];
@@ -1655,7 +1664,7 @@ pub mod whole {
                 }
             }
             // both ways were taken: the edges worked out once, and each channel on its own
-            assert!(shared > cases / 3 && shared < cases, "{shared} of {cases} shared");
+            assert!(shared > cases / 4 && shared < cases, "{shared} of {cases} shared");
             // a short column's extremes are the board kernel's, bit for bit (zeros of both signs, NaN, infinities)
             let odd = [0.0, -0.0, f32::NAN, 1.5, -0.0, f32::INFINITY, 0.0, f32::NEG_INFINITY, -2.5, f32::NAN];
             for v in signals(300).iter().map(|v| &v[..]).chain([&odd[..]]) {
