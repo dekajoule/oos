@@ -664,7 +664,9 @@ impl ReadCost {
         let ns = (us * 1000 / frames.max(1) as u64).max(1);
         if self.stamp != stamp || self.mean_ns == 0 {
             #[cfg(any(target_os = "linux", test))]
-            self.left_before_second_trial();
+            if let Some(line) = self.left_undecided() {
+                eprintln!("oos-ui hw: {}", line);
+            }
             let (done_us, done_stamp, records_16, gen) = (self.done_us, self.done_stamp, frames as u64 * 16, self.gen);
             let fill_us = fill_us + us;
             *self =
@@ -755,17 +757,25 @@ impl ReadCost {
         };
     }
 
-    /// The final line of a lock kept by its first trial whose settings ended before its second trial decided
-    /// (`TRIAL_AGAIN_US`), so that every settings that reached a first choice log one (`took`, new settings).
+    /// The final line of a lock kept by its first trial whose settings ended before its second trial decided: while
+    /// it waited for that trial (`Trial::Again`, `TRIAL_AGAIN_US`) or while it ran. Every settings that reached a first
+    /// choice log one (`took`, new settings); None where there is none to log (no first keep, or decided).
     #[cfg(any(target_os = "linux", test))]
-    fn left_before_second_trial(&self) {
-        if let (Some((l, f)), None) = (self.kept, self.off) {
-            let rates = format!("{} records a second locked, {} free", l / 1000, f / 1000);
-            eprintln!(
-                "oos-ui hw: the locked cadence is on for these settings ({}, left before its second trial; #998)",
-                rates
-            );
-        }
+    pub(super) fn left_undecided(&self) -> Option<String> {
+        let (Some((l, f)), None) = (self.kept, self.off) else {
+            return None;
+        };
+        let when = match self.trial {
+            Trial::Again(_) => "before",
+            _ => "during",
+        };
+        Some(format!(
+            "the locked cadence is on for these settings ({} records a second locked, {} free, left {} its second \
+             trial; #998)",
+            l / 1000,
+            f / 1000,
+            when
+        ))
     }
 
     /// Whether the lock is off, for the per-second line of the held reads (`cadence_log`): `off`, and on while a lock

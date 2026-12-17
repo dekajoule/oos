@@ -1480,10 +1480,9 @@ fn trial_step(
 }
 
 /// The lock's trials under the settings 1 after `measured`, a first one at `first` records a second (locked, free) and,
-/// where it keeps the lock on its rate, a second at `second`; the free run's pictures late in the first trial and in the
-/// second where `late`. The choice,
-/// whether a second trial was due (`plan::Trial::Again`), and the time from the first choice to the second trial's
-/// locked window (0: none).
+/// where it keeps the lock on its rate, a second at `second`; the free run's pictures late in the first trial and in
+/// the second where `late`. The choice, whether a second trial was due (`plan::Trial::Again`), and the time from the
+/// first choice to the second trial's locked window (0: none).
 fn two_trials(first: (u64, u64), second: (u64, u64), late: (bool, bool)) -> (Option<bool>, bool, u64) {
     let mut c = plan::ReadCost::default();
     measured(&mut c, 1, 8);
@@ -1581,19 +1580,29 @@ fn a_lock_kept_by_one_trial_on_its_rate_stays_only_where_a_second_keeps_it_too()
 
 // Break it catches: a lock kept by its first trial, or its wait for the second, carried over to new settings (they
 // would be decided by one trial, or stay locked until the old wait ends), or the wait shown as a lock still to be
-// decided in the per-second line of the held reads (`cadence_log`). New settings while the lock waits for its second
-// trial, and again while the second trial's free window runs: each runs both trials of its own.
+// decided in the per-second line of the held reads (`cadence_log`), or settings left undecided without their final
+// line, with the wrong one (left before the second trial while it ran) or with a second one after their choice. New
+// settings while the lock waits for its second trial, and again while the second trial's free window runs: each runs
+// both trials of its own, and the settings left log their one final line.
 #[test]
 fn new_settings_run_both_trials_of_their_own() {
     let mut c = plan::ReadCost::default();
     measured(&mut c, 1, 8);
     let (mut t, mut n) = (1_000_000, 0);
     let keeps = (4_674, 4_579);
+    // the final line of settings left undecided, as the bench matches it (`the locked cadence is on/off`)
+    let left = |c: &plan::ReadCost, when: &str| {
+        let (l, f) = c.kept_once().expect("a first keep");
+        let rates = format!("{} records a second locked, {} free", l / 1000, f / 1000);
+        format!("the locked cadence is on for these settings ({}, left {} its second trial; #998)", rates, when)
+    };
     while !matches!(c.trial, plan::Trial::Again(_)) {
+        assert_eq!(c.left_undecided(), None, "no line before the first trial decided");
         trial_step(&mut c, 1, (&mut t, &mut n), keeps, false);
         assert!(c.off.is_none() && n < 1_000, "kept by the first trial, a second to come: {:?}", c.off);
     }
     assert_eq!((c.off, c.lock_off(), c.split(1, 30_800).0), (None, Some(false), 1), "locked while it waits");
+    assert_eq!(c.left_undecided(), Some(left(&c, "before")), "settings left while it waits");
     // new settings during the wait: cold, then a first trial and a second of their own
     measured(&mut c, 2, 8);
     assert_eq!((c.off, c.trial), (None, plan::Trial::None), "new settings: nothing carried over");
@@ -1602,6 +1611,7 @@ fn new_settings_run_both_trials_of_their_own() {
         assert!(c.off.is_none() && n < 1_000, "the second trial's free window: {:?}", c.off);
     }
     // and new settings in the second trial's free window: both trials again, the second turning the lock off
+    assert_eq!(c.left_undecided(), Some(left(&c, "during")), "settings left in the second trial");
     measured(&mut c, 3, 8);
     assert_eq!((c.off, c.trial, c.kept_once()), (None, plan::Trial::None, None), "new settings again");
     let (mut seen_again, mut kept_at) = (false, None);
@@ -1614,4 +1624,5 @@ fn new_settings_run_both_trials_of_their_own() {
         assert!(n < 2_000, "trials that end");
     }
     assert_eq!((seen_again, c.off), (true, Some(true)), "kept by the first, off by the second");
+    assert_eq!(c.left_undecided(), None, "decided: its line was the final one");
 }
