@@ -331,6 +331,40 @@ mod acquisition_source_tests {
         }
     }
     #[test]
+    fn stepping_trigger_source_with_la_leaves_reference_for_a_channel() {
+        let mut ui = fixture(false);
+        ui.m.la.on = true;
+        assert!(ui.set_trigger_source(WaveId::Ch(1), false));
+        ui.m.trig_level = 0.125;
+        assert!(ui.set_trigger_source(WaveId::Ch(0), false));
+        assert!(ui.set_trigger_source(WaveId::Ref(0), false));
+        assert!(ui.m.trig_la_ok());
+        assert_eq!(ui.value(Item::TrigSrc), "R1");
+
+        ui.adjust(Item::TrigSrc, 1);
+
+        assert_eq!(ui.m.trigger_wave(), WaveId::Ch(1));
+        assert_eq!(ui.value(Item::TrigSrc), "CH2");
+        assert_eq!(ui.m.trig_level, 0.125);
+        assert!(!ui.record_mode());
+    }
+
+    #[test]
+    fn stepping_trigger_source_with_la_leaves_reference_for_a_digital_line() {
+        let mut ui = fixture(false);
+        ui.m.la.on = true;
+        assert!(ui.set_trigger_source(WaveId::Ref(0), false));
+        assert!(ui.m.trig_la_ok());
+
+        ui.adjust(Item::TrigSrc, n_ch() as i32);
+
+        assert_eq!(ui.m.trig_ref, None);
+        assert_eq!(ui.m.trig_line(), Some(0));
+        assert_eq!(ui.value(Item::TrigSrc), "D0");
+        assert!(!ui.record_mode());
+    }
+
+    #[test]
     fn same_context_ref_change_arms_fresh_condition_without_reusing_old_hits_or_force() {
         let mut ui = fixture(true);
         ui.set_trigger_source(WaveId::Ref(0), false);
