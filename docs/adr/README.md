@@ -26,7 +26,7 @@ A decision that touches two categories goes where its consequences are largest a
 |---|---|---|---|
 | [0001](code/0001-three-crates-with-pure-hal-and-dsp.md) | code | Three crates; the hardware layer and the signal processing are pure functions | accepted, amended by ADR 0064 and ADR 0083 |
 | [0002](code/0002-extension-by-registered-modules.md) | code | Decoders, measurements and analyser pages are modules behind one registration | accepted, amended by ADR 0058 |
-| [0003](code/0003-gpu-drawing-in-a-helper-process.md) | code | The GPU draws from commands in a helper process; the CPU stays the fallback | accepted |
+| [0003](code/0003-gpu-drawing-in-a-helper-process.md) | code | The GPU draws from commands in a helper process; the CPU stays the fallback | accepted, amended by ADR 0124 |
 | [0004](code/0004-standard-draw-path-by-default.md) | code | Two draw paths: Standard by default, Batch to choose | superseded by ADR 0029 |
 | [0005](ui-ux/0005-one-measurement-page.md) | ui-ux | One measurement page; one tap adds or removes | accepted |
 | [0006](ui-ux/0006-lists-scroll-by-bar-and-finger.md) | ui-ux | Lists scroll by a scroll bar and by the finger, not by buttons | accepted |
@@ -136,6 +136,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0120](system/0120-a-problem-report-is-a-redacted-bundle-the-scope-never-sends.md) | system | A problem report is a redacted bundle on the scope; the scope never sends it | proposed |
 | [0121](hardware/0121-aimed-batches-can-be-read-back-to-back-each-armed-right-after-the-read-before.md) | hardware | aimed batches can be read back to back, each armed right after the read before | proposed |
 | [0122](hardware/0122-aimed-batches-are-read-back-to-back-by-default.md) | hardware | aimed batches are read back to back by default | proposed |
+| [0124](code/0124-a-failed-gpu-helper-is-restarted-up-to-three-times.md) | code | A failed GPU helper is restarted up to three times, and the frame loop never waits for its end | proposed |
 <!-- end of the index -->
 
 ## Reading order for agents
