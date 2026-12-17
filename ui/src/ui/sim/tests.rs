@@ -548,6 +548,14 @@ fn drive_until(u: &mut Ui, done: impl Fn(&Ui) -> bool) {
     }
 }
 
+/// Vpp of the SIM record, checked to be a number: `assert_ne!` against NaN always passes, so a reading the background
+/// measurement has not finished would prove nothing.
+fn finite_vpp(u: &Ui) -> f64 {
+    let value = u.meas_at(WaveId::Ref(0), Meas::Vpp);
+    assert!(value.is_finite(), "Vpp of the SIM record is not measured yet");
+    value
+}
+
 #[test]
 fn sim_measurement_busy_covers_held_catalog_statistics() {
     use crate::json::{parse, J};
@@ -612,10 +620,10 @@ fn actual_default_ssc_accepts_fresh_large_captures_and_honors_stop_single_wait_f
     assert_eq!(u.refs[0].as_ref().unwrap().v.len(), count);
     assert!(!u.reference_search_busy(), "initial acceptance uses worker-computed hits");
     let first = u.refs[0].as_ref().unwrap().v[..8192].to_vec();
-    let first_value = u.meas_at(WaveId::Ref(0), Meas::Vpp);
+    let first_value = finite_vpp(&u);
     drive_until(&mut u, |u| u.replay.captures >= 2);
     assert_ne!(u.refs[0].as_ref().unwrap().v[..8192], first);
-    assert_ne!(u.meas_at(WaveId::Ref(0), Meas::Vpp), first_value);
+    assert_ne!(finite_vpp(&u), first_value);
     u.key(key::RUNSTOP);
     let held = u.refs[0].as_ref().unwrap().v[..8192].to_vec();
     let held_count = u.replay.captures;
