@@ -5,14 +5,16 @@
 Released on YYYY-MM-DD. Waveforms a second, a steadier picture, safer updates and tighter network defaults. Live display
 compression is on by default at slow time bases (from 5 us/div with one channel): the scope reads min/max pairs of the
 part of a record the screen shows instead of every sample, and the views it locks to the screen read their batches back
-to back; the entries below give what each step measured. At fast time bases the scope reads one batch per screen
-refresh, so the trace no longer flickers between thin and full pictures, and Display > Dots starts as Auto. Average in
-software shows and measures the average of the samples, as the stock firmware does, and a measurement of a clipped trace
-reads `----`. An update says whether it is a signed release of dekajoule/oos, and after an install by kexec the scope
-restarts by itself into the new build. An empty **Allowed** now means this network only, IPv6 off really is off, and
-HiSLIP has a switch of its own, off by default. New: Menu > System > Report a problem, the FFT's span, centre and Vrms,
-the cursors on the Multipurpose knobs, the clipping warning, WPA3 and RTL8811AU sticks for WLAN, a journal on the data
-area. The fourth field of `*IDN?` carries the build after the version (Interface). Several ideas come from the fork
+to back; the entries below give what each step measured. On one DHO924S, measured with RAM builds in quiet windows, 4
+channels at 1 us/div in Peak detect read 1.087 times the records a second of the fork yottabytesolutions/oos 0.2.2
+(0.987 before the drawing change of #1213). At fast time bases the scope reads one batch per screen refresh, so the
+trace no longer flickers between thin and full pictures, and Display > Dots starts as Auto. Average in software shows
+and measures the average of the samples, as the stock firmware does, and a measurement of a clipped trace reads `----`.
+An update says whether it is a signed release of dekajoule/oos, and after an install by kexec the scope restarts by
+itself into the new build. An empty **Allowed** now means this network only, IPv6 off really is off, and HiSLIP has a
+switch of its own, off by default. New: Menu > System > Report a problem, the FFT's span, centre and Vrms, the cursors
+on the Multipurpose knobs, the clipping warning, WPA3 and RTL8811AU sticks for WLAN, a journal on the data area. The
+fourth field of `*IDN?` carries the build after the version (Interface). Several ideas come from the fork
 yottabytesolutions/oos, named at each entry. 0.3.0-rc.1 was the candidate of this release.
 
 Updating: after an install by kexec the scope now restarts by itself into the trial start of the new build, which then
@@ -24,13 +26,12 @@ installed" message is showing unless it is still there after two minutes: a main
 data area inconsistent, and the next start left `/oos` unmounted (#1212).
 
 Known: with the batches read back to back (`acq.flow`, on by default), some pictures in Dots Auto hold two batches and
-look twice as dense as the others at minimum persistence; `acq.flow = off` gives even pictures. Measured against the
-fork yottabytesolutions/oos 0.2.2 on one DHO924S, 4 channels at 1 us/div in Peak detect read about 4 % fewer records a
-second. The restart by itself after an install ran on DHO924S units and is not yet tried on a DHO800. Going back to an
-earlier build by kexec, that build's own install start decides how it ends: its screen may end on a shell prompt or a
-kernel line; wait two minutes, then switch off and on. Off by default and not yet verified on a scope:
-`boot.card_bus = sdr104`, `boot.watchdog`, `xdma.msi`, `acq.read_lead`, `analysis.background`, and `data.journal` for a
-data area made by an earlier build. Holding a history key to repeat was not yet tried on a scope.
+look twice as dense as the others at minimum persistence; `acq.flow = off` gives even pictures. The restart by itself
+after an install ran on DHO924S units and is not yet tried on a DHO800. Going back to an earlier build by kexec, that
+build's own install start decides how it ends: its screen may end on a shell prompt or a kernel line; wait two minutes,
+then switch off and on. Off by default and not yet verified on a scope: `boot.card_bus = sdr104`, `boot.watchdog`,
+`xdma.msi`, `acq.read_lead`, `analysis.background`, and `data.journal` for a data area made by an earlier build. Holding
+a history key to repeat was not yet tried on a scope.
 
 Added:
 
