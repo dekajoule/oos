@@ -256,6 +256,18 @@ class FirstFormat(unittest.TestCase):
         result, calls = self.run_mount(SECTOR0="1")
         self.assert_refused(result, calls, bytes(AREA), "making the filesystem failed, nothing written")
 
+    # Break it catches: a first format that starts on a partition, or a board description, with fewer sectors than the
+    # layout it must make, and a message that does not show the gap first
+    def test_a_geometry_smaller_than_the_layout_is_refused_before_any_access(self):
+        for have, board, short in ((32767, 32768, 1), (16384, 16384, 16384), (32768, 16384, 16384), (32767, 32767, 1)):
+            with self.subTest(have=have, board=board):
+                (self.root / "sys-block/size").write_text(f"{have}\n")
+                (self.root / "board").write_text(f"OOS_OOSDATA_LBA=123456\nOOS_OOSDATA_SECTORS={board}\n")
+                before = self.card()
+                result, calls = self.run_mount()
+                self.assert_refused(result, calls, before, f"is {short} sectors short: the layout needs 32768")
+                self.assertEqual(calls, [])
+
 
 if __name__ == "__main__":
     unittest.main()

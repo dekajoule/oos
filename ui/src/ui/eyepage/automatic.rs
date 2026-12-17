@@ -344,6 +344,12 @@ impl Ui {
         self.auto_eye_key_for(false)
     }
 
+    /// The identity of the Eye inputs. A completion publishes only if the context key at completion equals the key at
+    /// submit, and only while the other gates hold: the job is still valid (no input gap or invalidation since submit),
+    /// the page is open, and automatic analysis is on or the record is large. The key covers every input of the
+    /// computation and nothing that is only a gate: channel visibility gates the analysis but is not an input, so a
+    /// channel turned off and on again between two polls keeps the key, and the job, valid. A gap the poll sees while
+    /// the channel is off rejects the job instead.
     fn auto_eye_key_for(&self, snapshot: bool) -> Option<Key> {
         let mut key = vec![
             self.waveform_epoch(),
@@ -434,12 +440,9 @@ impl Ui {
     }
 
     pub(in crate::ui) fn eye_auto_poll(&mut self) {
-        // Observe a stopped channel gap even when no record is delivered.
-        if self.eye_open() && self.azr.eye_auto.pending_valid {
-            if let Some(missing) = self.eye_current_missing() {
-                self.azr.page.missing = Some(self.eye_missing_notice(missing));
-                self.azr.eye_auto.input_gap();
-            }
+        // STOP delivers no record: a channel gap is seen here, also while the page is not shown.
+        if self.azr.eye_auto.pending_valid && self.eye_current_missing().is_some() {
+            self.azr.eye_auto.input_gap();
         }
         self.eye_auto_complete();
     }
@@ -762,6 +765,99 @@ mod performance_and_timing_tests {
         ui.eye_auto_poll();
         assert_eq!(ui.azr.eye_auto.applied_results, 1);
         assert!(ui.azr.eye_res.is_some());
+    }
+
+    /// A stopped Eye page analysing CH1 as `role`, with its job submitted and not yet completed.
+    fn stopped_channel_eye(role: &str) -> (Ui, mpsc::Receiver<Job>, mpsc::SyncSender<Finished>, Job) {
+        let (mut ui, requests, results) = controlled(1);
+        let mut rec = Ui::blank_record();
+        rec.dt = 1e-12;
+        rec.ch[0] = ui.refs[0].as_ref().unwrap().v.to_vec();
+        ui.last[0] = Some(rec.clone());
+        ui.m.ch[0].on = true;
+        ui.m.run = RunState::Stop;
+        ui.m.view = AView::Eye;
+        match role {
+            "source" => ui.m.eye_src = WaveId::Ch(0),
+            _ => ui.m.eye_b = Some(WaveId::Ch(0)),
+        }
+        ui.eye_update(&rec);
+        let job = requests.try_recv().unwrap();
+        (ui, requests, results, job)
+    }
+
+    /// Visibility is a gate, not an input: off and on again with no poll in between leaves the job valid, and its
+    /// result is the one a fresh submit on the same state gives.
+    #[test]
+    fn a_channel_off_and_on_between_polls_publishes_the_fresh_result() {
+        for role in ["source", "clock"] {
+            let (mut ui, _requests, results, job) = stopped_channel_eye(role);
+            let context = ui.auto_eye_context_key();
+            ui.m.ch[0].on = false;
+            ui.m.ch[0].on = true;
+            assert_eq!(ui.auto_eye_context_key(), context);
+            results.send(job.finish()).unwrap();
+            ui.eye_auto_poll();
+            assert_eq!(ui.azr.eye_auto.applied_results, 1, "{role}");
+
+            let (mut fresh, _fresh_requests, fresh_results, fresh_job) = stopped_channel_eye(role);
+            fresh_results.send(fresh_job.finish()).unwrap();
+            fresh.eye_auto_poll();
+            assert_eq!(fresh.azr.eye_auto.applied_results, 1, "{role}");
+            assert_eq!(format!("{:?}", ui.azr.eye_res), format!("{:?}", fresh.azr.eye_res), "{role}");
+            assert!(ui.azr.eye_res.is_some(), "{role}");
+        }
+    }
+
+    /// A keyed setting changed while the channel is off changes the context key, so the old job is stale.
+    #[test]
+    fn a_keyed_setting_changed_while_off_discards_the_completion() {
+        for role in ["source", "clock"] {
+            for change in ["offset", "coupling"] {
+                let (mut ui, _requests, results, job) = stopped_channel_eye(role);
+                let context = ui.auto_eye_context_key();
+                ui.m.ch[0].on = false;
+                match change {
+                    "offset" => ui.m.ch[0].offset += 0.5,
+                    _ => {
+                        ui.m.ch[0].coupling = if ui.m.ch[0].coupling == crate::model::Coupling::Ac {
+                            crate::model::Coupling::Dc
+                        } else {
+                            crate::model::Coupling::Ac
+                        }
+                    }
+                }
+                ui.m.ch[0].on = true;
+                assert_ne!(ui.auto_eye_context_key(), context, "{role} {change}");
+                results.send(job.finish()).unwrap();
+                ui.eye_auto_poll();
+                assert_eq!(ui.azr.eye_auto.applied_results, 0, "{role} {change}");
+                assert!(ui.azr.eye_res.is_none(), "{role} {change}");
+            }
+        }
+    }
+
+    /// STOP delivers no record, so only the poll sees a channel go off and come back while the worker runs, also
+    /// while the page is not shown.
+    #[test]
+    fn a_gap_seen_only_by_the_poll_rejects_pending_work() {
+        for (role, shown) in [("source", true), ("clock", true), ("source", false), ("clock", false)] {
+            let (mut ui, requests, results, old) = stopped_channel_eye(role);
+            let context = ui.auto_eye_context_key();
+            if !shown {
+                ui.m.view = AView::Scope;
+            }
+            ui.m.ch[0].on = false;
+            ui.eye_auto_poll();
+            ui.m.ch[0].on = true;
+            ui.m.view = AView::Eye;
+            assert_eq!(ui.auto_eye_context_key(), context, "the identity alone cannot reject the old job");
+            results.send(old.finish()).unwrap();
+            ui.eye_auto_poll();
+            assert_eq!(ui.azr.eye_auto.applied_results, 0, "{role} shown={shown}");
+            assert!(ui.azr.eye_res.is_none(), "{role} shown={shown}");
+            assert!(requests.try_recv().is_ok(), "the returned input is analysed afresh");
+        }
     }
 
     #[test]

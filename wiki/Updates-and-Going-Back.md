@@ -16,17 +16,26 @@ curl --data-binary @oos-<version>.oosupd http://<scope>:8080/update
 
 The scope first restarts into the new build by itself (kexec), and the new build installs itself from there;
 a capable candidate is first verified, written to the rollback slot and read back while recovery stays intact.
-Legacy whole-package handoffs write no image before the kexec restart. After a successful install the screen says
-"The update is installed": switch off at the mains, wait 30 seconds and switch on, into the trial start. Updating
-to 0.3.0-rc.1 shows a blinking shell prompt at that point instead (no oos-ui, no network): the install has
-ended. Switch the scope off at the mains, wait 30 seconds and switch it on; the new build starts if it was installed
-(`oos-update status` shows the last event). Acquisition stays off in the install kernel. A kernel
-command line with a malformed [install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word)
-starts normally instead, without installing. Automatic warm restart is host-tested, not yet
-verified on hardware, and off by default.
-Set `update.warm_restart = on` in `/oos/system.conf` to opt in. If the screen stays dark or shows a kernel
-panic during the kexec start, switch off at the mains, wait 30 seconds and switch on: the previous OOS build starts
-(stock in one-shot mode). Coming from 0.1.0, which installs directly: power-cycle after the install too.
+Legacy whole-package handoffs write no image before the kexec restart. After a successful install the scope restarts
+by itself into the new build's trial start, and the new build confirms itself about 20 seconds after its start-up:
+nothing to do, and no message on the screen. On a DHO924S that took about two to two and a half minutes from the
+install. **Leave the scope on until the new build has confirmed itself** (System > Update shows it): switching it off
+and on before that counts as a failed start of the new build. Stock starts next (in Persist mode too), and the next
+OOS start goes back to the build before, so the update is lost. The automatic restart ran on DHO924S units only so far;
+on a DHO800 it is not yet verified on hardware.
+
+To have the scope wait for you instead, set `update.warm_restart = off` in `/oos/system.conf` (exactly `off`: `OFF`,
+`0`, `false`, `no` or an empty value keep the automatic restart). Then, and also when the
+automatic restart fails, the screen says "The update is installed": switch off at the mains, wait 30 seconds and
+switch on, into the trial start. The install start runs the new build's own start-up, so an update to an older build
+(a downgrade) ends the way that build's own install start does. Updating to 0.3.0-rc.1 shows a blinking shell prompt
+at that point instead (no oos-ui, no network), unless `update.warm_restart = on` was set: the install has ended.
+Switch the scope off at the mains, wait 30 seconds and switch it on; the new build starts if it was installed
+(`oos-update status` shows the last event). Acquisition stays off in the install kernel. A kernel command line with a
+malformed [install word](https://github.com/dekajoule/oos/blob/main/docs/update.md#install-word) starts normally
+instead, without installing. If the screen stays dark or shows a kernel panic during the kexec start, switch off at
+the mains, wait 30 seconds and switch on: the previous OOS build starts (stock in one-shot mode). Coming from 0.1.0,
+which installs directly: power-cycle after the install too.
 
 A kexec start that was cut by a reset or hung leaves a short note for the next start (host-tested, not yet verified on
 hardware): `oos-update status` has a line `last kexec` and System > Update a short one, saying whether the load
@@ -187,7 +196,9 @@ If the install that follows the kexec start fails, OOS reads the card to decide 
 `recovery` image that was written and read back whole is kept, also when saving the update state failed afterwards:
 the rollback slot stays and the next start counts it as a trial. A write that did not finish is reconciled back: the
 previous build is written to `recovery` again. If the card cannot be read to settle this, nothing is changed and the
-next OOS start tries again. This is covered by host tests only; it has not been verified on a unit.
+next OOS start tries again. Only the failed update's own kexec restart is cleared: another update prepared in the
+moment between the failed install and this check keeps its restart, and the message names it. This is covered by host
+tests only; it has not been verified on a unit.
 Staged installs are host-tested only and still need unit validation.
 The transaction and interruption rules are in
 [the update reference](https://github.com/dekajoule/oos/blob/main/docs/update.md#staged-handoff).

@@ -16,8 +16,16 @@ RANDOM_UUID=/proc/sys/kernel/random/uuid
 grep -q ' /oos ' /proc/mounts && exit 0
 for i in $(seq 1 50); do [ -b $P ] && break; sleep 0.2; done
 [ -b $P ] || { echo "oos-mount-data: no $P (blkdevparts missing from the command line?)"; exit 1; }
-[ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] && [ "$(cat $S/size)" = "$OOS_OOSDATA_SECTORS" ] || { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
 AREA=$((65536 * 256))
+not_area() { echo "oos-mount-data: $P is not LBA $OOS_OOSDATA_LBA + $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
+[ "$(cat $S/start)" = "$OOS_OOSDATA_LBA" ] || not_area
+# The first format makes the whole area ($AREA bytes). A partition, or a board description, with fewer sectors is
+# refused before anything is read or written, with the gap first.
+have=$(cat $S/size) && [ -n "$have" ] && have=$((have)) && want=$((AREA / 512)) && [ "$((OOS_OOSDATA_SECTORS))" -ge 0 ] ||
+	{ echo "oos-mount-data: cannot read the size of $P, not touching it"; exit 1; }
+[ "$have" -ge "$want" ] && [ "$((OOS_OOSDATA_SECTORS))" -ge "$want" ] ||
+	{ echo "oos-mount-data: $P is $((want - (have < OOS_OOSDATA_SECTORS ? have : OOS_OOSDATA_SECTORS))) sectors short: the layout needs $want, the partition has $have, the board names $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
+[ "$have" = "$OOS_OOSDATA_SECTORS" ] || not_area
 # dd also succeeds on a short read: a read of the area decides nothing unless it succeeded with every byte asked for
 R=$(mktemp) && N=$(mktemp) && I=$(mktemp) && F=$(mktemp) ||
 	{ echo "oos-mount-data: no scratch file, not touching $P"; exit 1; }

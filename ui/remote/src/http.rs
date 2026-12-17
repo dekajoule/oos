@@ -252,7 +252,7 @@ fn update_page(status: &str, last: &str) -> String {
 <pre>{}</pre>
 <p>Package (<code>.oosupd</code>, signed): <input type="file" id="f" accept=".oosupd"> <button onclick="up()">Install</button></p>
 <pre id="r">{}</pre>
-<p>The new build starts on trial at the next power-on; a failed start writes the previous build back.
+<p>After its install the scope restarts by itself into the new build, which starts on trial (a direct install: at the next power-on). Leave the scope on until the new build has confirmed itself, about two minutes: a power cycle before that counts as a failed start. A failed start writes the previous build back.
 Command line: <code>curl --data-binary @oos-dev.oosupd http://&lt;scope&gt;:8080/update</code></p>
 <script>
 function up(){{const f=document.getElementById('f').files[0];if(!f)return;const r=document.getElementById('r');

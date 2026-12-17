@@ -664,11 +664,10 @@ impl Scpi {
                 return Some(t(&ui.cal_status_text()));
             }
             // :CALibrate:STARt 0..n[,ZERO]   (0 = all channels of the model, n its last, a larger number n too; the
-            // inputs must be disconnected). Anything else is -224 and starts nothing (#1192).
+            // inputs must be disconnected). Anything else, a third parameter too, is -224 and starts nothing (#1192,
+            // #1197).
             if kw(nodes[1], "STARt") && !query {
-                let mut it = arg.split(',');
-                let ch = it.next().unwrap_or("").trim();
-                if ui.selfcal_remote(ch, it.next().is_some_and(|z| kw(z.trim(), "ZERO"))).is_err() {
+                if ui.selfcal_remote(arg).is_err() {
                     self.push_err(format!("-224,\"Illegal parameter value\" {}", arg));
                 }
                 return Some(None);

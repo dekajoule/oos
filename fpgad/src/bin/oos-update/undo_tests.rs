@@ -86,10 +86,15 @@ fn every_undo_step_runs_and_each_failure_is_reported_by_name_in_order() {
         let failed: Vec<_> = STOPPED.iter().enumerate().filter(|(i, _)| fails & 1 << i != 0).map(|(_, s)| s).collect();
         let want: Vec<String> = failed.iter().map(|(n, c)| format!("undo {}: {} broke", n, c)).collect();
         assert_eq!(reports, want, "fails {:09b}", fails);
-        let names: Vec<&str> = failed.iter().map(|s| s.0).collect();
+        let entries: Vec<String> = STOPPED
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| fails & 1 << i != 0)
+            .map(|(i, (n, c))| format!("#{} {}: {} broke", i + 1, n, c))
+            .collect();
         match back {
-            Ok(()) => assert!(names.is_empty(), "fails {:09b}", fails),
-            Err(e) => assert!(e.ends_with(&format!("{} of its steps: {}", names.len(), names.join(", "))), "{}", e),
+            Ok(()) => assert!(entries.is_empty(), "fails {:09b}", fails),
+            Err(e) => assert_eq!(e, format!("undo failed in {} of its steps: {}", entries.len(), entries.join("; "))),
         }
     }
 }
@@ -105,7 +110,7 @@ fn the_way_back_brings_back_only_what_was_stopped() {
         let back = back(&f, "refused", reopen, None, |l| reports.push(l.to_string()));
         assert_eq!(*f.log.borrow(), want);
         assert_eq!(reports, ["undo unload the kernel: unload broke"]);
-        assert!(back.unwrap_err().ends_with("1 of its steps: unload the kernel"));
+        assert_eq!(back.unwrap_err(), "undo failed in 1 of its steps: #1 unload the kernel: unload broke");
     }
     // a display left bound and no link down: nothing of them to bring back
     let q = Quiet { links: Vec::new(), routes: Vec::new(), display: false };

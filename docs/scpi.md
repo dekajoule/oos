@@ -406,7 +406,7 @@ sets them yet. The voltage, the current, the input, the clock and the reference 
 | `:DVM:CURRent?` | Reads volts. |
 | `:COUNter:CURRent?` / `:COUNter:TOTalize:CLEar` | Current result / reset accumulated counter statistics. |
 
-Cursor changes preserve capture statistics and an armed Single. Track values use the selected native/reference waveform and physical origin; positions remain viewport fractions. DVM/counter sources are acquired channels, not references; physical meter/counter parity is not established.
+Cursor changes preserve capture statistics and an armed Single. Track values use the selected native/reference waveform and physical origin; positions remain viewport fractions. On a channel whose points are minimum and maximum in turn (Peak detect, or a screen record of min/max pairs), the Track values and the Manual Y values in time mode read the mean of each point and its neighbour, as the decoders do. DVM/counter sources are acquired channels, not references; physical meter/counter parity is not established.
 
 ### DVM and counter settings
 
@@ -499,7 +499,7 @@ The switch of the logic analyser, its command and its place in a setup file. It 
 | `:LA:STATe[?]` | `ON`, `OFF`, `1`, `0`; the query answers `1` or `0` | `la` (on) | LA | The logic analyser, where the model has the LA port: its 16 lines are recorded with the channels. `ENABle` is another name of `STATe`. |
 <!-- settings:la:end -->
 
-`:IDENtify?` returns the app's signal identification. Calibration commands `:CALibrate:STARt 0..n[,ZERO]` (0 = all channels of the model, n = its number of channels; a larger number means channel n; anything that is not a whole number from 0 up, such as `CH2`, `-1`, `2.0` or no argument, is `-224,"Illegal parameter value"` and starts nothing), `:CALibrate:STATus?`, `:CALibrate:CANCel` operate the self-calibration workflow; start requires the appropriate disconnected-input setup. They are not passive diagnostic reads.
+`:IDENtify?` returns the app's signal identification. Calibration commands `:CALibrate:STARt 0..n[,ZERO]` (0 = all channels of the model, n = its number of channels; a larger number means channel n; anything that is not a whole number from 0 up, such as `CH2`, `-1`, `2.0` or no argument, is `-224,"Illegal parameter value"` and starts nothing; `ZERO`, in any letter case, adds the AFE zero, and a second parameter other than `ZERO` or a third parameter is the same error and starts nothing), `:CALibrate:STATus?`, `:CALibrate:CANCel` operate the self-calibration workflow; start requires the appropriate disconnected-input setup. They are not passive diagnostic reads.
 
 `:SYSTem:STATe?`'s `dma timeouts` counts C2H transfers that fail with a timeout: mandatory analog reads,
 raw replays, STOP views and final reads, roll/scan chunks, segment stamps and waveforms, and optional LA,
@@ -725,7 +725,7 @@ command does not take is refused with `-224`.
 
 ### Track cursors, mask and histogram
 
-Track cursor B now has its own CH/ref source: `:CURSor:TRACk:SOURce1[?]` and `:SOURce2[?]`. An unset B follows A. Sampling uses each source's native dt/t0 plus deskew and the current detail view. A/B readback is display-only and does not arm acquisition or enable an ADC. `YDELta` is unavailable when the two source units differ. Manual cursors still have one common source; independent manual B is not a second acquisition channel. Setting both time and voltage positions promotes the UI to XY cursors instead of discarding the other axis.
+Track cursor B now has its own CH/ref source: `:CURSor:TRACk:SOURce1[?]` and `:SOURce2[?]`. An unset B follows A. Sampling uses each source's native dt/t0 plus deskew and the current detail view. On points that are minimum and maximum in turn (Peak detect, min/max pair records), the cursor reads the mean of each point and its neighbour, as the decoders do. A/B readback is display-only and does not arm acquisition or enable an ADC. `YDELta` is unavailable when the two source units differ. Manual cursors still have one common source; independent manual B is not a second acquisition channel. Setting both time and voltage positions promotes the UI to XY cursors instead of discarding the other axis.
 
 Mask commands are `:MASK:ENABle[?]`, `:SOURce[?]`, `:X[?]`, `:Y[?]`, `:CREate`, `:RESet`, `:OPERate[?]`, `:FAILed?`, `:PASSed?`, `:TOTal?`. Mask sources are physical CH roles, not reference or Math inputs. A mask needs accepted channel data; enabling a page or querying a counter does not prove a valid mask or physical pass/fail result.
 

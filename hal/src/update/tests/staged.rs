@@ -217,7 +217,7 @@ fn a_failed_state_save_after_the_read_back_keeps_the_image_for_reconcile() {
     assert!(e.contains("injected failure"), "{e}");
     assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7), "the read-back candidate is in recovery");
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the pending mark stays");
-    let m = slot::settle_failed_install(&f.state(), "build", &e, || Ok(f.card()));
+    let m = slot::settle_failed_install(&f.state(), KX_BUILD, &e, || Ok(f.card()));
     assert!(m.contains("injected failure") && m.contains("reconciled completed kexec install"), "{m}");
     assert_eq!(f.region(Region::Recovery), bootimg_dt(2, 7), "nothing is written back");
     assert_eq!((f.st().trial, f.st().kexec), (Some(0), None));
@@ -236,7 +236,7 @@ fn an_error_before_the_recovery_write_leaves_nothing_for_reconcile() {
     st.save(&f.state()).unwrap();
     assert!(slot::install(&mut f.card(), &f.state(), header(&package), "other", &[pk()], &RUN).is_err());
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD));
-    let m = slot::settle_failed_install(&f.state(), "build", "boom", || panic!("no install is pending: no card"));
+    let m = slot::settle_failed_install(&f.state(), KX_BUILD, "boom", || panic!("no install is pending: no card"));
     assert!(m.contains("boom") && m.contains("starts the previous build"), "{m}");
     assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
     assert!(f.st().kexec.is_none() && f.st().trial.is_none());
@@ -434,20 +434,20 @@ fn an_incomplete_write_is_rolled_back_and_a_failed_settlement_keeps_the_mark() {
         (f, e)
     };
     let (f, e) = cut("slot-settle-incomplete");
-    let m = slot::settle_failed_install(&f.state(), "build", &e, || Ok(f.card()));
+    let m = slot::settle_failed_install(&f.state(), KX_BUILD, &e, || Ok(f.card()));
     assert!(m.contains("power cut") && !m.contains("FAILED"), "{m}");
     assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
     assert!(f.st().trial.is_none() && f.st().kexec.is_none());
 
     let (f, e) = cut("slot-settle-no-card");
-    let m = slot::settle_failed_install(&f.state(), "build", &e, || Err("no card".into()));
+    let m = slot::settle_failed_install(&f.state(), KX_BUILD, &e, || Err("no card".into()));
     assert!(m.contains("settling it FAILED (no card)") && m.contains("tries again"), "{m}");
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the mark stays");
     assert_eq!(f.st().trial, Some(0));
 
     let (f, e) = cut("slot-settle-bad-rollback");
     f.poke(SLOT_LBA + 5, b"bad rollback");
-    let m = slot::settle_failed_install(&f.state(), "build", &e, || Ok(f.card()));
+    let m = slot::settle_failed_install(&f.state(), KX_BUILD, &e, || Ok(f.card()));
     assert!(m.contains("settling it FAILED"), "{m}");
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the mark stays");
     assert_eq!(&f.magic(), b"KRNL");
@@ -466,7 +466,7 @@ fn a_handoff_staged_during_the_settlement_survives_it() {
     let e = slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
     let path = f.state();
     let mut successor = None;
-    let m = slot::settle_failed_install(&path, "build", &e, || {
+    let m = slot::settle_failed_install(&path, KX_BUILD, &e, || {
         assert!(try_lock(&path).unwrap().is_none(), "the settlement holds the update lock");
         let p = path.clone();
         successor = Some(std::thread::spawn(move || {
@@ -487,6 +487,143 @@ fn a_handoff_staged_during_the_settlement_survives_it() {
     assert!(st.trial.is_none());
 }
 
+/// The install of the receiver releases the update lock when it returns its error, and the settlement takes it again.
+/// A successor that stages its handoff in between (a newer build, so the whole package rides along: recovery is on
+/// trial) either leaves it in the state (`refused: false`: its process ended without a jump or a refusal) or refuses
+/// it at once. Either way the cut install of the receiver's build is settled, and only its own handoff is cleared.
+#[test]
+fn a_handoff_staged_between_the_install_error_and_the_settlement_is_left_alone() {
+    const NEXT: &str = "20261109-090000";
+    for refused in [false, true] {
+        let f = ready(if refused { "slot-gap-refused" } else { "slot-gap-staged" });
+        let package = candidate();
+        stage(&f, &package, Some(&tree(7)), None).unwrap();
+        let mut card = f.card();
+        card.cut = Some(Region::Recovery);
+        let e = slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
+        assert_eq!(f.st().current.map(|c| c.build).as_deref(), Some(KX_BUILD), "the cut write is pending");
+        // the gap: another updater stages build NEXT and lets the lock go
+        let next = pkg::build_with(&SEED, NEXT, "6.12.115+", &bootimg_dt(3, 7), &[kexec::LINE]).unwrap();
+        let start = stage(&f, &next, Some(&tree(7)), None).unwrap().1.expect("a kexec start");
+        assert!(!start.from_slot);
+        drop(start);
+        if refused {
+            kexec_clear(&f.state(), "fake loader refused").unwrap();
+        }
+        assert_eq!(f.st().kexec.as_deref(), if refused { None } else { Some(NEXT) });
+        let m = slot::settle_failed_install(&f.state(), KX_BUILD, &e, || Ok(f.card()));
+        assert!(m.contains("power cut") && !m.contains("FAILED"), "{m}");
+        assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
+        assert_eq!(&f.magic(), b"OOSK", "rollback arms the restored image");
+        let st = f.st();
+        assert!(st.trial.is_none() && st.staged.is_none());
+        assert_eq!(st.current.map(|c| c.len), Some(bootimg_dt(1, 7).len() as u64));
+        if refused {
+            assert!(st.kexec.is_none() && !m.contains("left alone"), "{m}");
+        } else {
+            assert_eq!(st.kexec.as_deref(), Some(NEXT), "the successor's handoff stays");
+            assert!(m.contains(&format!("handoff of build {} is not this build's: left alone", NEXT)), "{m}");
+        }
+    }
+}
+
+/// An error before anything was written, and a successor that staged its handoff in the gap from the rollback slot
+/// (recovery is not on trial then): nothing is pending, and the receiver's refusal clears nothing of the successor's.
+#[test]
+fn a_refusal_after_an_early_error_leaves_a_successor_staged_in_the_slot() {
+    const NEXT: &str = "20261109-090000";
+    let f = ready("slot-gap-early");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    f.poke(SLOT_LBA + 5, b"corrupt");
+    let e = receive(&f, &package).unwrap_err();
+    assert!(e.contains("SHA-256"), "{e}");
+    let next =
+        pkg::build_with(&SEED, NEXT, "k", &bootimg_dt(3, 7), &[kexec::LINE, slot::LINE, (slot::KEY, &hex(&pk()))])
+            .unwrap();
+    let start = stage(&f, &next, Some(&tree(7)), None).unwrap().1.expect("a kexec start");
+    assert!(start.from_slot);
+    drop(start);
+    let m = slot::settle_failed_install(&f.state(), KX_BUILD, &e, || panic!("no install is pending: no card"));
+    assert!(m.contains("starts the previous build") && m.contains("left alone"), "{m}");
+    let st = f.st();
+    assert_eq!(st.kexec.as_deref(), Some(NEXT));
+    assert_eq!(st.staged.map(|s| s.build).as_deref(), Some(NEXT));
+    assert_eq!(f.region(Region::Slot), bootimg_dt(3, 7), "the successor's candidate stays");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7));
+}
+
+/// A build id as `boot/build-dev-image.sh` writes it (`<time> kernel <release>`): several words, so its short form
+/// (`short`) is not the id the state's mark and entries carry. The receiver's own handoff is refused after an early
+/// error, and a cut write is settled while a successor's handoff came and went in the gap.
+#[test]
+fn a_build_id_of_several_words_settles_and_refuses_its_own_handoff() {
+    const BUILD: &str = "20261108-090000 kernel 6.12.115+";
+    const NEXT: &str = "20261109-090000 kernel 6.12.115+";
+    let capable = |build: &str, tag: u8| {
+        pkg::build_with(
+            &SEED,
+            build,
+            "6.12.115+",
+            &bootimg_dt(tag, 7),
+            &[kexec::LINE, slot::LINE, (slot::KEY, &hex(&pk()))],
+        )
+        .unwrap()
+    };
+    let install = |f: &Fake, card: &mut Card, package: &[u8]| {
+        slot::install(card, &f.state(), header(package), BUILD, &[pk()], &RUN).unwrap_err()
+    };
+    // an early error: nothing pending, the own handoff (mark and staged entry) refused
+    let f = ready("slot-words-early");
+    let package = capable(BUILD, 2);
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    assert_eq!(f.st().kexec.as_deref(), Some(BUILD));
+    f.poke(SLOT_LBA + 5, b"corrupt");
+    let e = install(&f, &mut f.card(), &package);
+    let m = slot::settle_failed_install(&f.state(), BUILD, &e, || panic!("no install is pending: no card"));
+    assert!(m.starts_with("Update 20261108-090000 ran") && !m.contains("left alone"), "{m}");
+    assert!(f.st().kexec.is_none() && f.st().staged.is_none());
+    // a cut write, and a successor that staged and refused its handoff in the gap: the previous build is back
+    let f = ready("slot-words-cut");
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut card = f.card();
+    card.cut = Some(Region::Recovery);
+    let e = install(&f, &mut card, &package);
+    let next = pkg::build_with(&SEED, NEXT, "6.12.115+", &bootimg_dt(3, 7), &[kexec::LINE]).unwrap();
+    drop(stage(&f, &next, Some(&tree(7)), None).unwrap());
+    kexec_clear(&f.state(), "fake loader refused").unwrap();
+    let m = slot::settle_failed_install(&f.state(), BUILD, &e, || Ok(f.card()));
+    assert!(m.contains("power cut") && !m.contains("FAILED"), "{m}");
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
+    assert!(f.st().trial.is_none() && f.st().kexec.is_none());
+}
+
+/// An ordinary start settles a cut kexec install that its mark names, while a staged entry of another build is in
+/// the state (a staging whose process ended before its mark was written): the settlement clears only the mark of
+/// the settled build, and `kexec_missed` in the same start reports the other build's entry and clears it.
+#[test]
+fn an_ordinary_settlement_leaves_a_stale_staged_entry_to_kexec_missed() {
+    let f = ready("slot-stale-staged");
+    let package = candidate();
+    stage(&f, &package, Some(&tree(7)), None).unwrap();
+    let mut card = f.card();
+    card.cut = Some(Region::Recovery);
+    slot::install(&mut card, &f.state(), header(&package), KX_BUILD, &[pk()], &RUN).unwrap_err();
+    let mut st = f.st();
+    assert_eq!((st.kexec.as_deref(), st.trial), (Some(KX_BUILD), Some(0)));
+    st.staged =
+        Some(Entry { build: "20261109-090000 kernel 6.12.115+".into(), sha256: [2; 32], len: 1000, release: None });
+    st.save(&f.state()).unwrap();
+    assert!(reconciled(&f).written);
+    assert_eq!(f.region(Region::Recovery), bootimg_dt(1, 7), "the previous build is back");
+    let st = f.st();
+    assert!(st.kexec.is_none() && st.trial.is_none());
+    assert_eq!(st.staged.map(|e| e.build).as_deref(), Some("20261109-090000 kernel 6.12.115+"));
+    let m = kexec_missed(&f.state(), false).unwrap().expect("the stale entry is reported");
+    assert!(m.contains("20261109-090000") && m.contains("not installed"), "{m}");
+    assert!(f.st().staged.is_none());
+}
+
 // Break it catches: an error of the refusal dropped. The message then claimed a settled install while the handoff
 // stayed in the state. A directory where the state's temporary file goes makes the save fail, also for root.
 #[test]
@@ -497,7 +634,7 @@ fn a_refusal_that_cannot_save_keeps_the_handoff_and_says_so() {
     let path = f.state();
     let blocker = path.with_extension("new");
     std::fs::create_dir(&blocker).unwrap();
-    let m = slot::settle_failed_install(&path, "build", "boom", || panic!("no install is pending: no card"));
+    let m = slot::settle_failed_install(&path, KX_BUILD, "boom", || panic!("no install is pending: no card"));
     std::fs::remove_dir(&blocker).unwrap();
     assert!(m.contains("boom") && m.contains("clearing the handoff FAILED"), "{m}");
     assert_eq!(f.st().kexec.as_deref(), Some(KX_BUILD), "the handoff stays");

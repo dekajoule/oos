@@ -1,6 +1,6 @@
 # ADR 0003: The GPU draws from commands in a helper process; the CPU stays the fallback
 
-- Status: accepted
+- Status: accepted (an amendment is proposed in ADR 0124)
 - Date: 2026-11-12
 - Category: code
 

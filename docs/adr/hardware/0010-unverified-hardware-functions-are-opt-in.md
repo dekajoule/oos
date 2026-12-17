@@ -43,6 +43,7 @@ The keys on 2026-11-15, as read by the code (`crate::sysconf::flag` and `setting
 | `pacing.clock = timer` | the frame loop on its 30 Hz timer instead of every third vblank of the panel (`ui/src/pacing.rs`) | flip on by default since it was verified on the unit 2026-11-25 (panel 97.4 Hz, 32.5 pictures/s, no fallback); `timer` is the way back |
 | `trig.hw_status = off` | trigger status read from the FPGA | on by default since it was verified on the unit 2026-11-13 |
 | `meas.deep_raw = off` | mean-type measurements from raw deep reads | on by default since it was verified on the unit 2026-11-15 |
+| `update.warm_restart = off` | after a kexec install, the install start waits for a power cycle instead of restarting into the new build's trial start | the restart on by default since it was verified on the unit 2026-12-15, on a DHO924S only (ADR 0123; until then `update.warm_restart = on`, off by default) |
 
 A verified key keeps its `off` for a while as the way back; it is removed with the old path.
 
