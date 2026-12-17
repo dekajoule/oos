@@ -1086,9 +1086,10 @@ deadline only when that was sooner, and never held, so a batch some 26 ms long r
   or than 2 % of its steps from fifty steps on (`LATE_MOST`; in a half-second window: at most one late picture; 4 ch
   10 us/div on the DHO924S went free on rate alone, 752 records a
   second against 670, with 33.9 % of its pictures late); logged with both rates (`the locked cadence is on/off for
-  these settings`). A trial that keeps the lock is run once more two seconds later (`TRIAL_AGAIN_US`, #1216), and the
-  lock stays only where that one keeps it too: one pair of windows kept it in 6 of 40 visits of the 4 ch 1 us/div views
-  on the DHO924S after #1213, which then read 10 to 24 % fewer records a second than the free visits. In the cadence model: Dots Auto at the reference view
+  these settings`). A trial that keeps the lock on its rate, its free window on time, is run once more two seconds
+  later (`TRIAL_AGAIN_US`, #1216), and the lock stays only where that one keeps it too: one pair of windows kept it in
+  6 of 40 visits of the 4 ch 1 us/div views and 2 ch 1 us/div on the DHO924S after #1213, which then read 10 to 24 %
+  fewer records a second than the free visits. In the cadence model: Dots Auto at the reference view
   (#1016's and the DHO924S's), the view the workers bound and 4 ch 10 us/div go free and read as main within 3 % (4 to
   13 % fewer locked); the reference view Dots On, 1 ch 1 us/div Auto and Dots, 4 ch 1 us/div and the author's view
   stay locked after their trial, one even batch a step, none late. Which views go free on a unit is the unit's

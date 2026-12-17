@@ -43,7 +43,7 @@ reads at least 97 % of the free run's records a second, or where the free window
 2 % of its steps where 2 % is more than one (from fifty steps on); else it is off. The late pictures are counted until
 0.1 s after the free window (some three steps, the free run going on), so that the steps its last batches make late are
 in. In a window of half a second, some seventeen steps at 32.5 Hz, that is at most one late picture. Decided once for
-the settings and logged with both rates.
+the settings (a lock kept on its rate after a second trial: the note of 2026-12-17) and logged with both rates.
 
 ## Note, 2026-12-10
 
@@ -56,17 +56,20 @@ any case and the 2 % applies only from fifty steps on (main before the lock show
 
 ## Note, 2026-12-17
 
-A trial that keeps the lock is run once more two seconds later (`TRIAL_AGAIN_US`), the lock on in between; the lock
-stays only where the second trial keeps it too, and goes off where either does not (#1216). On the DHO924S after #1213
-(RAM builds, A-B-B-A on one boot, the 100 kHz square on CH1), 6 of 40 visits to the 4 ch 1 us/div views and 2 ch
-1 us/div kept the lock with one trial of 0.98 to 1.03 (locked against free; before #1213 0 of 40, at 0.83 to 0.96) and
-then read 3,956 to 4,765 records a second, where most free visits read 5,000 to 5,300. Their free windows had read 4,579
-to 4,799. The views that keep the lock on that unit (1 ch 1 us/div, 4 ch 10 us/div) read 0.99 to 1.03 in all 32 of
-their trials of the session, so a threshold on one pair of windows cannot tell the two apart: 1.03 would turn 31 of
-those 32 off, 0.99 would keep 5 of the 6. A second trial costs a view that keeps the lock another 1.3 s or so, half of
-it free, once for its settings. Not yet verified on hardware: that a second trial goes off in such visits (the host test
-`grant_tests.rs::a_lock_kept_by_one_trial_stays_only_where_a_second_keeps_it_too` stands in for it with the rates those
-visits read afterwards).
+A trial that keeps the lock on its rate, its free window on time, is run once more two seconds later
+(`TRIAL_AGAIN_US`), the lock on in between; the lock stays only where the second trial keeps it too (#1216). A trial
+that keeps it because the free run's pictures are late decides for good, as before. On the DHO924S after #1213 (RAM
+builds, A-B-B-A on one boot, the 100 kHz square on CH1), 6 of 40 visits to the 4 ch 1 us/div views and 2 ch 1 us/div
+kept the lock with one trial of 0.98 to 1.03 (locked against free; before #1213 0 of 40, at 0.83 to 0.96) and then read
+3,956 to 4,765 records a second, where most free visits read 5,000 to 5,300. Their free windows had read 4,579 to
+4,799. 1 ch 1 us/div, which keeps the lock on its rate, read 1.00 to 1.02 in all 16 of its trials of the session, so a
+threshold on one pair of windows cannot tell it from those six: 1.03 would turn all 16 off, 0.99 would keep 5 of the
+6. (4 ch 10 us/div kept the lock in all 16 of its trials by its late pictures.) With the next logged trial of the same
+view standing in for the second, 2 of the 6 stay kept; a second trial makes such a keep less likely, it does not rule it
+out. A trial moved later alone, instead of a second one, would help only if the cause is a transient right after the
+settings; the log cannot tell that from noise in one pair of windows. A second trial costs a view that keeps the lock
+on its rate about 1.3 s more, half of it free, once for its settings. Measured on the unit: see #1216 and the pull
+request that brought this note.
 
 ## Alternatives
 
@@ -98,6 +101,7 @@ are unchanged.
 `TRIAL_DRAIN_US`, `TRIAL_AGAIN_US`), `ui/src/board/dho/hw/batch.rs` (`Left::given`),
 `ui/src/stages.rs` (`Pictures::late_of`), the host tests
 `cadence_tests.rs::the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`,
-`grant_tests.rs::the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run` and
-`grant_tests.rs::a_lock_kept_by_one_trial_stays_only_where_a_second_keeps_it_too`;
+`grant_tests.rs::the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`,
+`grant_tests.rs::a_lock_kept_by_one_trial_on_its_rate_stays_only_where_a_second_keeps_it_too` and
+`grant_tests.rs::new_settings_run_both_trials_of_their_own`;
 [draw-pipeline-plan.md](../../draw-pipeline-plan.md), step 3d; #1022, #998.
