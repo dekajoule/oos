@@ -534,12 +534,26 @@ fn main_loop_sim_changes_samples_measurements_and_eye_only_on_accepted_captures(
 }
 
 fn drive_until(u: &mut Ui, done: impl Fn(&Ui) -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !done(u) && std::time::Instant::now() < deadline {
+    // A generous hang guard, not a capture-rate assertion.
+    let start = std::time::Instant::now();
+    while !done(u) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "SIM main loop did not reach the expected capture/analysis state"
+        );
+        // Completion comes from the workers; the step takes their results and advances simulated time.
+        u.wait_sim_worker();
+        u.wait_reference_job();
         u.step(0.01);
-        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(done(u), "SIM main loop did not reach the expected capture/analysis state");
+}
+
+/// Vpp of the SIM record, checked to be a number: `assert_ne!` against NaN always passes, so a reading the background
+/// measurement has not finished would prove nothing.
+fn finite_vpp(u: &Ui) -> f64 {
+    let value = u.meas_at(WaveId::Ref(0), Meas::Vpp);
+    assert!(value.is_finite(), "Vpp of the SIM record is not measured yet");
+    value
 }
 
 #[test]
@@ -606,10 +620,10 @@ fn actual_default_ssc_accepts_fresh_large_captures_and_honors_stop_single_wait_f
     assert_eq!(u.refs[0].as_ref().unwrap().v.len(), count);
     assert!(!u.reference_search_busy(), "initial acceptance uses worker-computed hits");
     let first = u.refs[0].as_ref().unwrap().v[..8192].to_vec();
-    let first_value = u.meas_at(WaveId::Ref(0), Meas::Vpp);
+    let first_value = finite_vpp(&u);
     drive_until(&mut u, |u| u.replay.captures >= 2);
     assert_ne!(u.refs[0].as_ref().unwrap().v[..8192], first);
-    assert_ne!(u.meas_at(WaveId::Ref(0), Meas::Vpp), first_value);
+    assert_ne!(finite_vpp(&u), first_value);
     u.key(key::RUNSTOP);
     let held = u.refs[0].as_ref().unwrap().v[..8192].to_vec();
     let held_count = u.replay.captures;
@@ -764,13 +778,7 @@ fn loaded_sim_uses_run_stop_and_returns_to_live_explicitly() {
     u.wait_sim_generation();
     let before = u.replay.captures;
     u.step(0.5);
-    // A fresh capture is generated off-thread. Advancing simulated time is
-    // not evidence that the worker has run, particularly in the full suite.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while u.replay.captures == before && std::time::Instant::now() < deadline {
-        u.step(0.01);
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    drive_until(&mut u, |u| u.replay.captures > before);
     assert!(u.replay.captures > before && u.sim_play);
     assert!(u.last[0].is_none());
     u.key(key::RUNSTOP);

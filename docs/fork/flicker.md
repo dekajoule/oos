@@ -9,8 +9,8 @@ about 80 frames acquired per second, so 2 to 3 frames per picture, some pictures
 A picture at minimum persistence holds the frames that arrived since the last screen refresh. On the hardware
 source they reach the phosphor in two ways (`Ui::step`):
 
-- every frame but the newest: the fast path, `drawpipe::draw_frame` -> `fastdraw::deposit`, one min/max span per
-  screen column, weight 24 per pixel per frame;
+- every frame but the newest: the fast path, `drawpipe::draw_frame` -> `fastdraw::deposit_channels`, one min/max
+  span per screen column and channel, weight 24 per pixel per frame;
 - the newest: `Source::acquire` makes it a 3600-point record, drawn with `Phosphor::draw_ex`. A flat trace has
   about 3.6 record points per column, so it adds about 3.6 x 24 per pixel.
 

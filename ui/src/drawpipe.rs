@@ -112,17 +112,21 @@ fn draw_rows(ph: &mut Phosphor, m: &Model, f: &Frame, stats: Option<Stats>, rows
     let refine = |s: EdgeSeek| oos_dsp::edges::near::edge_smooth_near(src, f.pre, s, |_| true);
     let maps = &mut ph.map;
     let deposit = |xm: [Option<crate::fastdraw::Map>; NCH]| {
+        if !pairs && !m.dots.yt() {
+            // lines, every channel at once: the columns' first samples are worked out once for all of them
+            let chans = std::array::from_fn(|c| xm[c].map(|x| (&f.ch[c][..], x)));
+            let added = crate::fastdraw::deposit_channels(maps, w, h, &chans, 24);
+            rows.iter_mut().zip(added).for_each(|(r, a)| r.add(a));
+            return;
+        }
         for (((map, xm), v), rows) in maps.iter_mut().zip(&xm).zip(&f.ch).zip(rows.iter_mut()) {
             let Some(xm) = xm else { continue };
             if pairs {
                 crate::compress::deposit_pairs(map, w, h, v, xm, 24, m.dots.yt());
-                *rows = Rows::all(h);
-            } else if m.dots.yt() {
-                crate::fastdraw::deposit_dots(map, w, h, v, xm, 24);
-                *rows = Rows::all(h);
             } else {
-                rows.add(crate::fastdraw::deposit(map, w, h, v, xm, 24));
+                crate::fastdraw::deposit_dots(map, w, h, v, xm, 24);
             }
+            *rows = Rows::all(h);
         }
     };
     dense((w, h), m, f, Dense { x_per_sample, pairs, present }, stats, refine, deposit)

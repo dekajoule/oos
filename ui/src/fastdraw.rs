@@ -462,6 +462,8 @@ pub mod whole {
     /// rows the frame touches (a vectorised pass that adds `wgt` where the row lies in a column's span) when they are long:
     /// a noisy or fast signal at 100 samples per column covers tens of rows in every column, and the scattered writes
     /// were three quarters of the time. Returns the rows it added to (empty: none), for the drawers' dirty fold.
+    /// The workers draw a frame's channels through `deposit_channels`, which is this for each; this is the tests' entry.
+    #[cfg(test)]
     pub fn deposit(map: &mut [u16], w: usize, h: usize, v: &[f32], m: &Map, wgt: u16) -> Range<usize> {
         deposit_from(map, 0..w, h, v, m, wgt)
     }
@@ -478,6 +480,12 @@ pub mod whole {
         used.map_or(0..0, |(_, _, rmin, rmax, _)| rmin..rmax + 1)
     }
 
+    /// Samples of a column below which `Samples::extremes` takes the portable reference `oos_dsp::kernels::min_max`
+    /// instead of the board's kernel: the DHO's NEON kernel takes blocks of 16 and runs the reference's loop over the
+    /// rest, so below a block it gives the same bits after setting up and reducing eight vector accumulators for
+    /// nothing. At 1 us/div a column holds about three samples of a channel (issue #1201).
+    const SHORT: usize = 16;
+
     /// The samples of one channel as `deposit` needs them: their number, the extremes of a range and one sample.
     pub trait Samples {
         fn len(&self) -> usize;
@@ -492,7 +500,12 @@ pub mod whole {
         }
         #[inline]
         fn extremes(&self, a: usize, b: usize) -> (f32, f32) {
-            min_max(&self[a..b])
+            let s = &self[a..b];
+            if s.len() < SHORT {
+                oos_dsp::kernels::min_max(s)
+            } else {
+                min_max(s)
+            }
         }
         #[inline]
         fn at(&self, i: usize) -> f32 {
@@ -589,6 +602,53 @@ pub mod whole {
             }
             rows_of(used)
         })
+    }
+
+    /// `deposit` of each channel `chans` holds (its samples and mapping, by index) into `maps` of the same index; the
+    /// rows each added to. The channels of one frame on one screen share their count of samples and the horizontal
+    /// mapping (`ti`, `x_per_sample`, `x0`); there the first sample of each column (`Map::column_edge`, a division each)
+    /// is worked out once for all of them instead of once a channel. The same pictures as `deposit` of each channel.
+    pub fn deposit_channels(
+        maps: &mut [Vec<u16>],
+        w: usize,
+        h: usize,
+        chans: &[Option<(&[f32], Map)>; crate::model::NCH],
+        wgt: u16,
+    ) -> LaneRows {
+        let mut rows: LaneRows = Default::default();
+        let mut on = chans.iter().flatten();
+        let shared = on.next().filter(|(v, m)| {
+            let same =
+                |(u, n): &(&[f32], Map)| (u.len(), n.ti, n.x_per_sample, n.x0) == (v.len(), m.ti, m.x_per_sample, m.x0);
+            on.clone().next().is_some() && on.all(same)
+        });
+        // the columns the channels reach and the first sample of each, up to and including the last one's end
+        let reached = shared.and_then(|(v, m)| {
+            let r = m.reached(v.len(), 0..w).filter(|r| !r.is_empty() && m.x_per_sample > 0.0 && h > 0)?;
+            Some((r, *m, v.len()))
+        });
+        EDGES.with(|e| {
+            let e = &mut *e.borrow_mut();
+            e.clear();
+            if let Some((r, m, n)) = &reached {
+                e.extend((r.start..=r.end).map(|c| m.column_edge(c, *n)));
+            }
+            for ((map, ch), r) in maps.iter_mut().zip(chans).zip(rows.iter_mut()) {
+                let Some((v, m)) = ch else { continue };
+                *r = match &reached {
+                    Some((cols, ..)) => SPANS.with(|sp| {
+                        let sp = &mut *sp.borrow_mut();
+                        let used = spans_with(*v, m, 0..w, h, sp, |c| e[c - cols.start]);
+                        if let Some(used) = used {
+                            add_spans(map, 0, w, sp, used, wgt);
+                        }
+                        rows_of(used)
+                    }),
+                    None => deposit_from(map, 0..w, h, *v, m, wgt),
+                };
+            }
+        });
+        rows
     }
 
     /// One channel of a read-out for `deposit_lanes`: its words (`codes`) and where it lands (`map`).
@@ -792,6 +852,8 @@ pub mod whole {
         static SPANS: std::cell::RefCell<Spans> = std::cell::RefCell::new(Spans::default());
         /// the spans of `deposit_lanes`, one set per lane
         static LANES: std::cell::RefCell<Vec<Spans>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// the first sample of each column of `deposit_channels`
+        static EDGES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
     }
 
     /// Scattered pixel writes the row sweep of `rows` x `cols` pixels is worth: about one scattered read-modify-write per
@@ -803,12 +865,25 @@ pub mod whole {
     /// The spans of `deposit` in the global columns `cols` into `sp`: columns `c0..c1`, the rows used (`rmin..=rmax`)
     /// and the pixel count; None when nothing is drawn.
     fn spans<S: Samples + ?Sized>(v: &S, m: &Map, cols: Range<usize>, h: usize, sp: &mut Spans) -> Option<Used> {
+        // first sample of column c in global columns (`column_edge`); per column one min/max over a slice (no
+        // per-sample screen math)
+        spans_with(v, m, cols, h, sp, |c| m.column_edge(c, v.len()))
+    }
+
+    /// `spans` with the first sample of each global column from `first` (`Map::column_edge` of `v`'s count, for every
+    /// column from the first reached up to and including the last reached's end).
+    #[inline]
+    fn spans_with<S: Samples + ?Sized>(
+        v: &S,
+        m: &Map,
+        cols: Range<usize>,
+        h: usize,
+        sp: &mut Spans,
+        first: impl Fn(usize) -> usize,
+    ) -> Option<Used> {
         if v.len() == 0 || m.x_per_sample <= 0.0 || cols.is_empty() || h == 0 {
             return None;
         }
-        // first sample of column c in global columns (`column_edge`); per column one min/max over a slice (no
-        // per-sample screen math)
-        let first = |c: usize| m.column_edge(c, v.len());
         let Range { start: c0, end: c1 } = m.reached(v.len(), cols.clone()).filter(|r| !r.is_empty())?;
         if sp.lo.len() < cols.end {
             sp.lo.resize(cols.end, i16::MAX);
@@ -1525,6 +1600,116 @@ pub mod whole {
             assert!(sweeps > 20 && sweeps < cases - 20, "{} of {} cases swept", sweeps, cases);
         }
 
+        // Break it catches (`deposit_channels`, issue #1201): the columns' first samples worked out once and taken for a
+        // channel of another count of samples or another horizontal mapping (`ti`, `x0` or `x_per_sample`), an edge off
+        // by a column (the first reached column, the end of the last), a channel's samples, rows or weight given to
+        // another's map, a channel left out or drawn twice, the rows it reports, short columns' extremes
+        // (`Samples::extremes` below `SHORT`) that differ from the board's kernel (NaN gaps), whichever of the two ways
+        // the spans are added.
+        #[test]
+        fn deposit_channels_equals_each_channel_on_its_own() {
+            let (w, h) = (970usize, 448usize);
+            let (mut cases, mut shared) = (0, 0);
+            for n in [3_520usize, 1_408, 12_512, 801] {
+                let sig = signals(n);
+                for k in 0..sig.len() {
+                    // four channels of different signals; one shorter, on another time, at another place or scale of
+                    // the time axis, or off
+                    let v: [&[f32]; 4] = std::array::from_fn(|c| &sig[(k + 2 * c) % sig.len()][..]);
+                    for (xps, ti, x0) in [
+                        (0.3104, n as f64 / 2.0 + 0.37, 485.0),
+                        (970.0 / n as f64, 0.0, 0.0),
+                        (0.7, 3.3, 10.0),
+                        (0.25, -40.0, 0.0),
+                        (0.0123, n as f64 * 0.9, 120.5),
+                        (0.5, n as f64 + 30.0, 900.0),
+                    ] {
+                        let cases_of =
+                            [(0, 24u16, 0u16), (1, 24, 0), (2, 1, 0), (3, 60_000, 30_000), (4, 24, 0), (5, 1, 0)];
+                        for (last, wgt, pre) in cases_of {
+                            let ys = [(-56.0f32, 224.0f32), (-560.0, 224.0), (37.0, 10.0), (-5.0, 447.6)];
+                            let mut chans: [Option<(&[f32], Map)>; 4] = std::array::from_fn(|c| {
+                                let (y_per_volt, y0) = ys[c];
+                                Some((v[c], Map { ti, x_per_sample: xps, x0, y_per_volt, y0 }))
+                            });
+                            match last {
+                                1 => chans[3] = chans[3].map(|(s, m)| (&s[..n - 7], m)),
+                                2 => chans[3] = chans[3].map(|(s, m)| (s, Map { ti: m.ti + 0.5, ..m })),
+                                3 => chans[1] = None,
+                                4 => chans[2] = chans[2].map(|(s, m)| (s, Map { x0: m.x0 + 1.0, ..m })),
+                                5 => {
+                                    chans[0] =
+                                        chans[0].map(|(s, m)| (s, Map { x_per_sample: m.x_per_sample * 1.01, ..m }))
+                                }
+                                _ => {}
+                            }
+                            let mut got = vec![vec![pre; w * h]; 4];
+                            let rows = deposit_channels(&mut got, w, h, &chans, wgt);
+                            shared += EDGES.with(|e| !e.borrow().is_empty()) as usize;
+                            for (c, ch) in chans.iter().enumerate() {
+                                let (mut want, mut each) = (vec![pre; w * h], vec![pre; w * h]);
+                                let mut r = 0..0;
+                                if let Some((s, m)) = ch {
+                                    deposit_reference(&mut want, w, h, s, m, wgt);
+                                    r = deposit(&mut each, w, h, s, m, wgt);
+                                }
+                                let what = format!("n {n} signal {k} xps {xps} ti {ti} case {last} CH{}", c + 1);
+                                assert!(got[c] == want, "{what}: other pixels than the reference");
+                                assert!(got[c] == each, "{what}: other pixels than `deposit`");
+                                assert_eq!(rows[c], r, "{what}: rows");
+                            }
+                            cases += 1;
+                        }
+                    }
+                }
+            }
+            // both ways were taken: the edges worked out once, and each channel on its own
+            assert!(shared > cases / 4 && shared < cases, "{shared} of {cases} shared");
+            // a short column's extremes are the board kernel's, bit for bit (zeros of both signs, NaN, infinities)
+            let odd = [0.0, -0.0, f32::NAN, 1.5, -0.0, f32::INFINITY, 0.0, f32::NEG_INFINITY, -2.5, f32::NAN];
+            for v in signals(300).iter().map(|v| &v[..]).chain([&odd[..]]) {
+                for a in 0..v.len().min(20) {
+                    for b in a..(a + SHORT).min(v.len()) {
+                        let (x, y) = (v.extremes(a, b), min_max(&v[a..b]));
+                        assert_eq!((x.0.to_bits(), x.1.to_bits()), (y.0.to_bits(), y.1.to_bits()), "{a}..{b}");
+                    }
+                }
+            }
+        }
+
+        // Timing guard (tools/perf-guard.sh): the four channels of a record at 1 us/div (3,520 points each, about three
+        // samples a column; the workers decode such records and draw them with `draw_frame`) with the columns' first
+        // samples worked out once for all of them, against `deposit` of each channel. Never slower.
+        #[test]
+        #[ignore]
+        fn perf_guard_deposit_channels() {
+            let (w, h, n) = (970usize, 448usize, 3_520usize);
+            let sig = signals(n);
+            for (name, pick) in [("flat, square, ramp, noise", [5, 2, 3, 6]), ("four sines", [0, 1, 4, 8])] {
+                let ys = [(-56.0f32, 100.0f32), (-56.0, 200.0), (-56.0, 300.0), (-56.0, 400.0)];
+                let chans: [Option<(&[f32], Map)>; 4] = std::array::from_fn(|c| {
+                    let (y_per_volt, y0) = ys[c];
+                    Some((&sig[pick[c]][..], Map { ti: 1760.37, x_per_sample: 0.3104, x0: 485.0, y_per_volt, y0 }))
+                });
+                let (mut ma, mut mb) = (vec![vec![0u16; w * h]; 4], vec![vec![0u16; w * h]; 4]);
+                let (old, new) = crate::perfguard::best_pair(
+                    crate::perfguard::ROUNDS,
+                    200,
+                    || {
+                        for (map, (v, m)) in ma.iter_mut().zip(chans.iter().flatten()) {
+                            std::hint::black_box(deposit(map, w, h, v, m, 24));
+                        }
+                    },
+                    || {
+                        std::hint::black_box(deposit_channels(&mut mb, w, h, &chans, 24));
+                    },
+                );
+                let r = new.as_secs_f64() / old.as_secs_f64();
+                println!("deposit of 4 x {n} pt, {name}: each channel {old:?}, all at once {new:?} (ratio {r:.2})");
+                assert!(r <= 1.0, "the columns worked out once must not cost more: ratio {r:.2}");
+            }
+        }
+
         // Timing guard (tools/perf-guard.sh): the span pass against one scattered write per pixel, per signal, at 100 k and
         // 12.5 k points over 970 columns. Never slower on short spans (square), faster on long ones (sine, noise).
         #[test]
@@ -1765,9 +1950,11 @@ pub mod whole {
     }
 }
 
+#[cfg(test)]
+pub use whole::deposit;
 pub use whole::{
-    deposit, deposit_dots, deposit_dots_codes, deposit_dots_codes_band, deposit_lanes, deposit_lanes_band, min_max,
-    Codes, Lane,
+    deposit_channels, deposit_dots, deposit_dots_codes, deposit_dots_codes_band, deposit_lanes, deposit_lanes_band,
+    min_max, Codes, Lane,
 };
 
 #[cfg(test)]
