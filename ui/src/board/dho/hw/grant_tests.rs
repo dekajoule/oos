@@ -1480,15 +1480,16 @@ fn trial_step(
 }
 
 /// The lock's trials under the settings 1 after `measured`, a first one at `first` records a second (locked, free) and,
-/// where it keeps the lock on its rate, a second at `second`; the free run's pictures late where `late`. The choice,
+/// where it keeps the lock on its rate, a second at `second`; the free run's pictures late in the first trial and in the
+/// second where `late`. The choice,
 /// whether a second trial was due (`plan::Trial::Again`), and the time from the first choice to the second trial's
 /// locked window (0: none).
-fn two_trials(first: (u64, u64), second: (u64, u64), late: bool) -> (Option<bool>, bool, u64) {
+fn two_trials(first: (u64, u64), second: (u64, u64), late: (bool, bool)) -> (Option<bool>, bool, u64) {
     let mut c = plan::ReadCost::default();
     measured(&mut c, 1, 8);
     let (mut t, mut n, mut kept_at, mut waited) = (1_000_000, 0, None, 0);
     while c.off.is_none() {
-        let rates = if kept_at.is_some() { second } else { first };
+        let (rates, late) = if kept_at.is_some() { (second, late.1) } else { (first, late.0) };
         trial_step(&mut c, 1, (&mut t, &mut n), rates, late);
         match (kept_at, c.trial) {
             (None, plan::Trial::Again(_)) => kept_at = Some(t),
@@ -1551,8 +1552,8 @@ const STILL_KEPT: [(&str, usize); 2] = [("B1 4ch-1us-again", 0), ("B1 4ch-1us-ag
 // as it did on the unit; a lock kept on the rate runs a second trial two seconds later, here the next logged trial of
 // the same view and block, and stays only where that keeps it too: 1 ch 1 us/div stays locked, 4 of the 6 go off, 2
 // stay (`STILL_KEPT`): fewer, not none. A lock kept by late pictures runs no second trial. Also broken by a second
-// trial that can only keep the lock, one at once or sooner than two seconds, one after a keep by late pictures, or a
-// threshold of 1 (a 1 ch 1 us/div trial read 0.9994) or 1.03.
+// trial that can only keep the lock, one at once or sooner than two seconds, one after a keep by late pictures, one
+// blind to late pictures, or a threshold of 1 (a 1 ch 1 us/div trial read 0.9994) or 1.03.
 #[test]
 fn a_lock_kept_by_one_trial_on_its_rate_stays_only_where_a_second_keeps_it_too() {
     let (mut again, mut off_later) = (0, 0);
@@ -1560,7 +1561,7 @@ fn a_lock_kept_by_one_trial_on_its_rate_stays_only_where_a_second_keeps_it_too()
         let (suits, late) = (view.ends_with(" 1ch-1us") || view.ends_with(" 4ch-10us"), view.ends_with(" 4ch-10us"));
         for (i, &(locked, free, logged)) in pairs.iter().enumerate() {
             let next = pairs[(i + 1) % pairs.len()];
-            let (off, second, waited) = two_trials((locked, free), (next.0, next.1), late);
+            let (off, second, waited) = two_trials((locked, free), (next.0, next.1), (late, late));
             let still = STILL_KEPT.contains(&(view, i));
             let what =
                 format!("{} visit {}: {} locked, {} free, then {} and {}", view, i + 1, locked, free, next.0, next.1);
@@ -1572,6 +1573,10 @@ fn a_lock_kept_by_one_trial_on_its_rate_stays_only_where_a_second_keeps_it_too()
         }
     }
     assert_eq!((again, off_later), (22, 4), "16 of 1 ch 1 us/div and the 6 tried again, 4 of those off");
+    // the late pictures count in the second trial too: a free run that reads more but is late keeps the lock
+    let (kept, faster) = ((4_674, 4_579), (4_660, 5_024));
+    assert_eq!(two_trials(kept, faster, (false, false)).0, Some(true), "the second trial on time: off");
+    assert_eq!(two_trials(kept, faster, (false, true)).0, Some(false), "the second trial's free run late: kept");
 }
 
 // Break it catches: a lock kept by its first trial, or its wait for the second, carried over to new settings (they

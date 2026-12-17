@@ -314,8 +314,8 @@ const LOCK_KEEPS: (u64, u64) = (97, 100);
 /// lock on its rate, read 1.00 to 1.02 in each of its 16 trials, so no threshold on one pair tells it from those six;
 /// it passes a second trial as the first. A second trial makes such a keep less likely, not impossible: with another
 /// logged trial of the same visit's view standing in for it, 2 of the 6 stay kept. Two seconds: past the first second
-/// of the new settings; the second trial decides some 4.5 to 5 s after the settings' first reads, ahead of a bench's
-/// measurement (`tools/device-bench.py` settles 6 s).
+/// of the new settings; by the windows' lengths (not timed) the second trial decides some 4.5 to 5 s after the
+/// settings' first reads, ahead of a bench's measurement (`tools/device-bench.py` settles 6 s).
 #[cfg(any(target_os = "linux", test))]
 pub(super) const TRIAL_AGAIN_US: u64 = 2_000_000;
 

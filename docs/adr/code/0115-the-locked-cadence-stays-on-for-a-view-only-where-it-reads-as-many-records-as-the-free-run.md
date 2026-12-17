@@ -68,8 +68,11 @@ threshold on one pair of windows cannot tell it from those six: 1.03 would turn 
 view standing in for the second, 2 of the 6 stay kept; a second trial makes such a keep less likely, it does not rule it
 out. A trial moved later alone, instead of a second one, would help only if the cause is a transient right after the
 settings; the log cannot tell that from noise in one pair of windows. A second trial costs a view that keeps the lock
-on its rate about 1.3 s more, half of it free, once for its settings. Measured on the unit: see #1216 and the pull
-request that brought this note.
+on its rate about 1.3 s more, half of it free, once for its settings. On the DHO924S, a first head of this rule (a
+second trial after any keep) against main, A-B-B-A on one boot: main kept the lock in 2 of 40 visits of those dense
+views (3,888 and 3,931 records a second where its free visits read some 5,100); with the rule 5 of 40 first trials
+kept it (0.975 to 0.988) and every second trial turned it off (0.83 to 0.87), its locked rate 8 to 19 % under the
+first's. The rule as written here (no second trial after a keep by late pictures) is not yet verified on hardware.
 
 ## Alternatives
 
