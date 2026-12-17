@@ -8,22 +8,29 @@ part of a record the screen shows instead of every sample, and the views it lock
 to back; the entries below give what each step measured. At fast time bases the scope reads one batch per screen
 refresh, so the trace no longer flickers between thin and full pictures, and Display > Dots starts as Auto. Average in
 software shows and measures the average of the samples, as the stock firmware does, and a measurement of a clipped trace
-reads `----`. An update says whether it is a signed release of dekajoule/oos, and an install by kexec says on the screen
-when it is done and the scope is to be switched off and on. An empty **Allowed** now means this network only, IPv6 off
-really is off, and HiSLIP has a switch of its own, off by default. New: Menu > System > Report a problem, the FFT's
-span, centre and Vrms, the cursors on the Multipurpose knobs, the clipping warning, WPA3 and RTL8811AU sticks for WLAN,
-a journal on the data area. The fourth field of `*IDN?` carries the build after the version (Interface). Several ideas
-come from the fork yottabytesolutions/oos, named at each entry. 0.3.0-rc.1 was the candidate of this release.
+reads `----`. An update says whether it is a signed release of dekajoule/oos, and after an install by kexec the scope
+restarts by itself into the new build. An empty **Allowed** now means this network only, IPv6 off really is off, and
+HiSLIP has a switch of its own, off by default. New: Menu > System > Report a problem, the FFT's span, centre and Vrms,
+the cursors on the Multipurpose knobs, the clipping warning, WPA3 and RTL8811AU sticks for WLAN, a journal on the data
+area. The fourth field of `*IDN?` carries the build after the version (Interface). Several ideas come from the fork
+yottabytesolutions/oos, named at each entry. 0.3.0-rc.1 was the candidate of this release.
+
+Updating: after an install by kexec the scope now restarts by itself into the trial start of the new build, which then
+confirms itself; there is nothing to do and no switching off and on. On a DHO924S this took two to two and a half
+minutes from the install: leave the scope on until System > Update shows the new build confirmed. `update.warm_restart`
+is on by default; `update.warm_restart = off` in `/oos/system.conf` keeps the old stop, where the screen says that the
+update is installed and asks you to switch the scope off and on. Do not switch off at the mains while the "update
+installed" message is showing unless it is still there after two minutes: a mains cut in that stop state once left the
+data area inconsistent, and the next start left `/oos` unmounted (#1212).
 
 Known: with the batches read back to back (`acq.flow`, on by default), some pictures in Dots Auto hold two batches and
 look twice as dense as the others at minimum persistence; `acq.flow = off` gives even pictures. Measured against the
 fork yottabytesolutions/oos 0.2.2 on one DHO924S, 4 channels at 1 us/div in Peak detect read about 4 % fewer records a
-second. Unless `update.warm_restart = on`, an install by kexec ends with the screen saying that the update is installed:
-switch the scope off and on then. Going back to an earlier build by kexec, its screen may end on a shell prompt or a
-kernel line instead; switch off and on there too. `update.warm_restart = on` restarted by itself on a DHO924S and is not
-yet tried on a DHO800. Off by default and not yet verified on a scope: `boot.card_bus = sdr104`, `boot.watchdog`,
-`xdma.msi`, `acq.read_lead`, `analysis.background`, and `data.journal` for a data area made by an earlier build. Holding
-a history key to repeat was not yet tried on a scope.
+second. The restart by itself after an install ran on DHO924S units and is not yet tried on a DHO800. Going back to an
+earlier build by kexec, that build's own install start decides how it ends: its screen may end on a shell prompt or a
+kernel line; wait two minutes, then switch off and on. Off by default and not yet verified on a scope:
+`boot.card_bus = sdr104`, `boot.watchdog`, `xdma.msi`, `acq.read_lead`, `analysis.background`, and `data.journal` for a
+data area made by an earlier build. Holding a history key to repeat was not yet tried on a scope.
 
 Added:
 
@@ -462,6 +469,11 @@ Changed:
   instead of being shown as a release ([update.md](docs/update.md#release-statement)).
 - **Screenshot** moved from the System group of the start menu to the Display group; Report a problem takes its
   place ([First Steps](wiki/First-Steps.md#saving)).
+- Updates: after an update has installed itself, the scope restarts by itself into the new build, which then confirms
+  itself; no more switching off and on. `update.warm_restart = off` in `/oos/system.conf` brings back the screen that
+  asks for it. Seen on DHO924S units; not yet tried on a DHO800
+  ([Updates and Going Back](wiki/Updates-and-Going-Back.md),
+  [ADR 0123](docs/adr/system/0123-an-update-restarts-by-itself-after-its-kexec-install.md)) (unit).
 
 Fixed:
 
@@ -620,9 +632,10 @@ Fixed:
 - When the kexec start of an update fails, every step that puts the scope back (network links, routes, display,
   oos-ui, `/oos` writable, the update state) is tried even after one of them fails, and each failure is named in the
   update log and in the notice instead of being dropped ([trial start by kexec](docs/update.md#trial-start-by-kexec)).
-- Updates stop the FPGA link before kexec, then wait for a power cycle after installation before starting acquisition.
-  With `update.warm_restart = on`, they restart warm automatically (off by default until verified on hardware). The
-  next start begins the ordinary update trial ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- Updates stop the FPGA link before kexec and start no acquisition in the install kernel. After the installation they
+  restart warm by themselves (`update.warm_restart`, on by default, see Changed), or with `update.warm_restart = off`
+  wait for a power cycle. The next start begins the ordinary update trial
+  ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
 - Every kexec install ends before the experimental ADC clock check, so it leaves no clock-trial marker. A failed
   restart after stopping the FPGA link is retried once with `reboot -f`.
 - Display: at minimum persistence the trace no longer flickers between thin and full pictures at fast time bases: the
@@ -808,12 +821,27 @@ Fixed:
 - The **Sources** popup (long press on the plot, or the Sources button of the compact bottom bar) lists the logic
   analyser only on models with the LA port and the generator only on models with one, as the start menu does: a
   DHO800 shows neither ([First Steps](wiki/First-Steps.md#the-screen)).
-- Updates: when an update has installed itself after its kexec restart, the screen says so and tells you to switch
-  the scope off and on, instead of showing a blinking shell prompt that looked like a hung or failed update; an install
+- Updates: when an update has installed itself after its kexec restart and does not restart by itself
+  (`update.warm_restart = off`, or the restart failed), the screen says so and tells you to switch the scope off and
+  on, instead of showing a blinking shell prompt that looked like a hung or failed update; an install
   that did not finish says so and what starts next
   ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
 - Signed updates report overflowing image lengths and trailing bytes before reading the image
   ([Signed updates with rollback](docs/update.md)).
+- Eye/Jitter: work in progress is also discarded when a source or clock channel goes off and on again while the Eye
+  page is not shown ([Measurements and Analysers](wiki/Measurements-and-Analysers.md)).
+- `:CALibrate:STARt` with a second parameter other than `ZERO` (such as `2,BOGUS`) or with a third parameter no longer
+  starts a self-calibration without the AFE zero or with the rest ignored; it answers error -224 and nothing starts.
+  The control FIFO's `selfcal` refuses a word other than `zero` and `adc` the same way
+  ([SCPI and VXI-11](wiki/SCPI-and-VXI-11.md)).
+- Cursors: the **Track** cursor reads the mean of each minimum and maximum pair on a channel in Peak detect (live or
+  stopped) and on a screen record of minimum and maximum pairs, so its readout follows the signal instead of jumping
+  between the envelope edges. The Y values of the Manual cursors in time mode (`:CURSor:MANual:AYValue?` and
+  `:BYValue?`) read the same way.
+- Data partition: the first format refuses a partition, or a board description, smaller than the 16 MiB layout before
+  it reads or writes anything, and the message names the missing sectors first.
+- Update: when the way back from a kexec start that did not jump fails in one or more steps, the error lists each failed
+  step with its place in the list and its own error, the first failure first, not only the names.
 
 ## 0.2.3
 
