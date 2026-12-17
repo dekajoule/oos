@@ -6,8 +6,8 @@
 
 use oos_hal::update::kexec::undo::{run, step};
 
-// Break it catches: an error that names only the steps (the cause of each lost), one that stops at the first failure,
-// or steps of one name that cannot be told apart
+// Break it catches: an error that names only the failed steps and drops the error of each, one that stops at the first
+// failure, or one without the place of each step, in which the two failed steps named `link up` cannot be told apart
 #[test]
 fn every_failed_step_is_listed_at_its_place_with_its_error() {
     let steps = vec![
