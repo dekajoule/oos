@@ -534,12 +534,18 @@ fn main_loop_sim_changes_samples_measurements_and_eye_only_on_accepted_captures(
 }
 
 fn drive_until(u: &mut Ui, done: impl Fn(&Ui) -> bool) {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !done(u) && std::time::Instant::now() < deadline {
+    // A generous hang guard, not a capture-rate assertion.
+    let start = std::time::Instant::now();
+    while !done(u) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(60),
+            "SIM main loop did not reach the expected capture/analysis state"
+        );
+        // Completion comes from the workers; the step takes their results and advances simulated time.
+        u.wait_sim_worker();
+        u.wait_reference_job();
         u.step(0.01);
-        std::thread::sleep(std::time::Duration::from_millis(2));
     }
-    assert!(done(u), "SIM main loop did not reach the expected capture/analysis state");
 }
 
 #[test]
@@ -764,13 +770,7 @@ fn loaded_sim_uses_run_stop_and_returns_to_live_explicitly() {
     u.wait_sim_generation();
     let before = u.replay.captures;
     u.step(0.5);
-    // A fresh capture is generated off-thread. Advancing simulated time is
-    // not evidence that the worker has run, particularly in the full suite.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    while u.replay.captures == before && std::time::Instant::now() < deadline {
-        u.step(0.01);
-        std::thread::sleep(std::time::Duration::from_millis(1));
-    }
+    drive_until(&mut u, |u| u.replay.captures > before);
     assert!(u.replay.captures > before && u.sim_play);
     assert!(u.last[0].is_none());
     u.key(key::RUNSTOP);
