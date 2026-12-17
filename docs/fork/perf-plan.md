@@ -299,12 +299,15 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   geometry of `trace_lines`: a branchy walk over all points with a division, four clamps and two roundings at each of
   the 970 column crossings, all depending on the view and not on the record). The board's version works from a plan
   of the view kept with the point columns (the runs of points of each column, the fractions of each crossing):
-  the rows in one pass, one min/max a run, the two pieces of a crossing from the planned fractions. The same spans for
-  every input (`the_planned_spans_are_the_reference_spans`, `line_spans_equals_its_reference`; the reference is the
-  per-point walk, moved into `oos-dsp`); it hands over to the reference where a crossing skips a column or a row is
-  not finite or beyond 1e30. Host: the kernel 12.6 -> 7.6 us a channel (`perf_guard_line_spans`), the four channels'
-  `draw_ex` 79 -> 39 us and the record 91 -> 51 us. Not measured on the unit: the division and the branches it
-  removes are not cheaper on an A53, so a gain there is expected, not known.
+  the rows in one pass, one min/max a run, the two pieces of a crossing from the planned fractions (`spans`). The same
+  spans for every input (`the_planned_spans_are_the_reference_spans`, `line_spans_equals_its_reference`; the reference
+  is the per-point walk, moved into `oos-dsp`); it hands over to the reference where a crossing skips a column or a
+  row is not finite or beyond 1e30. Since #1218 the kernel rounds each column once, as the hull of its pieces
+  (`hull`: a run of at most 8 points, rows within ±65,536, fewer than 4,096 points, crossings of the reference's
+  form), and falls back to `spans` where these conditions do not hold; host 4.3 us a channel, 0.34 of the reference.
+  Before this change (`spans` alone), host: the kernel 12.6 -> 7.6 us a channel (`perf_guard_line_spans`), the four
+  channels' `draw_ex` 79 -> 39 us and the record 91 -> 51 us. That step alone was not measured on the unit: the
+  division and the branches it removes are not cheaper on an A53, so a gain there was expected, not known.
 - 1, batch pipeline (`drawpipe.rs`), the only draw path of the hardware since 2026-11-18 (ADR 0059; the default since
   2026-11-16, ADR 0029). Until then `acq.pipeline` in system.conf, `OOS_PIPELINE`, Acquire > Draw path and
   `:SYSTem:PIPeline` chose between it and the frames path (every frame through the UI queue, the workers off), which the
