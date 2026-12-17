@@ -1270,10 +1270,9 @@ pub fn draw_trace(band: &mut [u16], pw: usize, ph: usize, r_lo: usize, t: &Trace
             band[idx] = band[idx].saturating_add(w);
             return;
         }
-        // down the column, one row a step (no bounds check a pixel)
-        let first = ((a - b0) * wi + cx) as usize;
-        for px in band[first..].iter_mut().step_by(pw).take((b - a + 1) as usize) {
-            *px = px.saturating_add(w);
+        for r in a..=b {
+            let idx = ((r - b0) * wi + cx) as usize;
+            band[idx] = band[idx].saturating_add(w);
         }
     });
     if lo > hi {
