@@ -33,15 +33,18 @@ reaps it when its exit event fires and starts a new one after a back-off, at mos
 
 ### Recovery
 
-1. A failure is a failed hello, a failure of the panel's handover, a failed frame, or the helper's exit. A failed
-   handover of a monitor's buffers is none: as today, only the monitor's picture goes to the CPU (`hdmi_targets`). The
-   exit is an event: an event descriptor (`eventfd`) of the helper is in the set the frame loop already waits on
-   (`Device::inputs`), so an exit is seen with no frame in work.
+1. A failure is a failed hello, a failure of the panel's handover, a failed frame, or the helper's exit. A refused
+   handover message for a monitor's buffer is none: as today, only the monitor's picture goes to the CPU
+   (`hdmi_targets`); but a failed export of one of the monitor's buffers (`h.export(i)?`, before the message to the
+   helper) fails the GPU frame, as today, and is a failure. The exit is an event: an event descriptor (`eventfd`) of
+   the helper is in the set the frame loop already waits on (`Device::inputs`), so an exit is seen with no frame in
+   work.
 2. On a failure the loop cancels the pending panel captures, kills the helper, lowers the GPU clock floor
    (`clockfloor::gpu_helper(false)`, at the kill, since the CPU draws from then on) and goes on. It does not wait.
 3. The CPU draws the panel and the monitor from the next step; remote commands and inputs are served as before.
 4. In the step the event descriptor reports the exit, the loop reaps the helper, closes the descriptor and releases
-   what was held for it. A reported exit therefore never ends a later wait again, and the loop does not spin.
+   what was held for it, the scan-out buffers only as "Memory and buffers across a restart" says. A reported exit
+   therefore never ends a later wait again, and the loop does not spin.
 5. A new helper starts only after that reap, and not before the back-off has passed. The back-off is a deadline the
    loop compares with its clock once a step.
 6. The start and the handover stay as built: the CPU draws until the helper answers its hello, and the handover then
@@ -56,8 +59,13 @@ that answered its hello but failed the panel's handover is a failed first start.
 
 No helper exists without its exit event. A start makes the event descriptor and the helper's waiter, a thread that
 waits for the process number, and only then spawns the process. When one of the two cannot be made, no process is
-started and the start has failed. Handing the number to the waiter cannot fail for lack of a resource. When the spawn
-fails, the waiter ends.
+started and the start has failed. Handing the number to the waiter cannot fail for lack of a resource. The waiter
+first blocks on that handoff and calls `waitid` only once it has received the number of a process the spawn returned,
+so it never asks for a process that does not exist yet. When the spawn fails, the loop drops its side of the handoff:
+the waiter receives no number and ends without calling `waitid`, the loop closes the event descriptor, and nothing is
+reaped or goes into the close's pending list, because no process exists. The start has then failed like any other
+(Bound): a first start leaves the CPU drawing until the setting changes, a restart counts as one of the three, with the
+message given there.
 
 The waiter blocks in `waitid` with `WEXITED | WNOWAIT`, which reports the exit and leaves the process to be reaped. It
 then signals the event descriptor and ends. The waiter holds its own reference to the event descriptor, so the
@@ -74,7 +82,9 @@ Once the process exists, every failure ends it through steps 2 to 4, a failed he
 
 Three restarts, after 1 s, 5 s and 25 s, each counted from the failure before it. A restart whose start fails counts
 as one. When the third restarted helper fails, at its start or later, no further helper is started and the CPU draws.
-Changing System > Graphics starts the count again, as does a new start of `oos-ui`.
+Changing System > Graphics starts the count again, as does a new start of `oos-ui`. Until the run on a unit under
+Consequences has passed, a failure that leaves a scan-out buffer charged ends the restarts, a change of the setting
+included (Memory and buffers across a restart).
 
 Only a helper that had run is restarted. When the first start fails (no render node, no helper in the image, another
 protocol version, a failure of the panel's handover) the CPU draws until the setting changes, as today.
@@ -83,8 +93,9 @@ A setting change to CPU ends a running, starting or dying helper the same way an
 Back on GPU, the new helper starts only once the old one is reaped.
 
 The screen says what happened: "GPU failed: restarting" at a failure that is followed by a restart, and "GPU failed:
-drawing on the CPU until Graphics is changed" at the last one. When a restart is due, or the setting is back on GPU,
-and the old helper is still not reaped, it says once "GPU helper did not end: drawing on the CPU".
+drawing on the CPU until Graphics is changed" at the last one, or "GPU failed: drawing on the CPU" when that failure
+left a scan-out buffer charged. When a restart is due, or the setting is back on GPU, and the old helper is still not
+reaped, it says once "GPU helper did not end: drawing on the CPU".
 
 ### The close at the end of `oos-ui`
 
@@ -102,11 +113,19 @@ stuck in the kernel it never returns.
   arena is never handed to another helper. Its tickets are dropped with the failure and never collected from the new
   one.
 - **Scan-out buffers** are the display's and outlive the helper. A buffer the failed helper was filling stays charged,
-  and is neither shown nor written by the CPU, until that helper is reaped. Buffers already shown or queued for a flip
-  are not affected. Until the reap the CPU presents into the free buffers; with none free, the screen holds its
-  picture. A monitor is not closed while the helper still holds one of its buffers.
-- That a reaped helper's GPU jobs write no buffer any more is assumed (the kernel ends them when the render node is
-  closed); not yet verified on hardware.
+  and is neither shown nor written by the CPU, until that helper is reaped, and after it as the next point says.
+  Buffers already shown or queued for a flip are not affected. The CPU presents into the free buffers; with none free,
+  the screen holds its picture. A monitor is not closed while the helper still holds one of its buffers.
+- **The reap alone does not release them yet.** A reap says only that the process was collected; that its GPU jobs
+  write no buffer any more is assumed (the kernel ends them when the render node is closed), not yet verified on
+  hardware. As built, a failed helper is reaped in `Drop for Gpu` and the buffer it was filling is released at the
+  next `retire` (`ui/src/drm.rs`, `Scanout::reaped`) on that assumption, which the doc of `Helpers`
+  (`ui/src/scanout.rs`) states. Accepting this record does not accept that assumption: its implementation drops the
+  release at the reap until the run on a unit under Consequences has passed. Until then a buffer charged to a failed
+  helper stays charged after the reap for the rest of the run of `oos-ui`, its monitor included, which is then not
+  closed before the end of `oos-ui`, and the CPU draws in the output's other buffers. While such a buffer is held, no
+  helper is started again, by a restart or by a change of System > Graphics, so an output loses at most one buffer
+  (the panel keeps two of its three), and the screen says "GPU failed: drawing on the CPU".
 
 A helper that never exits (stuck in the kernel) is never reaped: it is not restarted, its buffers stay charged, and the
 CPU goes on drawing.
@@ -135,9 +154,13 @@ CPU goes on drawing.
 - The tests drive the recovery with a stand-in helper and an injected clock: exit without a frame in work, exit with
   one, an exit event that cannot be made (no process is started), a failed hello after the spawn (the helper is
   reaped on its event), a failed restart, the third failure, a setting change while a helper is dying, the close while
-  a helper is dying, and no reuse of a buffer before the reap.
-- The implementation needs a run on a unit that kills `oos-gpu` during a frame and checks the panel and the monitor
-  for torn or stale pictures.
+  a helper is dying, no reuse of a buffer before the reap, and, until the run below, none after it and no restart
+  after a failure that left a buffer charged.
+- The release at the reap comes back only after a run on a unit. With Graphics = GPU, a monitor attached and the
+  release turned on for the run, it kills `oos-gpu` with SIGKILL while a frame is in work, many times, and after each
+  reap fills the buffer the killed helper was filling with a known pattern from the CPU. It must show that the pattern
+  reads back unchanged from that buffer after a wait longer than a frame's answer (1.5 s, `Gpu::collect`), and that
+  the panel and the monitor show no torn or stale picture. Until it has passed, the buffers stay charged as above.
 
 ## References
 
