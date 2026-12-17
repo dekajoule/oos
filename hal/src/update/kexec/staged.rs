@@ -3,7 +3,7 @@
 
 //! A signed candidate in the existing rollback region. The ordinary install remains the only recovery writer.
 
-use crate::update::{card::Region, check_image, hash, install_locked, io, kexec_refused, lock, pkg, rollback_locked};
+use crate::update::{card::Region, check_image, hash, install_locked, io, lock, pkg, rollback_locked, short};
 use crate::update::{Card, Entry, InstallOpt, Lock, Report, State};
 use std::path::Path;
 
@@ -157,48 +157,74 @@ pub struct Failed {
 /// previous image after verified read-back.
 pub fn reconcile(path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
     let held = lock(path).map_err(|why| Failed { pending: false, why })?;
-    reconcile_locked(&held, path, open)
+    reconcile_locked(&held, path, None, open)
 }
 
-/// `reconcile` under a lock the caller holds, so a refusal can follow before any other updater runs.
-fn reconcile_locked(_held: &Lock, path: &Path, open: impl FnOnce() -> Result<Card, String>) -> Result<Report, Failed> {
+/// `reconcile` under a lock the caller holds, so a refusal can follow before any other updater runs. `failed`: the
+/// build whose install the receiver of a kexec start saw fail; it is pending also when the mark no longer names it.
+fn reconcile_locked(
+    _held: &Lock,
+    path: &Path,
+    failed: Option<&str>,
+    open: impl FnOnce() -> Result<Card, String>,
+) -> Result<Report, Failed> {
     let before = |why: String| Failed { pending: false, why };
     let st = State::load(path).map_err(io("reading the update state")).map_err(before)?;
-    let pending = st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build));
+    let pending =
+        st.current.clone().filter(|e| st.kexec.as_deref() == Some(&e.build) || failed == Some(e.build.as_str()));
     let Some(cur) = pending else { return Ok(Report::default()) };
     settle(path, st, &cur, open).map_err(|why| Failed { pending: true, why })
 }
 
-/// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about an install that returned an error:
-/// `reconcile` decides from the card, not from the error text. A complete recovery stays, an incomplete write goes back
-/// to the previous build, nothing pending leaves the card alone. The handoff is refused (`kexec_refused`) only when that
-/// settled; when `reconcile` failed the mark stays, so the next OOS start tries again. Settlement and refusal run under
-/// one update lock: an updater that stages a new handoff waits until both are done, and its handoff is never cleared
-/// here. `open` gives the card, opened only when an install is pending.
+/// What the receiver of a kexec start (`oos-update`, `finish_kexec`) says about the install of `build` (the build the
+/// handoff's signed header names, which its mark and a cut install recorded) that returned an error: `reconcile`
+/// decides from the card, not from the error text. A complete recovery stays, an incomplete write goes back to the
+/// previous build, nothing pending leaves the card alone. The handoff of `build` is refused only when that settled;
+/// when `reconcile` failed the mark stays, so the next OOS start tries again. Settlement and refusal run under one
+/// update lock, but the install released it when it returned its error: another updater may have staged a handoff,
+/// or staged and refused one, in between. The install of `build` is settled all the same, and only its own handoff
+/// is cleared; a handoff of another build stays, and the message says so. `open` gives the card, opened only when an
+/// install is pending.
 pub fn settle_failed_install(
     path: &Path,
-    short: &str,
+    build: &str,
     error: &str,
     open: impl FnOnce() -> Result<Card, String>,
 ) -> String {
-    let head = format!("Update {} ran when started by kexec, but its install failed: {}", short, error);
+    let build = build.trim();
+    let head = format!("Update {} ran when started by kexec, but its install failed: {}", short(build), error);
     let held = match lock(path) {
         Ok(l) => l,
         Err(why) => return format!("{}; settling it FAILED ({}): the next OOS start tries again", head, why),
     };
-    let back = match reconcile_locked(&held, path, open) {
+    let back = match reconcile_locked(&held, path, Some(build), open) {
         Ok(r) if r.lines.is_empty() => "the next power-on starts the previous build (or stock in one-shot mode)".into(),
         Ok(r) => r.lines.join("; "),
         Err(f) => return format!("{}; settling it FAILED ({}): the next OOS start tries again", head, f.why),
     };
     let m = format!("{}; {}", head, back);
-    match kexec_refused(&held, path, &m) {
-        Ok(()) => m,
+    match refuse_own(&held, path, build, &m) {
+        Ok(None) => m,
+        Ok(Some(other)) => format!("{}; the handoff of build {} is not this build's: left alone", m, short(&other)),
         Err(why) => format!("{}; clearing the handoff FAILED ({})", m, why),
     }
 }
 
-/// `reconcile` with the install `cur` pending: the card checked, recovery kept or rolled back, the mark cleared.
+/// `kexec_refused` for the handoff of `build` alone, under the caller's lock. Some(build) of a handoff that stays:
+/// another updater's, staged after the install of `build` returned its error.
+fn refuse_own(_held: &Lock, path: &Path, build: &str, event: &str) -> Result<Option<String>, String> {
+    let mut st = State::load(path).map_err(io("reading the update state"))?;
+    let kexec = st.kexec.take_if(|b| *b == build).is_some();
+    let staged = st.staged.take_if(|e| e.build == build).is_some();
+    if kexec || staged {
+        st.event = event.into();
+        st.save(path).map_err(io("writing the update state"))?;
+    }
+    Ok(st.kexec.or(st.staged.map(|e| e.build)))
+}
+
+/// `reconcile` with the install `cur` pending: the card checked, recovery kept or rolled back, the handoff of `cur`
+/// cleared.
 fn settle(
     path: &Path,
     mut st: State,
@@ -214,8 +240,13 @@ fn settle(
         report = rollback_locked(&mut card, path, "interrupted kexec install", true, None)?;
         st = State::load(path).map_err(io("reading restored update state"))?;
     }
-    st.kexec = None;
-    st.staged = None;
+    // only the handoff of `cur`: one another updater staged since stays (`kexec_missed` reports it when it is stale)
+    if st.kexec.as_deref() == Some(&cur.build) {
+        st.kexec = None;
+    }
+    if st.staged.as_ref().is_some_and(|e| e.build == cur.build) {
+        st.staged = None;
+    }
     st.save(path).map_err(io("recording the reconciled kexec install"))?;
     Ok(report)
 }

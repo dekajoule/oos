@@ -136,6 +136,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0120](system/0120-a-problem-report-is-a-redacted-bundle-the-scope-never-sends.md) | system | A problem report is a redacted bundle on the scope; the scope never sends it | proposed |
 | [0121](hardware/0121-aimed-batches-can-be-read-back-to-back-each-armed-right-after-the-read-before.md) | hardware | aimed batches can be read back to back, each armed right after the read before | proposed |
 | [0122](hardware/0122-aimed-batches-are-read-back-to-back-by-default.md) | hardware | aimed batches are read back to back by default | proposed |
+| [0123](system/0123-an-update-restarts-by-itself-after-its-kexec-install.md) | system | an update restarts by itself after its kexec install | proposed |
 | [0124](code/0124-a-failed-gpu-helper-is-restarted-up-to-three-times.md) | code | A failed GPU helper is restarted up to three times, and the frame loop never waits for its end | proposed |
 <!-- end of the index -->
 

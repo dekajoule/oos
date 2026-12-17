@@ -104,6 +104,25 @@ impl Ui {
             }
         }
     }
+    /// The samples the Track cursor reads (`deskew_samples`), and whether they are minimum and maximum in turn. The
+    /// condition is the decoders' (`reference_decode::channel_alternates`): the acquisition's own samples in Peak
+    /// detect (`Record::peak`), else the points of the screen record (`Record::alternates`). Where they alternate, the
+    /// cursor reads the mean of each point and its neighbour (`trig::pair_means`), on the same `dt` and `t0`.
+    pub(super) fn cursor_samples(&self, source: WaveId) -> Option<(&[f32], f64, f64, bool)> {
+        let (w, dt, t0) = self.deskew_samples(source)?;
+        let alternates = match source {
+            WaveId::Ch(c) => self.last[0].as_ref().is_some_and(|r| {
+                if std::ptr::eq(w.as_ptr(), r.ch[c].as_ptr()) {
+                    r.alternates()
+                } else {
+                    r.peak
+                }
+            }),
+            WaveId::Ref(_) => false,
+        };
+        Some((w, dt, t0, alternates))
+    }
+
     pub(super) fn auto_deskew(&mut self) {
         let center = self.view().1 as f64;
         let sources = (0..n_ch())

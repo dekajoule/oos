@@ -458,6 +458,22 @@ mod tests {
     use crate::sim::{i2c_logic, sample, spi_logic, uart_logic, I2cXfer};
 
     #[test]
+    fn constant_records_have_no_frames() {
+        for len in [0, 1, 2, 32, 1024] {
+            for value in [-1.0, 0.0, 1.0] {
+                let record = vec![value; len];
+                for invert in [false, true] {
+                    assert!(uart(&record, 0.1, 1.0, 8, Parity::None, 0.0, 0.2, invert).is_empty());
+                    assert!(uart9(&record, 0.1, 1.0, 0.0, 0.2, invert).is_empty());
+                }
+                assert!(i2c(&record, &record, 0.0, 0.2).is_empty());
+                assert!(spi(&record, &record, Some(&record), Some(&record), 0, 8, true, 0.0, 0.2, 10.0).is_empty());
+                assert!(spi(&record, &record, None, None, 0, 8, true, 0.0, 0.2, 10.0).is_empty());
+            }
+        }
+    }
+
+    #[test]
     fn uart_8n1_and_parity() {
         let baud = 115200.0;
         let dt = 1.0 / baud / 10.0;
