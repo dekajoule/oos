@@ -104,19 +104,23 @@ impl Ui {
             }
         }
     }
-    /// The samples the Track cursor reads. On a record of minimum and maximum points in turn (`Record::alternates`)
-    /// the line is the mean of each pair (`trig::pair_means`), one value per pair: `dt` is doubled, `t0` is kept.
-    /// Every other source reads as `deskew_samples` gives it.
-    pub(super) fn cursor_samples(&self, source: WaveId) -> Option<(std::borrow::Cow<'_, [f32]>, f64, f64)> {
+    /// The samples the Track cursor reads (`deskew_samples`), and whether they are minimum and maximum in turn. The
+    /// condition is the decoders' (`reference_decode::channel_alternates`): the acquisition's own samples in Peak
+    /// detect (`Record::peak`), else the points of the screen record (`Record::alternates`). Where they alternate, the
+    /// cursor reads the mean of each point and its neighbour (`trig::pair_means`), on the same `dt` and `t0`.
+    pub(super) fn cursor_samples(&self, source: WaveId) -> Option<(&[f32], f64, f64, bool)> {
         let (w, dt, t0) = self.deskew_samples(source)?;
-        let pairs = matches!(source, WaveId::Ch(c) if self.last[0].as_ref().is_some_and(|r| {
-            r.alternates() && std::ptr::eq(w.as_ptr(), r.ch[c].as_ptr())
-        }));
-        if !pairs {
-            return Some((w.into(), dt, t0));
-        }
-        let means = crate::trig::pair_means(w).into_iter().step_by(2).collect();
-        Some((std::borrow::Cow::Owned(means), dt * 2.0, t0))
+        let alternates = match source {
+            WaveId::Ch(c) => self.last[0].as_ref().is_some_and(|r| {
+                if std::ptr::eq(w.as_ptr(), r.ch[c].as_ptr()) {
+                    r.alternates()
+                } else {
+                    r.peak
+                }
+            }),
+            WaveId::Ref(_) => false,
+        };
+        Some((w, dt, t0, alternates))
     }
 
     pub(super) fn auto_deskew(&mut self) {
