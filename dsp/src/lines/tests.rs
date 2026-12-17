@@ -200,7 +200,6 @@ fn hull_and_spans(plan: &Plan, y: &[f32], cols: (i32, i32), hi: i32) -> Option<(
 fn the_hull_of_a_column_is_its_pieces_rounded_one_by_one() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let (mut cases, mut hulls) = (0, 0);
-    let ulp_below = |x: f32| f32::from_bits(x.to_bits() - 1);
     for layout in 0..7 {
         for (cols, hi) in [((0, 1024), 456), ((0, 64), 456), ((5, 40), 456), ((1, 2), 456), ((0, 64), 1), ((3, 30), 9)]
         {
@@ -219,7 +218,7 @@ fn the_hull_of_a_column_is_its_pieces_rounded_one_by_one() {
                                 2 => k as f32 * 0.9,
                                 // points on the column edges, and one unit of the last place below them
                                 3 if r < 0.3 => c.floor() + 1.0,
-                                3 if r < 0.6 => ulp_below(c.floor() + 1.0),
+                                3 if r < 0.6 => (c.floor() + 1.0).next_down(),
                                 3 => c + 0.31,
                                 // a lone point in the first and in the last column
                                 4 if k == 1 || k + 1 == n => c.floor() + 1.5,

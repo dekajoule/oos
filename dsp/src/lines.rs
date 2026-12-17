@@ -15,7 +15,9 @@
 //! it applies: the columns of the points are the same for every record of a view, so a `Plan` worked out once for a
 //! view keeps the point runs of each column and, for each crossing of an edge, the fractions `reference` works out
 //! again for every record (a division and four clamps). It applies where every crossing goes to the next column and
-//! the rows of the record are finite and within `BOUND`, and takes `reference` otherwise.
+//! the rows of the record are finite and within `BOUND`, and takes `reference` otherwise. Where the rows also lie
+//! within `HULL_BOUND` of the picture (a trace on the screen or near it), it rounds each column once (`hull`): the
+//! pieces of a column touch, so the union of their rounded rows is their rounded hull.
 
 use std::cell::RefCell;
 

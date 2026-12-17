@@ -13,7 +13,7 @@
 //! `trace_points` rounds them and join the hull of their column. The caller takes this path only where no row is NaN
 //! (`Rows::plain`) and the columns of the points never decrease. The board's version works from a plan of the view
 //! (`oos_dsp::lines::Plan`, kept with the columns of the points): the fractions of the crossings are the same for every
-//! record of a view.
+//! record of a view, and a column on the screen is rounded once, as the hull of its pieces (`oos_dsp::lines::planned`).
 
 use crate::board::Board;
 use oos_dsp::lines::{Plan, Rows, Span};
