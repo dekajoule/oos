@@ -319,3 +319,26 @@ fn the_hull_keeps_to_its_bounds() {
     let v: Vec<f32> = (0..300).map(|k| (k as f32 * 0.37).sin() * 30.0 - 100.0).collect();
     assert_eq!(run(planned, &dense, &v, rows, (0, 40), 456), run(reference, &dense, &v, rows, (0, 40), 456));
 }
+
+// Break it catches: a crossing whose fractions are NaN taken by the hull. Columns whose floors are not those of the
+// points (two points at column 5.0, floors 4 and 5) make `1 / (x1 - x0)` infinite and `tb0` and `ta1` NaN, with the
+// same bits; compared by their bits they passed `hull_fits`, and the hull drew a span the reference does not have.
+#[test]
+fn a_crossing_with_nan_fractions_takes_the_reference() {
+    let rows = Rows { cy: 0.0, offset: 0.0, k_y: -1.0 };
+    let cases: [(&[f32], &[i32], &[f32]); 2] = [
+        (&[5.0, 5.0], &[4, 5], &[100.0, 120.0]),
+        // the same crossing between runs of two points, the infinite `inv` once in a longer line
+        (&[4.5, 5.0, 5.0, 5.5], &[4, 4, 5, 5], &[90.0, 100.0, 120.0, 110.0]),
+    ];
+    for (xs, cols, v) in cases {
+        let plan = Plan::new(xs, cols);
+        let runs = plan.runs.as_ref().expect("every crossing goes to the next column");
+        assert!(runs.cross.iter().any(|c| c.tb0.is_nan() && c.ta1.is_nan()), "NaN fractions: {xs:?}");
+        assert_eq!(runs.hull, 0, "no hull over NaN fractions: {xs:?}");
+        let want = run(reference, &plan, v, rows, (0, 9), 456);
+        assert_eq!(run(planned, &plan, v, rows, (0, 9), 456), want, "{xs:?}");
+    }
+    let one = Plan::new(&[5.0, 5.0], &[4, 5]);
+    assert_eq!(run(reference, &one, &[100.0, 120.0], rows, (0, 9), 456), [(4, 0, 100)]);
+}

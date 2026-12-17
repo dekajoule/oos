@@ -151,9 +151,10 @@ fn runs(xs: &[f32], cols: &[i32]) -> Option<Runs> {
 /// ends where its piece in the next column starts (`tb0` and `ta1` the same number), and that one ends at the next
 /// point but for a few units of the last place (`tb1` at least `1 - 2^-20`). They hold for the crossings of columns
 /// below 2^23 (the floor of a column lies at or before it, `cx + 1` is the next column's floor, and the next point lies
-/// before `cx + 1`); the check keeps `hull` to them.
+/// before `cx + 1`); the check keeps `hull` to them. `tb0` and `ta1` are compared as numbers as well, so that NaN (two
+/// points at one column with different floors, where `1 / (x1 - x0)` is infinite) never passes.
 fn hull_fits(c: &Cross) -> bool {
-    c.ta0 == 0.0 && c.tb0.to_bits() == c.ta1.to_bits() && c.tb1 >= 1.0 - 1.0 / (1u32 << 20) as f32
+    c.ta0 == 0.0 && c.tb0 == c.ta1 && c.tb0.to_bits() == c.ta1.to_bits() && c.tb1 >= 1.0 - 1.0 / (1u32 << 20) as f32
 }
 
 /// The rows of a piece of a line from row `ya` to row `yb` in the picture of `top + 1` rows, rounded: `(first, last)`,
