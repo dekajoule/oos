@@ -65,7 +65,8 @@ fn reference(codes: &[u16], s: Scale) -> Values {
     Values { min, max, mean, rms: ms.sqrt(), std }
 }
 
-/// Holds `m` of `codes` to the bound the module states against the float route.
+/// Checks the values of `m`, the moments of `codes`, against the float route: equal extremes, and mean, RMS and
+/// standard deviation within the bound the module documents.
 fn check(codes: &[u16], s: Scale, m: Moments) {
     let want = reference(codes, s);
     let got = m.values(s).unwrap();
@@ -204,4 +205,17 @@ fn no_values_without_samples_or_a_finite_scale() {
     let m = moments(&[1, 2]);
     assert_eq!(m.values(Scale { offset: f32::NAN, ..s }), None);
     assert_eq!(m.values(Scale { per_code: f32::INFINITY, ..s }), None);
+}
+
+#[test]
+fn no_values_when_an_extreme_overflows_f32_but_the_sums_do_not() {
+    // volts of code 1 are finite and of code 2 overflow f32; the f64 mean, RMS and standard deviation of both stay
+    // finite, so only the check of the extremes can give None
+    for per_code in [f32::MAX, -f32::MAX] {
+        let s = Scale { zero: 0, per_code, offset: 0.0 };
+        assert!(volt(1, s).is_finite() && volt(2, s).is_infinite());
+        assert!(moments(&[1, 1]).values(s).is_some());
+        // a positive scale overflows the largest volts, a negative one the smallest
+        assert_eq!(moments(&[1, 2]).values(s), None, "{s:?}");
+    }
 }
