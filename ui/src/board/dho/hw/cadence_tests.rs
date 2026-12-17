@@ -27,9 +27,10 @@ use crate::pacing::Snapshot;
 const PERIOD_US: u64 = 30_770;
 const WORKERS: u64 = 3;
 /// Steps of a run, and those before its pictures count: past the board's choice (`plan::SETTLE` reads and the lock's
-/// trial, two windows of `plan::TRIAL_US`) and a second more for the smoothed measures, as the unit's measurements
+/// trials, two windows of `plan::TRIAL_US` each, the second `plan::TRIAL_AGAIN_US` after the first where it keeps the
+/// lock) and a second more for the smoothed measures, as the unit's measurements
 /// start seconds after the settings.
-const WARM: u64 = plan::SETTLE as u64 + 2 * plan::TRIAL_US / PERIOD_US + 40;
+const WARM: u64 = plan::SETTLE as u64 + (4 * plan::TRIAL_US + plan::TRIAL_AGAIN_US) / PERIOD_US + 40;
 const STEPS: u64 = WARM + 320;
 
 /// A view of the model: a record in the ring every `trigger_us` from the arm on, at most `grant` records (the board's

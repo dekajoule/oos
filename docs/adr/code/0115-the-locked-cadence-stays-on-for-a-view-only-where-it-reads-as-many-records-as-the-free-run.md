@@ -54,6 +54,20 @@ records a second), 1 ch 1 us/div Dots (5,141 to 5,817), 4 ch 1 us/div Auto (3,67
 now part of the choice. A window of some seventeen steps cannot tell 2 % from none, so one late picture is allowed in
 any case and the 2 % applies only from fifty steps on (main before the lock showed 0.8 to 1 % at 4 ch 1 us/div).
 
+## Note, 2026-12-17
+
+A trial that keeps the lock is run once more two seconds later (`TRIAL_AGAIN_US`), the lock on in between; the lock
+stays only where the second trial keeps it too, and goes off where either does not (#1216). On the DHO924S after #1213
+(RAM builds, A-B-B-A on one boot, the 100 kHz square on CH1), 6 of 40 visits to the 4 ch 1 us/div views and 2 ch
+1 us/div kept the lock with one trial of 0.98 to 1.03 (locked against free; before #1213 0 of 40, at 0.83 to 0.96) and
+then read 3,956 to 4,765 records a second, where most free visits read 5,000 to 5,300. Their free windows had read 4,579
+to 4,799. The views that keep the lock on that unit (1 ch 1 us/div, 4 ch 10 us/div) read 0.99 to 1.03 in all 32 of
+their trials of the session, so a threshold on one pair of windows cannot tell the two apart: 1.03 would turn 31 of
+those 32 off, 0.99 would keep 5 of the 6. A second trial costs a view that keeps the lock another 1.3 s or so, half of
+it free, once for its settings. Not yet verified on hardware: that a second trial goes off in such visits (the host test
+`grant_tests.rs::a_lock_kept_by_one_trial_stays_only_where_a_second_keeps_it_too` stands in for it with the rates those
+visits read afterwards).
+
 ## Alternatives
 
 - **A fixed rule per view class** (lock only where one step's fill is large against the step): the classes do not
@@ -81,8 +95,9 @@ are unchanged.
 ## References
 
 `ui/src/board/dho/hw/plan.rs` (`ReadCost::split`, `ReadCost::trial_read`, `Trial`, `LATE_MOST`,
-`TRIAL_DRAIN_US`), `ui/src/board/dho/hw/batch.rs` (`Left::given`),
+`TRIAL_DRAIN_US`, `TRIAL_AGAIN_US`), `ui/src/board/dho/hw/batch.rs` (`Left::given`),
 `ui/src/stages.rs` (`Pictures::late_of`), the host tests
-`cadence_tests.rs::the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run` and
-`grant_tests.rs::the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run`;
+`cadence_tests.rs::the_lock_stays_only_where_it_reads_as_many_records_as_the_free_run`,
+`grant_tests.rs::the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run` and
+`grant_tests.rs::a_lock_kept_by_one_trial_stays_only_where_a_second_keeps_it_too`;
 [draw-pipeline-plan.md](../../draw-pipeline-plan.md), step 3d; #1022, #998.
