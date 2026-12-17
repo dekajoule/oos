@@ -1,6 +1,6 @@
 # ADR 0003: The GPU draws from commands in a helper process; the CPU stays the fallback
 
-- Status: accepted, amended by ADR 0124 (a failed helper is restarted up to three times; proposed)
+- Status: accepted (an amendment is proposed in ADR 0124)
 - Date: 2026-11-12
 - Category: code
 

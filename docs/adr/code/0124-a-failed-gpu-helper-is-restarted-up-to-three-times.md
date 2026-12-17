@@ -6,12 +6,13 @@
 
 Amends ADR 0003 (every failure ends the helper, and the CPU draws until System > Graphics is changed). Proposed: the
 pull request stays open at least 72 hours for discussion (ADR 0031). Not implemented; until it is, ADR 0003 holds as
-built.
+built. On its acceptance the status of ADR 0003 becomes "accepted, amended by ADR 0124".
 
 ## Context
 
 With System > Graphics = GPU, one failed frame or collect, or one exit of `oos-gpu`, sets `gpu_failed`
-(`ui/src/main.rs`, `gpu_frame`), and the CPU draws until System > Graphics is changed, at the load ADR 0003 gives.
+(`ui/src/main.rs`: `gpu_frame` for a frame it sends or collects, `show_finished_frame` for the collect of a frame sent
+in an earlier step), and the CPU draws until System > Graphics is changed, at the load ADR 0003 gives.
 
 Two waits in the frame loop have no useful bound:
 
@@ -32,9 +33,10 @@ reaps it when its exit event fires and starts a new one after a back-off, at mos
 
 ### Recovery
 
-1. A failure is a failed hello, handover or frame, or the helper's exit. The exit is an event: an event descriptor
-   (`eventfd`) of the helper is in the set the frame loop already waits on (`Device::inputs`), so an exit is seen with
-   no frame in work.
+1. A failure is a failed hello, a failure of the panel's handover, a failed frame, or the helper's exit. A failed
+   handover of a monitor's buffers is none: as today, only the monitor's picture goes to the CPU (`hdmi_targets`). The
+   exit is an event: an event descriptor (`eventfd`) of the helper is in the set the frame loop already waits on
+   (`Device::inputs`), so an exit is seen with no frame in work.
 2. On a failure the loop cancels the pending panel captures, kills the helper, lowers the GPU clock floor
    (`clockfloor::gpu_helper(false)`, at the kill, since the CPU draws from then on) and goes on. It does not wait.
 3. The CPU draws the panel and the monitor from the next step; remote commands and inputs are served as before.
@@ -48,7 +50,7 @@ reaps it when its exit event fires and starts a new one after a back-off, at mos
    change.
 
 A helper **had run** when its start was complete: the hello answered and the panel's buffers handed over. A helper
-that answered its hello but failed the handover is a failed first start.
+that answered its hello but failed the panel's handover is a failed first start.
 
 ### The exit event
 
@@ -58,10 +60,13 @@ started and the start has failed. Handing the number to the waiter cannot fail f
 fails, the waiter ends.
 
 The waiter blocks in `waitid` with `WEXITED | WNOWAIT`, which reports the exit and leaves the process to be reaped. It
-then signals the event descriptor and ends. It neither reaps nor touches what the frame loop holds. Because only the
-loop reaps, and only after the signal, the process number is not reused while the waiter names it. The one exception
-is the close at the end of `oos-ui`, which reaps through `try_wait` (`Gpu::stopping`) without waiting for the signal:
-a waiter's `waitid` on the reaped process then returns `ECHILD`, and no helper is spawned during the close.
+then signals the event descriptor and ends. The waiter holds its own reference to the event descriptor, so the
+descriptor stays open until the waiter has written to it, even when the loop has closed its side, as the close at the
+end of `oos-ui` does; a write never goes to a closed descriptor or to a number reused since. It neither reaps nor
+touches what the frame loop holds. Because only the loop reaps, and only after the signal, the process number is not
+reused while the waiter names it. The one exception is the close at the end of `oos-ui`, which reaps through `try_wait`
+(`Gpu::stopping`) without waiting for the signal: a waiter's `waitid` on the reaped process then returns `ECHILD`, and
+no helper is spawned during the close.
 
 Once the process exists, every failure ends it through steps 2 to 4, a failed hello included.
 
@@ -72,7 +77,7 @@ as one. When the third restarted helper fails, at its start or later, no further
 Changing System > Graphics starts the count again, as does a new start of `oos-ui`.
 
 Only a helper that had run is restarted. When the first start fails (no render node, no helper in the image, another
-protocol version, a failed handover) the CPU draws until the setting changes, as today.
+protocol version, a failure of the panel's handover) the CPU draws until the setting changes, as today.
 
 A setting change to CPU ends a running, starting or dying helper the same way and drops a restart that is waiting.
 Back on GPU, the new helper starts only once the old one is reaped.
@@ -137,5 +142,5 @@ CPU goes on drawing.
 ## References
 
 [ADR 0003](0003-gpu-drawing-in-a-helper-process.md), `ui/src/gpu.rs` (`Gpu::spawn`, `target_dmabuf`, `Gpu::collect`,
-`Gpu::stopping`, `Drop for Gpu`), `ui/src/main.rs` (`gpu_follow`, `gpu_frame`, `gpu_targets`, `hdmi_targets`, the
-close), `ui/src/scanout.rs`, `ui/system/src/shutdown.rs`, `gpu/oos-gpu.c`.
+`Gpu::stopping`, `Drop for Gpu`), `ui/src/main.rs` (`gpu_follow`, `gpu_frame`, `show_finished_frame`, `gpu_targets`,
+`hdmi_targets`, the close), `ui/src/scanout.rs`, `ui/system/src/shutdown.rs`, `gpu/oos-gpu.c`.
