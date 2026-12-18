@@ -30,7 +30,7 @@ mod add;
 mod dots;
 mod fold;
 
-pub use add::{add_spans, sweep_pays, Drawn};
+pub use add::{add_columns, add_spans, sweep_pays, Drawn};
 pub use dots::deposit_dots;
 pub use fold::{
     diff_span, dot_span, fold_dot_bands, fold_packed_bands, InvalidFoldGeometry, RecordBand, MAX_DIFFERENCE_RECORDS,

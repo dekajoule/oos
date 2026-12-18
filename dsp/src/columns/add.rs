@@ -36,13 +36,26 @@ pub fn add_spans(map: &mut [u16], w: usize, lo_col: usize, (lo, hi): (&[i16], &[
             }
         }
     } else {
-        for c in c0..c1 {
-            let (a, b) = (lo[c], hi[c]);
-            let mut i = a.max(0) as usize * w + c - lo_col;
-            for _ in a..=b {
-                map[i] = map[i].saturating_add(wgt);
-                i += w;
-            }
+        add_columns(map, w, lo_col, (lo, hi), (c0, c1), wgt);
+    }
+}
+
+/// The column path of `add_spans` on its own: `wgt` added to rows `lo[c]..=hi[c]` of every global column `c` of
+/// `c0..c1`, one scattered read-modify-write a pixel, column by column. The same map as `add_spans` for the same spans.
+pub fn add_columns(
+    map: &mut [u16],
+    w: usize,
+    lo_col: usize,
+    (lo, hi): (&[i16], &[i16]),
+    (c0, c1): (usize, usize),
+    wgt: u16,
+) {
+    for c in c0..c1 {
+        let (a, b) = (lo[c], hi[c]);
+        let mut i = a.max(0) as usize * w + c - lo_col;
+        for _ in a..=b {
+            map[i] = map[i].saturating_add(wgt);
+            i += w;
         }
     }
 }
