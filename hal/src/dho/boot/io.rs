@@ -121,7 +121,7 @@ pub fn repeat_status(attempt: u32) -> (&'static str, String) {
 pub fn repeated_ok_detail(repeats: u32) -> String {
     match repeats {
         0 => String::new(),
-        n => format!("running; the BOOT command was answered on repeat {} of {}", n, FPGA_BOOT_RETRIES),
+        n => format!("BOOT answered on repeat {} of {}", n, FPGA_BOOT_RETRIES),
     }
 }
 
@@ -456,14 +456,13 @@ mod tests {
         let v = screen_after(0);
         let fpga = &v.stages[0];
         assert_eq!((fpga.label.as_str(), fpga.state), ("FPGA image", crate::bootstatus::State::Ok));
-        assert!(fpga.detail.contains("answered on repeat 1 of 2"), "{}", fpga.detail);
-        assert!(!fpga.detail.contains("no answer"), "{}", fpga.detail);
+        assert_eq!(fpga.detail, "BOOT answered on repeat 1 of 2");
         assert_eq!((v.warnings().count(), v.failed().map(|s| s.label.clone())), (0, None));
         assert_eq!(v.finished, Some(Ok(())));
         // a second repeat that is answered: the same
         let v2 = screen_after(1);
         assert_eq!((v2.stages[0].state, v2.warnings().count()), (crate::bootstatus::State::Ok, 0));
-        assert!(v2.stages[0].detail.contains("repeat 2 of 2"), "{}", v2.stages[0].detail);
+        assert_eq!(v2.stages[0].detail, "BOOT answered on repeat 2 of 2");
     }
 
     // Break it catches: a start whose repeats got no answer either shown as a start that worked.
