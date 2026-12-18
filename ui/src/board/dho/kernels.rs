@@ -6,6 +6,7 @@
 //! target the NEON versions are the references. The tests hold each version to its reference; they compare the NEON
 //! versions only on an aarch64 host, the portable ones on every host.
 
+use oos_dsp::columns::Drawn;
 use oos_dsp::kernels::Kernels;
 #[cfg(target_arch = "aarch64")]
 use oos_dsp::kernels::{grid_place, PHASES, POS_BITS, TAPS};
@@ -19,11 +20,12 @@ pub static KERNELS: Kernels = Kernels {
     correct_lane,
     grid16_fixed,
     line_spans: oos_dsp::lines::planned,
+    add_spans,
     ..oos_dsp::kernels::REFERENCE
 };
 #[cfg(not(target_arch = "aarch64"))]
 pub static KERNELS: Kernels =
-    Kernels { correct_lane, line_spans: oos_dsp::lines::planned, ..oos_dsp::kernels::REFERENCE };
+    Kernels { correct_lane, line_spans: oos_dsp::lines::planned, add_spans, ..oos_dsp::kernels::REFERENCE };
 
 /// Specialise the native interleave widths once per record, not once per sample.
 fn correct_lane(w: &mut [u16], stride: usize, lane: usize, offsets: &[i32; 8]) {
@@ -55,41 +57,39 @@ fn correct_lane(w: &mut [u16], stride: usize, lane: usize, offsets: &[i32; 8]) {
 /// +0.0 or the other way, as the reference allows.
 #[cfg(target_arch = "aarch64")]
 fn min_max(s: &[f32]) -> (f32, f32) {
-    // SAFETY: NEON is part of the aarch64 baseline; loads stay inside `s` (chunks of 16)
-    unsafe { min_max_neon(s) }
-}
-
-#[cfg(target_arch = "aarch64")]
-#[inline]
-unsafe fn min_max_neon(s: &[f32]) -> (f32, f32) {
     use core::arch::aarch64::*;
     let (blocks, rest) = s.as_chunks::<16>();
-    let (mut n0, mut n1, mut n2, mut n3) = (
-        vdupq_n_f32(f32::INFINITY),
-        vdupq_n_f32(f32::INFINITY),
-        vdupq_n_f32(f32::INFINITY),
-        vdupq_n_f32(f32::INFINITY),
-    );
-    let (mut x0, mut x1, mut x2, mut x3) = (
-        vdupq_n_f32(f32::NEG_INFINITY),
-        vdupq_n_f32(f32::NEG_INFINITY),
-        vdupq_n_f32(f32::NEG_INFINITY),
-        vdupq_n_f32(f32::NEG_INFINITY),
-    );
-    for c in blocks {
-        let p = c.as_ptr();
-        let (a, b, d, e) = (vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12)));
-        n0 = vminnmq_f32(n0, a);
-        n1 = vminnmq_f32(n1, b);
-        n2 = vminnmq_f32(n2, d);
-        n3 = vminnmq_f32(n3, e);
-        x0 = vmaxnmq_f32(x0, a);
-        x1 = vmaxnmq_f32(x1, b);
-        x2 = vmaxnmq_f32(x2, d);
-        x3 = vmaxnmq_f32(x3, e);
-    }
-    let mut a = vminnmvq_f32(vminnmq_f32(vminnmq_f32(n0, n1), vminnmq_f32(n2, n3)));
-    let mut b = vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(x0, x1), vmaxnmq_f32(x2, x3)));
+    // SAFETY: NEON is part of the aarch64 baseline; loads stay inside `s` (chunks of 16)
+    let (mut a, mut b) = unsafe {
+        let (mut n0, mut n1, mut n2, mut n3) = (
+            vdupq_n_f32(f32::INFINITY),
+            vdupq_n_f32(f32::INFINITY),
+            vdupq_n_f32(f32::INFINITY),
+            vdupq_n_f32(f32::INFINITY),
+        );
+        let (mut x0, mut x1, mut x2, mut x3) = (
+            vdupq_n_f32(f32::NEG_INFINITY),
+            vdupq_n_f32(f32::NEG_INFINITY),
+            vdupq_n_f32(f32::NEG_INFINITY),
+            vdupq_n_f32(f32::NEG_INFINITY),
+        );
+        for c in blocks {
+            let p = c.as_ptr();
+            let (a, b, d, e) = (vld1q_f32(p), vld1q_f32(p.add(4)), vld1q_f32(p.add(8)), vld1q_f32(p.add(12)));
+            n0 = vminnmq_f32(n0, a);
+            n1 = vminnmq_f32(n1, b);
+            n2 = vminnmq_f32(n2, d);
+            n3 = vminnmq_f32(n3, e);
+            x0 = vmaxnmq_f32(x0, a);
+            x1 = vmaxnmq_f32(x1, b);
+            x2 = vmaxnmq_f32(x2, d);
+            x3 = vmaxnmq_f32(x3, e);
+        }
+        (
+            vminnmvq_f32(vminnmq_f32(vminnmq_f32(n0, n1), vminnmq_f32(n2, n3))),
+            vmaxnmvq_f32(vmaxnmq_f32(vmaxnmq_f32(x0, x1), vmaxnmq_f32(x2, x3))),
+        )
+    };
     for &x in rest {
         a = a.min(x);
         b = b.max(x);
@@ -257,6 +257,149 @@ fn grid16_fixed(s: &[i16], taps: &[[i16; TAPS]], p: i64, dp: i64, (mid, back): (
         }
     }
     oos_dsp::kernels::grid16_fixed(s, taps, p, dp, (mid, back), rest);
+}
+
+/// u16 pixels in a 64-byte cache line: a block of `add_spans`.
+const LINE: usize = 32;
+/// Blocks `add_spans` prefetches ahead of the one it adds.
+const AHEAD: usize = 4;
+/// Rows above which `add_spans` prefetches down a column, `DOWN` rows ahead.
+const TALL: usize = 4;
+const DOWN: usize = 8;
+/// Most rows of a block `add_spans` prefetches.
+const FETCH_ROWS: usize = 16;
+
+/// One block of `add_spans`: global columns `a..b`, the rows its spans cover (`rows.0 > rows.1`: none) and their
+/// pixels.
+#[derive(Clone, Copy, Default)]
+struct Block {
+    a: usize,
+    b: usize,
+    rows: (i16, i16),
+    pixels: usize,
+}
+
+impl Block {
+    fn of((lo, hi): (&[i16], &[i16]), a: usize, b: usize) -> Block {
+        let (mut r0, mut r1, mut pixels) = (i16::MAX, i16::MIN, 0);
+        for (&x, &y) in lo[a..b].iter().zip(&hi[a..b]) {
+            if x <= y {
+                (r0, r1, pixels) = (r0.min(x), r1.max(y), pixels + (y as i32 - x as i32 + 1) as usize);
+            }
+        }
+        Block { a, b, rows: (r0, r1), pixels }
+    }
+
+    fn sweeps(&self) -> bool {
+        self.rows.0 <= self.rows.1
+            && oos_dsp::columns::sweep_pays((self.rows.1 - self.rows.0) as usize + 1, self.b - self.a, self.pixels)
+    }
+}
+
+/// `oos_dsp::columns::add_spans` for the memory of the RK3399's small cores. There the maps of a drawer do not stay in
+/// the caches from one frame to the next (each frame's samples pass through the L2 the four small cores share), so
+/// nearly every line a span touches comes from memory, and the in-order core waits for each read-modify-write's line
+/// before the next. Measured on the unit (A53 counters, 4 channels at 1 us/div, a 100 kHz square): about a thousand L2
+/// refills a frame in the adds, two thirds of their cycles stalled on loads, 270 ns a pixel down the square's edges
+/// (columns of up to 190 rows, a line each).
+/// Where the reference sweeps all the frame's rows, so does this. Otherwise the columns are taken in blocks of one line
+/// of a row (`LINE`, aligned to the map's lines): a block whose own spans are long is swept over its own rows (the flat
+/// stretches of a square: two or three rows, where the reference's sweep over all the frame's rows did not pay), the
+/// others are added column by column as the reference does. The lines of the block `AHEAD` blocks on are prefetched for
+/// writing (`prfm pstl1keep`), and so is the row `DOWN` rows on down a column of more than `TALL` rows: the core waits
+/// for several lines at once instead of one after another. Every pixel of a span gets `wgt` once, saturating, as in the
+/// reference: the same map for every input.
+fn add_spans(map: &mut [u16], w: usize, lo_col: usize, spans: (&[i16], &[i16]), drawn: Drawn, wgt: u16) {
+    let (c0, c1, rmin, rmax, pixels) = drawn;
+    if oos_dsp::columns::sweep_pays(rmax - rmin + 1, c1 - c0, pixels) {
+        return oos_dsp::columns::add_spans(map, w, lo_col, spans, drawn, wgt);
+    }
+    // a block ends where a line of the map's rows begins (the first row's lines; the others' alike when `w` is a
+    // multiple of `LINE`)
+    let skew = (map.as_ptr() as usize / 2) % LINE;
+    let end = |a: usize| (a + LINE - (skew + a - lo_col) % LINE).min(c1);
+    let fetch = |map: &[u16], k: &Block| {
+        if k.sweeps() {
+            let (x, y) = (k.a - lo_col, k.b - 1 - lo_col);
+            for r in k.rows.0 as usize..=(k.rows.1 as usize).min(k.rows.0 as usize + FETCH_ROWS - 1) {
+                prefetch(map, r * w + x);
+                if !w.is_multiple_of(LINE) {
+                    prefetch(map, r * w + y);
+                }
+            }
+        }
+    };
+    let mut ring = [Block::default(); AHEAD + 1];
+    let (mut made, mut at) = (0, c0);
+    while made <= AHEAD && at < c1 {
+        ring[made] = Block::of(spans, at, end(at));
+        if made > 0 {
+            fetch(map, &ring[made]);
+        }
+        (made, at) = (made + 1, ring[made].b);
+    }
+    let mut k = 0;
+    while k < made {
+        let cur = ring[k % (AHEAD + 1)];
+        if at < c1 {
+            let next = Block::of(spans, at, end(at));
+            fetch(map, &next);
+            ring[made % (AHEAD + 1)] = next;
+            (made, at) = (made + 1, next.b);
+        }
+        add_block(map, (w, lo_col), spans, &cur, wgt);
+        k += 1;
+    }
+}
+
+/// The spans of block `k` added to `map` (`w` wide from global column `lo_col` on) as `add_spans` adds them: swept over
+/// the block's rows where that pays, else column by column, prefetching down the tall ones.
+fn add_block(map: &mut [u16], (w, lo_col): (usize, usize), (lo, hi): (&[i16], &[i16]), k: &Block, wgt: u16) {
+    if k.sweeps() {
+        let (x, y) = (k.a - lo_col, k.b - lo_col);
+        for r in k.rows.0 as usize..=k.rows.1 as usize {
+            let row = &mut map[r * w + x..r * w + y];
+            let r = r as i16;
+            for ((px, &a), &b) in row.iter_mut().zip(&lo[k.a..k.b]).zip(&hi[k.a..k.b]) {
+                // wgt where a <= r <= b, else 0, as the reference's sweep
+                let inside = ((a <= r) & (r <= b)) as u16;
+                *px = px.saturating_add(wgt & 0u16.wrapping_sub(inside));
+            }
+        }
+        return;
+    }
+    for c in k.a..k.b {
+        let (a, b) = (lo[c], hi[c]);
+        // the reference's column: `b - a + 1` rows from row `a` (none when a > b)
+        let n = (b as i32 - a as i32 + 1).max(0) as usize;
+        let mut i = a.max(0) as usize * w + c - lo_col;
+        if n > TALL {
+            for j in 0..n.min(DOWN) {
+                prefetch(map, i + j * w);
+            }
+        }
+        for j in 0..n {
+            if n > TALL && j + DOWN < n {
+                prefetch(map, i + DOWN * w);
+            }
+            map[i] = map[i].saturating_add(wgt);
+            i += w;
+        }
+    }
+}
+
+/// A hint to bring the line of `map[i]` into the first level cache for writing (`prfm pstl1keep`); nothing where `i`
+/// lies outside `map`, and nothing on another target. It changes no value.
+#[inline(always)]
+fn prefetch(map: &[u16], i: usize) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(x) = map.get(i) {
+        let at: *const u16 = x;
+        // SAFETY: a prefetch hint for the line of `x`, a valid reference: reads no value, writes nothing, never faults
+        unsafe { core::arch::asm!("prfm pstl1keep, [{0}]", in(reg) at, options(nostack, preserves_flags, readonly)) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    let _ = (map, i);
 }
 
 #[cfg(test)]
@@ -599,6 +742,163 @@ mod tests {
         let r = new.as_secs_f64() / old.as_secs_f64();
         println!("line_spans {n} points: reference {old:?}, board {new:?} (ratio {r:.2})");
         assert!(r <= 0.5, "the board's lines kernel must keep its gain: ratio {r:.2}");
+    }
+
+    /// Spans of one frame for `add_spans` over global columns `c0..c1` (indexed by global column, `n` long) on a map
+    /// `h` rows high, of kind `kind`: flat noise of 1-3 rows around a level, a square with edges the height of the map
+    /// (the 4-channel 1 us/div picture), single rows, random spans, ramps, full columns, sparse columns; empty columns
+    /// both ways (`spans`' MAX/MIN and a plain lo > hi).
+    fn frame_spans(n: usize, (c0, c1): (usize, usize), h: usize, kind: u32, seed: u32) -> (Vec<i16>, Vec<i16>) {
+        let mut r = noise(4 * n + 8, seed);
+        let mut next = move || r.next().unwrap_or(0) as usize;
+        let (mut lo, mut hi) = (vec![i16::MAX; n], vec![i16::MIN; n]);
+        let top = h - 1;
+        let level = |c: usize| match kind {
+            1 => {
+                if (c / 37).is_multiple_of(2) {
+                    top / 5
+                } else {
+                    top - top / 5
+                }
+            }
+            4 => c * top / n.max(1),
+            _ => top / 2,
+        };
+        for c in c0..c1 {
+            let x = next();
+            let (a, b) = match kind {
+                // flat noise and the square's levels, an edge where the level changes
+                0 | 1 => {
+                    let (l, m) = (level(c), level(c.saturating_sub(1)));
+                    let (a, b) = (l.min(m).saturating_sub(x % 2), (l.max(m) + (x >> 3) % 2).min(top));
+                    (a, b)
+                }
+                2 => (x % h, x % h),
+                3 => {
+                    let (a, b) = (x % h, (x >> 9) % h);
+                    (a.min(b), a.max(b))
+                }
+                4 => (level(c), (level(c) + x % 3).min(top)),
+                5 => (0, top),
+                _ => {
+                    if x % 5 != 0 {
+                        continue;
+                    }
+                    (x % h, ((x % h) + (x >> 7) % 9).min(top))
+                }
+            };
+            match x % 23 {
+                0 => continue,
+                1 => (lo[c], hi[c]) = (5, 3),
+                _ => (lo[c], hi[c]) = (a as i16, b as i16),
+            }
+        }
+        (lo, hi)
+    }
+
+    /// What `spans` reports for them: columns, the rows all spans lie in, pixels (None without one).
+    fn drawn_of(lo: &[i16], hi: &[i16], (c0, c1): (usize, usize)) -> Option<oos_dsp::columns::Drawn> {
+        let on = || (c0..c1).filter(|&c| lo[c] <= hi[c]);
+        let rmin = on().map(|c| lo[c] as usize).min()?;
+        let rmax = on().map(|c| hi[c] as usize).max()?;
+        Some((c0, c1, rmin, rmax, on().map(|c| (hi[c] - lo[c]) as usize + 1).sum()))
+    }
+
+    // Break it catches: a block that ends a column early or late (a column added twice or left out), a block's rows
+    // or its sweep taken from the block before or after (the ring of blocks ahead), a column of a block swept whose
+    // rows lie outside the block's, the reference's sweep of all the frame's rows not taken where it pays, a tall
+    // column cut short, the band's first column (`lo_col`) or the map's line offset mixed up, saturation.
+    #[test]
+    fn add_spans_equals_its_reference_bit_for_bit() {
+        let (mut cases, mut swept, mut blocks) = (0, 0, 0);
+        let mut pad = vec![0u16; 1024 * 456 + 64];
+        for (case, seed) in (0..3000).zip(noise(3000, 7)) {
+            let ws = [1usize, 2, 7, 31, 32, 33, 63, 64, 65, 100, 243, 512, 970, 970, 1024, 1024];
+            let hs = [1usize, 2, 3, 9, 64, 190, 300, 456, 456];
+            let (w, h) = (ws[seed as usize % ws.len()], hs[(seed >> 4) as usize % hs.len()]);
+            let lo_col = [0, 3, 200][(seed >> 7) as usize % 3];
+            let a = lo_col + (seed >> 9) as usize % w;
+            let b = (a + 1 + (seed >> 13) as usize % w).min(lo_col + w);
+            let n = lo_col + w + 5;
+            let kind = [0, 1, 1, 1, 2, 3, 4, 4, 5, 6, 6][case as usize % 11];
+            let (lo, hi) = frame_spans(n, (a, b), h, kind, seed);
+            let Some(drawn) = drawn_of(&lo, &hi, (a, b)) else { continue };
+            // the map at every offset of a line, prefilled near saturation and elsewhere
+            let skew = (seed >> 3) as usize % 33;
+            let mut x = noise(w * h, seed ^ 0x5a5a);
+            let fill: Vec<u16> = (0..w * h)
+                .map(|_| match x.next().unwrap_or(0) % 4 {
+                    0 => 0,
+                    1 => 65535 - (x.next().unwrap_or(0) % 30) as u16,
+                    _ => x.next().unwrap_or(0) as u16,
+                })
+                .collect();
+            let mut want = fill.clone();
+            let got = &mut pad[skew..skew + w * h];
+            got.copy_from_slice(&fill);
+            let wgt = [24u16, 1, 40_000, 65_535][case as usize % 4];
+            (REFERENCE.add_spans)(&mut want, w, lo_col, (&lo, &hi), drawn, wgt);
+            (KERNELS.add_spans)(got, w, lo_col, (&lo, &hi), drawn, wgt);
+            assert!(
+                got == &want[..],
+                "case {case}: w {w} h {h} band {lo_col} columns {a}..{b} kind {kind} skew {skew}"
+            );
+            let (c0, c1, r0, r1, px) = drawn;
+            let whole = oos_dsp::columns::sweep_pays(r1 - r0 + 1, c1 - c0, px);
+            swept += whole as usize;
+            // a frame in blocks, several of them
+            blocks += (!whole && c1 - c0 >= 64) as usize;
+            cases += 1;
+        }
+        // the reference's sweep and the blocks both compared
+        assert!(
+            swept > 50 && swept + 400 < cases && blocks > 100,
+            "{swept} of {cases} swept whole, {blocks} in blocks"
+        );
+    }
+
+    // Timing guard (tools/perf-guard.sh): the board's `add_spans` against the reference on 4-channel frames at 1 us/div
+    // (1024 x 456, three flat channels of 2-3 rows each): with the view's square (two edges) never slower on the host;
+    // with a square of an edge every 37 columns (on the host 1.15-1.25 of the reference's time, also without the
+    // prefetches; not measured on the unit) at most 1.4. The gain it is for is the unit's memory: about half the time
+    // of the adds there.
+    #[test]
+    #[ignore]
+    fn perf_guard_add_spans() {
+        let (w, h) = (1024usize, 456usize);
+        // the view's square: high for the first half of the screen, low for the second
+        let level = |c: usize| if c < w / 2 { 100 } else { 300 };
+        let (mut lo, mut hi) = (vec![0i16; w], vec![0i16; w]);
+        for (c, x) in (0..w).zip(noise(w, 3)) {
+            let (l, m) = (level(c), level(c.saturating_sub(1)));
+            (lo[c], hi[c]) = ((l.min(m) - (x % 2) as usize) as i16, (l.max(m) + ((x >> 3) % 2) as usize) as i16);
+        }
+        let flat: Vec<_> = (1..4).map(|k| frame_spans(w, (0, w), h, 0, 11 + k)).collect();
+        for (name, square, limit) in
+            [("the view's square", (lo, hi), 1.0), ("37-column square", frame_spans(w, (0, w), h, 1, 11), 1.4)]
+        {
+            let frames: Vec<&(Vec<i16>, Vec<i16>)> = std::iter::once(&square).chain(&flat).collect();
+            let drawn: Vec<_> = frames.iter().map(|(lo, hi)| drawn_of(lo, hi, (0, w)).expect("drawn")).collect();
+            let (mut a, mut b) = (vec![vec![0u16; w * h]; 4], vec![vec![0u16; w * h]; 4]);
+            let (old, new) = crate::perfguard::best_pair(
+                crate::perfguard::ROUNDS,
+                500,
+                || {
+                    for ((m, (lo, hi)), d) in a.iter_mut().zip(&frames).zip(&drawn) {
+                        (REFERENCE.add_spans)(m, w, 0, (lo, hi), *d, 1);
+                    }
+                },
+                || {
+                    for ((m, (lo, hi)), d) in b.iter_mut().zip(&frames).zip(&drawn) {
+                        (KERNELS.add_spans)(m, w, 0, (lo, hi), *d, 1);
+                    }
+                },
+            );
+            std::hint::black_box((&a, &b));
+            let r = new.as_secs_f64() / old.as_secs_f64();
+            println!("add_spans 4 channels at 1 us/div, {name}: reference {old:?}, board {new:?} (ratio {r:.2})");
+            assert!(r <= limit, "the board's add_spans on the host, {name}: ratio {r:.2} (limit {limit})");
+        }
     }
 
     // Timing guard (tools/perf-guard.sh): the board's grid against the reference on the sparse views' grids, one

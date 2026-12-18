@@ -176,6 +176,21 @@ spans: one read-modify-write per pixel, each a row (1940 bytes) from the last.
   saturation; both ways of adding occur in the corpus. `min_max_equals_its_reference` holds the NEON kernel to
   `oos_dsp::kernels::min_max`.
 
+- On the A53 the adds are bound by memory, not by the work per pixel (measured on the unit, 4 channels at 1 us/div,
+  a 100 kHz square, worker stage clocks and the A53 counters of a local diagnostic build): 220 us of a frame's
+  ~880 us on the small cores (host: 2 us of 30), about a thousand L2 refills a frame in the adds, two thirds of their
+  cycles stalled on loads, 270 ns a pixel down the square's edges: the drawers' maps do not stay in the caches from
+  one frame to the next. Since then the adds are the kernel `add_spans` (reference `oos_dsp::columns::add_spans`,
+  the code above; the DHO's version in `ui/src/board/dho/kernels.rs`): where the sweep over all the frame's rows does
+  not pay, the columns go in blocks of one cache line of a row, a block swept over its own rows where that pays
+  (a square's flat stretches) and added column by column elsewhere, with the lines of the block four on and the row
+  eight on down a tall column prefetched for writing (`prfm pstl1keep`). Same maps (held to the reference bit for
+  bit); adds per frame on the unit 220 -> 107 us at 4 channels, 186 -> about 80 us at 2 channels (the variants
+  interleaved every 2 s in one run). Worker CPU per frame 628-637 -> 582-595 us at 4 channels, 557-559 -> 511-525 us
+  at 2 channels; waveforms a second (two A-B-B-A runs, `acq.compress`, `acq.prearm`, `perf.place` on): 4 channels
+  1 us/div +4.4 % and +8.9 %, Peak +7.1 % and +7.2 %, with measurements +7.7 %, 2 channels +4.7 % and +3.5 %; the
+  sparse 4 channels 200 ns/div (untouched) +0.5 %.
+
 Host results: deposit per channel 0.37-0.98 of the old (sine 0.49, noise 0.37, square 0.87, clipped full-height
 0.98; `perf_guard_deposit_spans`, guard <= 1.25). Worker frame decode + draw at 10 us/div: 1 ch 114 -> 72 us, 2 ch
 181 -> 81 us; `perf_guard_deposit_worker_per_frame` at 125 k points: frames mode 130 -> 85 us, one pipeline core 155
