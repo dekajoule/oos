@@ -187,19 +187,22 @@ spans: one read-modify-write per pixel, each a row (1940 bytes) from the last.
   eight on down a column of more than four rows prefetched for writing (`prfm pstl1keep`). Same maps (held to the
   reference bit for bit). Adds per frame on the unit 220 -> 107 us at 4 channels, 186 -> about 80 us at 2 channels
   (the variants interleaved every 2 s in one run); worker CPU per frame 628-637 -> 582-595 us at 4 channels.
-  Only a frame with some, but at most four a column, pixels in columns of more than eight rows takes the blocks (the
-  edges of a slower square: up to about ten on the screen); the others take the reference's columns. Without such a
-  column (a sine of a few periods, short spans) the blocks issued no prefetch down a column and only cost: 1.3-1.6
-  of the reference's time on the host, and on the unit a 200 kHz sine at 1 us/div was drawn 3 % slower with them
-  (one A-B pair). With many (a 1.35 MHz square or a 2 MHz sine at 1 us/div) the workers drew 1-6 % more waveforms
-  a second, but the UI thread's step and render took 40-50 % longer and late pictures rose from 0-1.5 % to
-  1.5-5.4 % per flicker window (A-B-B-A): the many prefetches compete with it for the memory.
-  Waveforms a second with the final rule (one A-B-B-A on one boot against main, `acq.compress`, `acq.prearm`,
-  `perf.place` on, the unit's generator on CH1): with a 100 kHz square 4 channels 1 us/div +9.0 %, Peak +6.8 %,
-  with measurements +6.8 %, 2 us/div +6.8 %, 5 us/div +3.9 %, 2 channels +4.5 %, 2 channels Peak +5.4 %; a 1 MHz sine
-  (blocks taken) +8.9 %; the views that take the reference's columns 0 to +1.9 % (1.35 MHz square,
-  sines of 200 kHz, 500 kHz and 2 MHz, noise); the sparse 4 channels 200 ns/div (untouched) 0.97, where main itself
-  moved 2.8 % between its two blocks. Late pictures and flips per flicker window as on main.
+  Only a frame with some, but at most 1.5 a column, pixels in columns of more than eight rows takes the blocks (the
+  edges of a slow square: up to about six of some 245 rows on the screen); the others take the reference's columns.
+  Without such a column (a sine of a few periods, short spans) the blocks issued no prefetch down a column and only
+  cost: 1.3-1.6 of the reference's time on the host, and on the unit a 200 kHz sine at 1 us/div was drawn 3 % slower
+  with them (one A-B pair). With many the many prefetches compete with the UI thread for the memory: uncapped, a
+  1.35 MHz square or a 2 MHz sine at 1 us/div drew 1-6 % more waveforms a second, but the UI thread's step and render
+  took 40-50 % longer and late pictures rose from 0-1.5 % to 1.5-5.4 % per flicker window; with a cap of 4 a column,
+  squares of 500-750 kHz and a 1.2 MHz sine (about 2.4-4 a column) drew 8-10 % more, but every flicker window had
+  more late pictures than main's (up to 3.1 % against at most 1.3 %). A-B-B-A runs on one boot against main
+  (`acq.compress`, `acq.prearm`, `perf.place` on, the unit's generator on CH1), waveforms a second with the cap of
+  1.5: 4 channels 1 us/div with a 100 kHz square +7.5 % (with the cap of 4 in the run before: +9.0 %, Peak +6.8 %,
+  with measurements +6.8 %, 2 channels +4.5 %, 2 channels Peak +5.4 %, all as now under the cap), Peak +7.5 %,
+  2 us/div +5.9 %, a 300 kHz square +11.6 %, a 1 MHz sine +7.2 %; 5 us/div, 500 and 750 kHz squares now take the
+  reference's columns (0.99-1.01). Late pictures per flicker window at 1 and 2 us/div with the 100 kHz square at
+  most 0.77 % (one window; main at most 0.51 %); the 300 kHz square 0.26-0.77 % against 0 on main, the 1 MHz sine
+  0.51-1.54 % against 0.26-0.51 %: a picture or two more a window in these two.
 
 Host results: deposit per channel 0.37-0.98 of the old (sine 0.49, noise 0.37, square 0.87, clipped full-height
 0.98; `perf_guard_deposit_spans`, guard <= 1.25). Worker frame decode + draw at 10 us/div: 1 ch 114 -> 72 us, 2 ch
