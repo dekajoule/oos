@@ -617,6 +617,7 @@ fn run(out: &HwShared) {
     let mut buf = DmaBuf::new();
     let (mut seq, mut settle) = (0u64, SETTLE);
     let mut changed = Instant::now();
+    let mut force_pending = false;
     // the status words of the last acquisitions, how often each, in the screen's log every 50 frames
     let mut statuses: BTreeMap<u32, u32> = BTreeMap::new();
     // the TPU's shadows (the MHO900's stock 0x201c is the DHO's) and the trigger last set, with the scale it was for
@@ -723,7 +724,11 @@ fn run(out: &HwShared) {
             }
         }
         roll_sweep(&mut bar, ring.is_some(), &mut tpu_before);
-        let sweep_want = if search.is_some() { Some((true, SEARCH_TDIV, 0.0)) } else { want_sweep(out) };
+        // Force: the screen's pulse (`Shared::force`) has no word of its own here; the board's AUTO sweep makes the
+        // frame without a trigger, and the sweep goes back to the screen's with that frame (issue #1220)
+        force_pending |= std::mem::take(&mut lock(out).force);
+        let sweep_want =
+            if search.is_some() { Some((true, SEARCH_TDIV, 0.0)) } else { forced(want_sweep(out), force_pending) };
         set_sweep(&mut bar, sweep_want, ring.is_some(), &mut sweep_set, keep_4020);
         let la = la_enable(&mut bar, &mut sh, want_la(out), now.k as f64 / now.dt, &mut la_was) && ring.is_none();
         sh.s4008 = snapshot::mode_word(sh.s4008, now.mask);
@@ -837,6 +842,7 @@ fn run(out: &HwShared) {
             }
         }
         publish(out, f, seq);
+        force_pending = false;
         std::thread::sleep(Duration::from_millis(PERIOD_MS));
     }
 }
@@ -1464,6 +1470,12 @@ fn hide(f: &mut Frame, now: &Now) {
     }
 }
 
+/// The sweep the screen asks for (`want_sweep`), AUTO while a Force is pending: the AUTO timeout makes the frame
+/// without waiting for the trigger's edge.
+fn forced(sweep: Option<(bool, f64, f64)>, force: bool) -> Option<(bool, f64, f64)> {
+    sweep.map(|(auto, tdiv, holdoff)| (auto || force, tdiv, holdoff))
+}
+
 /// Whether the frame just read is one of the first `SETTLE` after a change, to drop. In AUTO every one counts; in
 /// NORMAL and SINGLE a frame that waited longer than `SETTLE_MS` for its trigger is a real event and ends the
 /// settling (`settle` 0), where before each one of a pulse every few seconds was dropped (issue #1220).
@@ -1542,6 +1554,16 @@ mod tests {
         assert_eq!(split(&bytes, 3, 1.0, false)[1], [2, 2, 2]);
         assert_eq!(split(&bytes, 9, 1.0, false)[0], [1, 1, 1]);
         assert_eq!(split(&bytes, 1, 1.0, false)[0], [1, 2, 1, 2, 1, 2]);
+    }
+
+    // Break it catches: Force doing nothing on the MHO900 (issue #1220): a pending Force must make the sweep AUTO, and
+    // only then.
+    #[test]
+    fn a_pending_force_makes_the_sweep_auto() {
+        assert_eq!(forced(Some((false, 1e-3, 0.0)), true), Some((true, 1e-3, 0.0)));
+        assert_eq!(forced(Some((false, 1e-3, 0.0)), false), Some((false, 1e-3, 0.0)));
+        assert_eq!(forced(Some((true, 1e-3, 2e-6)), false), Some((true, 1e-3, 2e-6)));
+        assert_eq!(forced(None, true), None);
     }
 
     // Break it catches: the first two triggers after a change dropped in NORMAL and SINGLE with a pulse every few
