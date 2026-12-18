@@ -1,6 +1,6 @@
 # SCPI and VXI-11
 
-How to control OOS from a computer: the ways in (raw socket, VXI-11/VISA, MCP), the rules of the command syntax, every command family with examples, waveform and screenshot transfer, errors, and what differs from the stock Rigol firmware. This page describes OOS 0.2.3.
+How to control OOS from a computer: the ways in (raw socket, VXI-11/VISA, MCP), the rules of the command syntax, every command family with examples, waveform and screenshot transfer, errors, and what differs from the stock Rigol firmware. This page describes OOS 0.3.0.
 
 > **No authentication.** Anyone who can reach the scope can control it. Keep it on a trusted bench network, never on the internet. `net.allow` (below) limits who may connect.
 
@@ -48,7 +48,7 @@ All of them end in the same SCPI interpreter, so a command behaves the same whic
 
 **Who may connect:** the key `net.allow` in `/oos/system.conf` (address prefixes such as `192.168.1.0/24`) lets SCPI, VXI-11 and HiSLIP accept only those computers; others are disconnected. Without a list the scope's firewall lets in this network only (the networks the scope is on and link-local; [[Remote Control]] has how to open it wider). Loopback always works. Details: [docs/network.md, section 6](https://github.com/dekajoule/oos/blob/main/docs/network.md#6-firewall-remote-access-and-the-mac-address).
 
-**Limits:** 8 connections at once each for the raw socket, VXI-11 and HiSLIP, at most 6 of them from one computer (VXI-11: 16 links, 12 for one computer; a HiSLIP session takes two connections, so 4 sessions, 3 from one computer); a line can be up to 4 MiB. From 0.2.4 the scope holds at most about 145 MiB of answers for all clients together: while other scripts have long answers they have not read yet, a long answer of yours waits until they have read (your client sees a slower reply, or over VXI-11 a read that finds nothing yet); a short answer such as `*IDN?` still comes at once. A message with several long answers (the waveforms of two channels in one line) that finds no room for the next one for 2 s beside the earlier ones gives up with error -363: send such queries one per message. Details: [docs/network.md, section 4](https://github.com/dekajoule/oos/blob/main/docs/network.md#4-remote-services).
+**Limits:** 8 connections at once each for the raw socket, VXI-11 and HiSLIP, at most 6 of them from one computer (VXI-11: 16 links, 12 for one computer; a HiSLIP session takes two connections, so 4 sessions, 3 from one computer); a line can be up to 4 MiB. From 0.3.0 the scope holds at most about 145 MiB of answers for all clients together: while other scripts have long answers they have not read yet, a long answer of yours waits until they have read (your client sees a slower reply, or over VXI-11 a read that finds nothing yet); a short answer such as `*IDN?` still comes at once. A message with several long answers (the waveforms of two channels in one line) that finds no room for the next one for 2 s beside the earlier ones gives up with error -363: send such queries one per message. Details: [docs/network.md, section 4](https://github.com/dekajoule/oos/blob/main/docs/network.md#4-remote-services).
 
 **Speed:** a script that keeps a connection open costs the scope no frames (from 0.1.6).
 
@@ -58,7 +58,7 @@ All of them end in the same SCPI interpreter, so a command behaves the same whic
 
 ```sh
 printf '*IDN?\n' | nc dho924s-123456.local 5555
-# OOS,DHO924S,<serial>,oos-ui 0.2.3
+# OOS,DHO924S,<serial>,oos-ui 0.3.0 build <build>
 ```
 
 **Python with pyvisa, raw socket:**
@@ -105,7 +105,7 @@ print(scope.query('*IDN?'))
 
 | Command | What it does |
 |---|---|
-| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>`: the last field names the version and the image's build (`oos-ui 0.2.5 build 20261201-100152`), so two builds of one release can be told apart. A script that reads the version takes the second word of that field. On a computer, without an image, the field is `oos-ui <version>` |
+| `*IDN?` | `OOS,<model>,<serial>,oos-ui <version> build <build>`: the last field names the version and the image's build (`oos-ui 0.3.0 build 20261201-100152`), so two builds of one release can be told apart. A script that reads the version takes the second word of that field. On a computer, without an image, the field is `oos-ui <version>` |
 | `*RST` | the default settings (as the Default key), and the waveform transfer from the start: CH1, NORMal, BYTE, the whole record |
 | `*CLS` | clears the error queue, the event register and pending `*OPC` registrations |
 | `*OPC?` / `*OPC` / `*ESR?` | see [Synchronisation](#synchronisation-opc-esr) |

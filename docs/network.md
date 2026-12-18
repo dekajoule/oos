@@ -183,7 +183,7 @@ single long answer) keeps nobody from room and waits as long as it takes: the re
 given up by their own limits. A program whose client closes its side while it waits is dropped with its room at
 once. An answer larger than a client
 may hold ends its program with -363 ([scpi.md](scpi.md#errors-and-compatibility-limits)). Every service has it from
-0.2.4 on.
+0.3.0 on.
 
 Each of these services takes at most 8 connections at once, and 6 of them from one client (an IPv4 address, an IPv6
 /64), so two places stay for the others. A HiSLIP session takes two of them, its synchronous and its asynchronous
