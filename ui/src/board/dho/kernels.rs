@@ -275,9 +275,9 @@ mod blocks {
     const DOWN: usize = 8;
     /// Most rows of a block `add_spans` prefetches.
     const FETCH_ROWS: usize = 16;
-    /// Most pixels in columns of more than `DOWN` rows, per column of the frame, for which a frame takes the blocks
-    /// (see `add_spans`).
-    const TALL_PER_COLUMN: usize = 4;
+    /// Most pixels in columns of more than `DOWN` rows, per two columns of the frame, for which a frame takes the blocks
+    /// (see `add_spans`): 1.5 a column.
+    const TALL_PER_TWO_COLUMNS: usize = 3;
 
     /// One block of `add_spans`: global columns `a..b`, the rows its spans cover (`rows.0 > rows.1`: none) and their
     /// pixels.
@@ -324,15 +324,16 @@ mod blocks {
     /// not pay), the others are added column by column as the reference does. The lines of the block `AHEAD + 1`
     /// blocks on are prefetched for writing (`prfm pstl1keep`), and so is the row `DOWN` rows on down a column of more
     /// than `TALL` rows: the core waits for several lines at once instead of one after another.
-    /// The blocks are taken only for a frame with some, but at most `TALL_PER_COLUMN` a column, pixels in columns of
-    /// more than `DOWN` rows (`tall_pixels`: the edges of a slower square, up to 10 on the screen), whose prefetch down
-    /// those columns is most of the gain on the unit. Without such a column (a sine of a few periods, a trace of short spans: columns of a few rows whose
+    /// The blocks are taken only for a frame with some, but at most 1.5 a column (`TALL_PER_TWO_COLUMNS`), pixels in
+    /// columns of more than `DOWN` rows (`tall_pixels`: the edges of a slow square, up to about six of some 245 rows
+    /// on the screen), whose prefetch down those columns is most of the gain on the unit. Without such a column (a sine of a few periods, a trace of short spans: columns of a few rows whose
     /// level moves across a block) the blocks would mostly cost (on the host 1.3-1.6 of the reference's time; on the
     /// unit a 200 kHz sine at 1 us/div, whose blocks sweep around its peaks, was drawn slower). With many (a 1.35 MHz
     /// square or a 2 MHz sine at 1 us/div: 27 edges of some 245 rows, or columns of 9-15 rows over most of the
     /// screen) the workers drew 1-6 % more waveforms a second, but the UI thread's step and render took 40-50 % longer
-    /// and more pictures came late: the many prefetches compete with it for the memory. Both kinds take the
-    /// reference's columns.
+    /// and more pictures came late: the many prefetches compete with it for the memory. Already at about 2.4 such
+    /// pixels a column (a 500-750 kHz square, a 1.2 MHz sine at 1 us/div) the workers drew 8-10 % more, but every
+    /// flicker window had more late pictures than main's. Both kinds take the reference's columns.
     /// Every pixel of a span gets `wgt` once, saturating, as in the reference: the same map for every input.
     pub(super) fn add_spans(map: &mut [u16], w: usize, lo_col: usize, spans: (&[i16], &[i16]), drawn: Drawn, wgt: u16) {
         add_lines::<LINE>(map, w, lo_col, spans, drawn, wgt)
@@ -351,7 +352,7 @@ mod blocks {
         if oos_dsp::columns::sweep_pays(rmax - rmin + 1, c1 - c0, pixels) {
             return oos_dsp::columns::add_spans(map, w, lo_col, spans, drawn, wgt);
         }
-        if !(1..=TALL_PER_COLUMN * (c1 - c0)).contains(&tall_pixels(spans, (c0, c1))) {
+        if !(1..=TALL_PER_TWO_COLUMNS * (c1 - c0) / 2).contains(&tall_pixels(spans, (c0, c1))) {
             return oos_dsp::columns::add_columns(map, w, lo_col, spans, (c0, c1), wgt);
         }
         // a block ends where a line of the map's rows begins (the first row's lines; the others' alike when `w` is a
@@ -952,9 +953,9 @@ mod tests {
         }
     }
 
-    // Which frames take the blocks: those with some, but at most four a column, pixels in columns of more than `DOWN`
+    // Which frames take the blocks: those with some, but at most 1.5 a column, pixels in columns of more than `DOWN`
     // rows (the edges of a slower square); not those with none (a sine of 2-6 periods, also two rows thicker, random
-    // spans of 1-4 rows) or many (a square with an edge every 37 columns or 21 edges, a sine of 16 periods).
+    // spans of 1-4 rows) or many (a square with an edge every 37 columns or 8 edges, a sine of 10 periods).
     #[test]
     fn add_spans_takes_the_blocks_only_for_a_few_tall_columns() {
         let (w, h) = (1024usize, 456usize);
@@ -966,11 +967,12 @@ mod tests {
         };
         for (name, spans, want) in [
             ("a square with 2 edges", square(2), true),
-            ("a square with 8 edges", square(8), true),
-            ("a square with 18 edges", square(18), true),
+            ("a square with 4 edges", square(4), true),
+            ("a square with 7 edges", square(7), true),
+            ("a square with 8 edges", square(8), false),
             ("a square with 21 edges", square(21), false),
             ("37-column square", frame_spans(w, (0, w), h, 1, 5), false),
-            ("sine, 10 periods", sine_spans(w, h, 10.0, 150.0), true),
+            ("sine, 10 periods", sine_spans(w, h, 10.0, 150.0), false),
             ("sine, 16 periods", sine_spans(w, h, 16.0, 150.0), false),
             ("thick sine, 20 periods", thick(sine_spans(w, h, 20.0, 94.0)), false),
             ("sine, 2 periods", sine_spans(w, h, 2.0, 150.0), false),
@@ -981,7 +983,7 @@ mod tests {
             ("short random spans", frame_spans(w, (0, w), h, 7, 5), false),
         ] {
             let n = super::blocks::tall_pixels((&spans.0, &spans.1), (0, w));
-            assert_eq!((1..=4 * w).contains(&n), want, "{name}: {n} pixels in tall columns");
+            assert_eq!((1..=3 * w / 2).contains(&n), want, "{name}: {n} pixels in tall columns");
         }
         // empty columns, both kinds, have none; a column of 9 rows is tall, one of 8 not
         let (lo, hi) = (vec![i16::MAX, 5, 0, 0], vec![i16::MIN, 3, 7, 8]);
@@ -1006,11 +1008,10 @@ mod tests {
 
     // Timing guard (tools/perf-guard.sh): the board's `add_spans` against the reference on 4-channel frames at 1 us/div
     // (1024 x 456), on an M1 host. The view's square (two edges) with three flat channels of 2-3 rows: 0.66-0.70, guard
-    // 0.9. A square of 8 edges (blocks taken): 0.98-1.01, guard 1.25. Frames that take the reference's columns after
-    // one pass over the columns, without a tall column (sines of 2-6 periods, random spans of 1-4 rows) or with many
-    // (squares with an edge every 37 columns): 0.81-1.03, guard 1.1. Sines of 10-10.3 periods 150 rows high lie near
-    // the limit of tall pixels, some take the blocks: 1.18, guard 1.6 (the blocks alone took 1.4 of the reference's time
-    // there). The gain it is for is the unit's memory.
+    // 0.9. A square of 6 edges (blocks taken): 0.95, guard 1.25. Frames that take the reference's columns after one
+    // pass over the columns, without a tall column (sines of 2-6 periods, random spans of 1-4 rows) or with many
+    // (squares with an edge every 37 columns, sines of 10 periods 150 rows high): 0.88-1.01, guard 1.1. The gain it is
+    // for is the unit's memory.
     #[test]
     #[ignore]
     fn perf_guard_add_spans() {
@@ -1023,7 +1024,7 @@ mod tests {
             (lo[c], hi[c]) = ((l.min(m) - (x % 2) as usize) as i16, (l.max(m) + ((x >> 3) % 2) as usize) as i16);
         }
         let flat = || (1..4).map(|k| frame_spans(w, (0, w), h, 0, 11 + k));
-        // a square of 8 edges, 200 rows each, a trace of 2-3 rows
+        // a square of `n` edges, 200 rows each, a trace of 2-3 rows
         let edges = |n: usize| -> (Vec<i16>, Vec<i16>) {
             let level = |c: usize| if (c * (n + 1) / w).is_multiple_of(2) { 100i16 } else { 300 };
             (0..w)
@@ -1038,13 +1039,13 @@ mod tests {
         type Frame = (Vec<i16>, Vec<i16>);
         let cases: [(&str, Vec<Frame>, f64); 9] = [
             ("the view's square", std::iter::once((lo, hi)).chain(flat()).collect(), 0.9),
-            ("square, 8 edges", std::iter::once(edges(8)).chain(flat()).collect(), 1.25),
+            ("square, 6 edges", std::iter::once(edges(6)).chain(flat()).collect(), 1.25),
             ("37-column square", std::iter::once(frame_spans(w, (0, w), h, 1, 11)).chain(flat()).collect(), 1.1),
             ("4 x 37-column square", four(&|k| frame_spans(w, (0, w), h, 1, 11 + k)), 1.1),
             ("4 x sine, 2 periods", four(&|k| sine_spans(w, h, 2.0 + k as f32 * 0.1, 150.0)), 1.1),
             ("4 x sine, 4 periods", four(&|k| sine_spans(w, h, 4.0 + k as f32 * 0.1, 150.0)), 1.1),
             ("4 x sine, 6 periods", four(&|k| sine_spans(w, h, 6.0 + k as f32 * 0.1, 100.0)), 1.1),
-            ("4 x sine, 10 periods", four(&|k| sine_spans(w, h, 10.0 + k as f32 * 0.1, 150.0)), 1.6),
+            ("4 x sine, 10 periods", four(&|k| sine_spans(w, h, 10.0 + k as f32 * 0.1, 150.0)), 1.1),
             ("4 x short random spans", four(&|k| frame_spans(w, (0, w), h, 7, 11 + k)), 1.1),
         ];
         for (name, frames, limit) in cases {
