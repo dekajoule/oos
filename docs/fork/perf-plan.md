@@ -318,7 +318,7 @@ compress.md "Where it gains"); that rule's own unit run is pending.
   `the_points_are_the_one_channel_loops_bit_for_bit`, `draw_record_draws_the_picture_of_the_record`). Host (M1,
   release, the fast path's record of a frame): 4 channels 1 us/div High res (0.87 samples a point) `to_record`
   20.2 -> 13.1 us and the frame drawn 49.6 -> 40.1 us; 4 channels 10 us/div 140 -> 63 us and 189 -> 98 us; 1 channel
-  1 us/div 21.5 -> 14.4 us; 1 channel 10 us/div 61 -> 27 us (`perf_guard_record_points`).
+  1 us/div 21.5 -> 14.4 us; 1 channel 10 us/div 61 -> 27 us (a scratch bench of the record route; the ignored `perf_guard_record_points` keeps only the ratios, the channels together 0.59 and 0.42 of the one-channel loops).
 - 1, batch pipeline (`drawpipe.rs`), the only draw path of the hardware since 2026-11-18 (ADR 0059; the default since
   2026-11-16, ADR 0029). Until then `acq.pipeline` in system.conf, `OOS_PIPELINE`, Acquire > Draw path and
   `:SYSTem:PIPeline` chose between it and the frames path (every frame through the UI queue, the workers off), which the
