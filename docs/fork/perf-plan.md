@@ -183,13 +183,23 @@ spans: one read-modify-write per pixel, each a row (1940 bytes) from the last.
   one frame to the next. Since then the adds are the kernel `add_spans` (reference `oos_dsp::columns::add_spans`,
   the code above; the DHO's version in `ui/src/board/dho/kernels.rs`): where the sweep over all the frame's rows does
   not pay, the columns go in blocks of one cache line of a row, a block swept over its own rows where that pays
-  (a square's flat stretches) and added column by column elsewhere, with the lines of the block four on and the row
-  eight on down a tall column prefetched for writing (`prfm pstl1keep`). Same maps (held to the reference bit for
-  bit); adds per frame on the unit 220 -> 107 us at 4 channels, 186 -> about 80 us at 2 channels (the variants
-  interleaved every 2 s in one run). Worker CPU per frame 628-637 -> 582-595 us at 4 channels, 557-559 -> 511-525 us
-  at 2 channels; waveforms a second (two A-B-B-A runs, `acq.compress`, `acq.prearm`, `perf.place` on): 4 channels
-  1 us/div +4.4 % and +8.9 %, Peak +7.1 % and +7.2 %, with measurements +7.7 %, 2 channels +4.7 % and +3.5 %; the
-  sparse 4 channels 200 ns/div (untouched) +0.5 %.
+  (a square's flat stretches) and added column by column elsewhere, with the lines of the block five on and the row
+  eight on down a column of more than four rows prefetched for writing (`prfm pstl1keep`). Same maps (held to the
+  reference bit for bit). Adds per frame on the unit 220 -> 107 us at 4 channels, 186 -> about 80 us at 2 channels
+  (the variants interleaved every 2 s in one run); worker CPU per frame 628-637 -> 582-595 us at 4 channels.
+  Only a frame with some, but at most four a column, pixels in columns of more than eight rows takes the blocks (the
+  edges of a slower square: up to about ten on the screen); the others take the reference's columns. Without such a
+  column (a sine of a few periods, short spans) the blocks issued no prefetch down a column and only cost: 1.3-1.6
+  of the reference's time on the host, and on the unit a 200 kHz sine at 1 us/div was drawn 3 % slower with them
+  (one A-B pair). With many (a 1.35 MHz square or a 2 MHz sine at 1 us/div) the workers drew 1-6 % more waveforms
+  a second, but the UI thread's step and render took 40-50 % longer and late pictures rose from 0-1.5 % to
+  1.5-5.4 % per flicker window (A-B-B-A): the many prefetches compete with it for the memory.
+  Waveforms a second with the final rule (one A-B-B-A on one boot against main, `acq.compress`, `acq.prearm`,
+  `perf.place` on, the unit's generator on CH1): with a 100 kHz square 4 channels 1 us/div +9.0 %, Peak +6.8 %,
+  with measurements +6.8 %, 2 us/div +6.8 %, 5 us/div +3.9 %, 2 channels +4.5 %, 2 channels Peak +5.4 %; a 1 MHz sine
+  (blocks taken) +8.9 %; the views that take the reference's columns 0 to +1.9 % (1.35 MHz square,
+  sines of 200 kHz, 500 kHz and 2 MHz, noise); the sparse 4 channels 200 ns/div (untouched) 0.97, where main itself
+  moved 2.8 % between its two blocks. Late pictures and flips per flicker window as on main.
 
 Host results: deposit per channel 0.37-0.98 of the old (sine 0.49, noise 0.37, square 0.87, clipped full-height
 0.98; `perf_guard_deposit_spans`, guard <= 1.25). Worker frame decode + draw at 10 us/div: 1 ch 114 -> 72 us, 2 ch
