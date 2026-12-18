@@ -1,3 +1,4 @@
 Fixed:
 
-- With the logic analyser on, choosing a channel or digital line in the trigger source menu clears the reference.
+- With the logic analyser on, stepping the trigger source in its menu to a channel or a digital line clears the
+  reference.
