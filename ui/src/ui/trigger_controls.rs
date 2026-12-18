@@ -77,6 +77,25 @@ impl Ui {
         true
     }
 
+    /// Make LA line `line` the trigger source, the current channel staying behind it as the fallback. The line is
+    /// offered for the LA and trigger type in effect (`trig_la_ok`); leaving a session restores the live ones, so
+    /// those two go along with the choice.
+    pub(super) fn set_trigger_line(&mut self, line: u8) -> bool {
+        let kind = self.m.trig_type;
+        if line >= 16 || !self.m.trig_la_ok() || !self.set_trigger_source(WaveId::Ch(self.m.trig_src), false) {
+            return false;
+        }
+        if self.m.trig_type != kind {
+            self.set_trig_type(kind);
+        }
+        if !self.m.la.on {
+            self.m.la.on = true;
+            self.relayout();
+        }
+        self.m.trig_la = Some(line);
+        true
+    }
+
     /// Enable a physical input without discarding imported overlays or their settings. From a reference, Take over or
     /// SIM session the live set-up comes back first, as with Live (`leave_session`), then the input acquires.
     pub(super) fn activate_live_channel(&mut self, channel: usize) {
@@ -362,6 +381,37 @@ mod acquisition_source_tests {
         assert_eq!(ui.m.trig_line(), Some(0));
         assert_eq!(ui.value(Item::TrigSrc), "D0");
         assert!(!ui.record_mode());
+    }
+
+    #[test]
+    fn a_line_stepped_to_from_a_reference_view_takes_the_la_and_its_trigger_type_along() {
+        for kind in [TrigType::Edge, TrigType::Pulse] {
+            let mut ui = fixture(false);
+            ui.m.trig_type = TrigType::Video;
+            assert!(ui.set_trigger_source(WaveId::Ref(0), false));
+            ui.trigger_type_set(kind);
+            ui.la_key();
+            assert_eq!(ui.value(Item::TrigSrc), "R1");
+
+            ui.adjust(Item::TrigSrc, n_ch() as i32);
+
+            assert!(ui.m.la.on && !ui.record_mode());
+            assert_eq!((ui.m.trig_type, ui.m.trig_ref, ui.m.trig_line()), (kind, None, Some(0)));
+            assert_eq!(ui.value(Item::TrigSrc), "D0");
+        }
+    }
+
+    #[test]
+    fn a_channel_stepped_to_from_a_reference_view_brings_the_live_la_state_back() {
+        let mut ui = fixture(false);
+        assert!(ui.set_trigger_source(WaveId::Ref(0), false));
+        ui.la_key();
+
+        ui.adjust(Item::TrigSrc, 1);
+
+        // as with Live: what was switched on inside the view ends with it
+        assert!(!ui.m.la.on && !ui.record_mode());
+        assert_eq!(ui.value(Item::TrigSrc), "CH2");
     }
 
     #[test]

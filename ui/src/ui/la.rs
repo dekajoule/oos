@@ -234,12 +234,12 @@ impl Ui {
                 let n = n_ch();
                 let i = self.m.trig_line().map_or(self.m.trig_src, |l| n + l as usize) as i32;
                 let k = (i + d).rem_euclid((n + 16) as i32) as usize;
-                // A digital line keeps the fallback analog channel, but leaves a reference just as a channel does.
-                let channel = if k < n { k } else { self.m.trig_src };
-                if self.set_trigger_source(WaveId::Ch(channel), false) {
-                    if k >= n {
-                        self.m.trig_la = Some((k - n) as u8);
-                    }
+                let accepted = if k < n {
+                    self.set_trigger_source(WaveId::Ch(k), false)
+                } else {
+                    self.set_trigger_line((k - n) as u8)
+                };
+                if accepted {
                     self.settings_changed();
                 }
                 return true;
