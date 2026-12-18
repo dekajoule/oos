@@ -188,6 +188,47 @@ mod tests {
         assert_eq!(Ui::results_pitch(73), 42, "statistics stay available for large selections");
     }
 
+    /// A floating measurement card starts under the top bar at the right edge, and a dragged card or eye pane stops at
+    /// the edges of the screen and at the top of the bottom bar that is selected, on the panel and on monitors.
+    #[test]
+    fn floating_cards_start_and_stop_at_the_bars_of_the_screen() {
+        let screens = [(1024, 600), (1280, 720), (1366, 768), (1920, 1080), (2560, 1440)];
+        for (scr, compact) in screens.into_iter().flat_map(|(w, h)| [false, true].map(|c| (Screen { w, h }, c))) {
+            let what = format!("{}x{} compact {compact}", scr.w, scr.h);
+            let mut ui = mixed();
+            (ui.scr, ui.m.bar_compact) = (scr, compact);
+            ui.relayout();
+            let bar = ui.frame().bottom.y;
+            assert_eq!(bar, scr.h - if compact { BOTTOM_H } else { METRICS.bottom_h }, "{what}");
+            ui.workspace_action(Action::MeasureFloat);
+            assert_eq!(ui.workspace.measure_float, Some((scr.w - RESULTS_W - 28, TOP.h + 32)), "{what}");
+            ui.m.view = AView::Eye;
+            ui.workspace.eye_float = Some(Rect::new(360, 100, 620, 360));
+            ui.relayout();
+            for panel in [Panel::Measurements, Panel::Eye] {
+                for far in [5000, -5000] {
+                    if panel == Panel::Measurements {
+                        ui.workspace_action(Action::MeasureFloat);
+                    }
+                    let r = if panel == Panel::Eye { ui.eye_pane_rect() } else { ui.results_rects().unwrap().0 };
+                    let (x, y) = (r.x + 20, r.y + 12);
+                    ui.workspace.popup = None;
+                    assert!(ui.workspace_touch(Phase::Down, x, y), "{what}");
+                    let r = ui.workspace.gesture.unwrap().origin;
+                    ui.workspace_touch(Phase::Move, x + far, y + far);
+                    // where the drag holds it (letting go at an edge docks the measurement card)
+                    let (x, y, w, h) = match panel {
+                        Panel::Eye => ui.workspace.eye_float.map(|e| (e.x, e.y, e.w, e.h)).unwrap(),
+                        _ => ui.workspace.measure_float.map(|(x, y)| (x, y, r.w, r.h)).unwrap(),
+                    };
+                    ui.workspace_touch(Phase::Up, x + far, y + far);
+                    let want = if far > 0 { (scr.w - w, bar - h) } else { (0, TOP.h) };
+                    assert_eq!((x, y), want, "{what}: {} dragged by {far}", panel == Panel::Eye);
+                }
+            }
+        }
+    }
+
     /// #1227: the bottom bar, the docked or floating measurement card, zoom and full screen follow the screen they are
     /// laid out for (Display > HDMI = Layout at the monitor's size), not the panel's 1024 x 600.
     #[test]
@@ -1278,7 +1319,7 @@ impl Ui {
                 self.relayout();
             }
             Action::MeasureFloat => {
-                self.workspace.measure_float = Some((self.scr.w - RESULTS_W - 28, TOP.h + 32));
+                self.workspace.measure_float = Some((self.scr.w - RESULTS_W - 28, self.frame().top.bottom() + 32));
                 self.workspace.measure_docked = false;
                 self.results.on = true;
                 self.results.folded = false;
@@ -1439,10 +1480,11 @@ impl Ui {
                     return gesture.panel != Panel::Plot;
                 }
                 let r = gesture.origin;
-                // above the compact bar of this screen, with either bar (as on the panel)
-                let (w, bottom) = (self.scr.w, self.scr.h - BOTTOM_H);
+                // between the top bar and the bottom bar of this screen, the cards or the compact one
+                let f = self.frame();
+                let (w, top_h, bottom) = (self.scr.w, f.top.bottom(), f.bottom.y);
                 let left = (r.x + x - gesture.x).clamp(0, w - r.w.min(w));
-                let top = (r.y + y - gesture.y).clamp(TOP.h, (bottom - r.h.min(bottom - TOP.h)).max(TOP.h));
+                let top = (r.y + y - gesture.y).clamp(top_h, (bottom - r.h.min(bottom - top_h)).max(top_h));
                 match gesture.panel {
                     Panel::Eye => {
                         self.workspace.eye_float =
