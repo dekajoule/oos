@@ -111,6 +111,10 @@ const AFE_EVERY_WORD: &str = "/oos/mho-afe-every-word";
 /// first two after the set-up came with spikes on an MHO98, issue #491), and the pause between frames.
 const DONE_MS: u64 = 1000;
 const SETTLE: u32 = 2;
+/// A frame that came later than this after a change, in NORMAL or SINGLE, waited for its trigger: the board had
+/// settled by then and the frame is a real event (a pulse every few seconds lost its first two after every change,
+/// issue #1220).
+const SETTLE_MS: u64 = 250;
 const PERIOD_MS: u64 = 20;
 /// The logic analyser's enable bit in 0x4008 and its deskew.
 const LA_ON: u32 = 1 << 26;
@@ -612,6 +616,7 @@ fn run(out: &HwShared) {
     ));
     let mut buf = DmaBuf::new();
     let (mut seq, mut settle) = (0u64, SETTLE);
+    let mut changed = Instant::now();
     // the status words of the last acquisitions, how often each, in the screen's log every 50 frames
     let mut statuses: BTreeMap<u32, u32> = BTreeMap::new();
     // the TPU's shadows (the MHO900's stock 0x201c is the DHO's) and the trigger last set, with the scale it was for
@@ -689,7 +694,7 @@ fn run(out: &HwShared) {
                             now = Now::of(&w.chans, &p, k);
                             ring = roll.then(|| roll::Ring::new(w.tdiv, now.dt));
                             status(set_text(&p, k) + if roll { ", roll" } else { "" });
-                            (settle, show) = (SETTLE, true);
+                            (settle, show, changed) = (SETTLE, true, Instant::now());
                         }
                         Err(e) => status(format!("MHO900: {}", e)),
                     }
@@ -698,7 +703,7 @@ fn run(out: &HwShared) {
             }
             if let Some(words) = now.position(w.delay, ring.is_some()) {
                 set_position(&mut bar, sh.s1000, words, w.delay);
-                settle = SETTLE;
+                (settle, changed) = (SETTLE, Instant::now());
             }
             if let Some(c) = now.trigger_on(w.trig.ch) {
                 if trig_set != Some((w.trig, c)) {
@@ -753,8 +758,7 @@ fn run(out: &HwShared) {
             }
         };
         seq += 1;
-        if settle > 0 {
-            settle -= 1;
+        if drops_settling(&mut settle, sweep_set.is_none_or(|s| s.0), done.duration_since(changed)) {
             continue;
         }
         if let Some(sr) = search.as_mut() {
@@ -1460,6 +1464,21 @@ fn hide(f: &mut Frame, now: &Now) {
     }
 }
 
+/// Whether the frame just read is one of the first `SETTLE` after a change, to drop. In AUTO every one counts; in
+/// NORMAL and SINGLE a frame that waited longer than `SETTLE_MS` for its trigger is a real event and ends the
+/// settling (`settle` 0), where before each one of a pulse every few seconds was dropped (issue #1220).
+fn drops_settling(settle: &mut u32, auto: bool, since_change: Duration) -> bool {
+    if *settle == 0 {
+        return false;
+    }
+    *settle -= 1;
+    if auto || since_change < Duration::from_millis(SETTLE_MS) {
+        return true;
+    }
+    *settle = 0;
+    false
+}
+
 fn frame(words: &[Vec<u16>; 4], now: &Now) -> Frame {
     let mut f = Frame { dt: now.dt, envelope: now.peak, ..Frame::default() };
     for c in &now.shown {
@@ -1523,6 +1542,25 @@ mod tests {
         assert_eq!(split(&bytes, 3, 1.0, false)[1], [2, 2, 2]);
         assert_eq!(split(&bytes, 9, 1.0, false)[0], [1, 1, 1]);
         assert_eq!(split(&bytes, 1, 1.0, false)[0], [1, 2, 1, 2, 1, 2]);
+    }
+
+    // Break it catches: the first two triggers after a change dropped in NORMAL and SINGLE with a pulse every few
+    // seconds (issue #1220), or the quick frames of AUTO after a change no longer dropped.
+    #[test]
+    fn a_frame_that_waited_for_its_trigger_after_a_change_is_kept() {
+        let ms = Duration::from_millis;
+        // AUTO: the two frames after a change are dropped, however late
+        let mut n = SETTLE;
+        assert!(drops_settling(&mut n, true, ms(5)) && drops_settling(&mut n, true, ms(900)));
+        assert!(!drops_settling(&mut n, true, ms(10)));
+        // NORMAL, a pulse every few seconds: the first frame came a second after the change
+        let mut n = SETTLE;
+        assert!(!drops_settling(&mut n, false, ms(1000)));
+        assert!(!drops_settling(&mut n, false, ms(1100)) && n == 0, "the settling ended with it");
+        // NORMAL with a signal that triggers at once: the two quick frames are dropped as before
+        let mut n = SETTLE;
+        assert!(drops_settling(&mut n, false, ms(3)) && drops_settling(&mut n, false, ms(8)));
+        assert!(!drops_settling(&mut n, false, ms(12)));
     }
 
     // Break it catches: the trigger's point dropped by the thinning, the trigger's index off by the points before it.
