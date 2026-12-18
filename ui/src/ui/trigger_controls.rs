@@ -414,6 +414,70 @@ mod acquisition_source_tests {
         assert_eq!(ui.value(Item::TrigSrc), "CH2");
     }
 
+    /// The LA picks of #1223, those the model has (CH3 and CH4 only with four channels).
+    fn la_picks() -> Vec<&'static str> {
+        ["CH1", "CH3", "CH4", "D0", "D4", "D5", "D15"]
+            .into_iter()
+            .filter(|w| w.strip_prefix("CH").and_then(|c| c.parse::<usize>().ok()).is_none_or(|c| c <= n_ch()))
+            .collect()
+    }
+
+    /// The trigger source `want` names: a channel without a line, or a line.
+    fn assert_la_source(ui: &Ui, want: &str) {
+        assert_eq!(ui.value(Item::TrigSrc), want);
+        assert_eq!(ui.m.trig_ref, None, "{want}");
+        assert!(!ui.record_mode(), "{want}");
+        match want.strip_prefix('D') {
+            Some(line) => assert_eq!(ui.m.trig_line(), line.parse().ok(), "{want}"),
+            None => {
+                assert_eq!(ui.m.trig_line(), None, "{want}");
+                assert_eq!(ui.m.trigger_wave(), WaveId::Ch(want[2..].parse::<usize>().unwrap() - 1), "{want}");
+            }
+        }
+    }
+
+    #[test]
+    fn picking_a_trigger_source_with_la_from_a_reference_goes_to_that_source() {
+        for want in la_picks() {
+            let mut ui = fixture(false);
+            ui.m.la.on = true;
+            assert!(ui.set_trigger_source(WaveId::Ref(0), false));
+            assert_eq!(ui.value(Item::TrigSrc), "R1");
+
+            ui.select_option(Item::TrigSrc, want);
+
+            assert!(ui.m.la.on, "{want}");
+            assert_la_source(&ui, want);
+        }
+    }
+
+    #[test]
+    fn picking_a_trigger_source_with_la_from_live_goes_to_that_source() {
+        let mut ui = fixture(false);
+        ui.m.la.on = true;
+        for want in la_picks().into_iter().chain(la_picks().into_iter().rev()) {
+            ui.select_option(Item::TrigSrc, want);
+            assert_la_source(&ui, want);
+        }
+    }
+
+    #[test]
+    fn picking_a_trigger_source_without_the_la_list_steps_as_before() {
+        let mut ui = fixture(false);
+        assert!(ui.set_trigger_source(WaveId::Ref(0), false));
+        assert!(!ui.la_pick(Item::TrigSrc, "CH1"));
+        ui.select_option(Item::TrigSrc, "CH1");
+        assert_eq!((ui.value(Item::TrigSrc), ui.m.trig_ref), ("CH1".to_string(), None));
+        ui.select_option(Item::TrigSrc, "R2");
+        assert_eq!(ui.value(Item::TrigSrc), "R2");
+        // a trigger type without lines keeps the channel list with the LA on
+        ui.m.la.on = true;
+        ui.m.trig_type = TrigType::Runt;
+        assert!(!ui.la_pick(Item::TrigSrc, "CH1"));
+        ui.select_option(Item::TrigSrc, "CH1");
+        assert_eq!((ui.value(Item::TrigSrc), ui.m.trig_ref), ("CH1".to_string(), None));
+    }
+
     #[test]
     fn same_context_ref_change_arms_fresh_condition_without_reusing_old_hits_or_force() {
         let mut ui = fixture(true);
