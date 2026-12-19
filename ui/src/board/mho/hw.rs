@@ -734,11 +734,13 @@ fn run(out: &HwShared) {
         sh.s4008 = snapshot::mode_word(sh.s4008, now.mask);
         let win = now.window(&s);
         let pass = snapshot::passthrough_keeping(keep_1154);
-        let r = snapshot::acquire_variant(
+        // a Force pressed while the board waits for its trigger ends the wait at once: the loop starts again with
+        // the sweep AUTO (`forced`)
+        let r = snapshot::acquire_variant_until(
             &mut bar,
             &mut sh,
             &win,
-            now.done_ms(),
+            (now.done_ms(), &|| !force_pending && lock(out).force),
             &mut |ms| std::thread::sleep(Duration::from_millis(ms)),
             &pass,
             variant,
@@ -746,6 +748,7 @@ fn run(out: &HwShared) {
         let done = Instant::now();
         let a = match r {
             Ok(a) => a,
+            Err(_) if !force_pending && lock(out).force => continue,
             Err(a) => {
                 status(format!("MHO900: no acquisition within {} ms (status {:#x})", a.ms, a.status));
                 continue;

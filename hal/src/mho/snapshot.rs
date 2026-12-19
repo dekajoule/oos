@@ -414,6 +414,22 @@ pub fn acquire_variant<B: Bus>(
     pass: &[crate::dho::Write],
     v: ArmVariant,
 ) -> Result<Armed, Armed> {
+    acquire_variant_until(bus, sh, win, (done_ms, &|| false), sleep, pass, v)
+}
+
+/// `acquire_variant` whose wait (`done_ms`, `abort`) ends as soon as `abort` says so (polled with the arm's completion,
+/// every 2 ms):
+/// `Err` as for a wait that ran out, nothing requested. For a caller that has something to do before the trigger
+/// comes (a Force on the MHO900, issue #1220).
+pub fn acquire_variant_until<B: Bus>(
+    bus: &mut B,
+    sh: &mut Shadows,
+    win: &Window,
+    (done_ms, abort): (u64, &dyn Fn() -> bool),
+    sleep: &mut dyn FnMut(u64),
+    pass: &[crate::dho::Write],
+    v: ArmVariant,
+) -> Result<Armed, Armed> {
     let last = bus.rd(0x4034);
     bus.apply(&scu::clear_status(last));
     let arm = scu::arm(win.fsm, sh, 0, 1);
@@ -429,7 +445,7 @@ pub fn acquire_variant<B: Bus>(
     bus.apply(run);
     let mut ms = 0;
     let mut v = bus.rd(0x4080);
-    while v & scu::PLAYINFO_DONE == 0 && ms < done_ms {
+    while v & scu::PLAYINFO_DONE == 0 && ms < done_ms && !abort() {
         sleep(2);
         ms += 2;
         v = bus.rd(0x4080);
@@ -677,6 +693,32 @@ mod tests {
         let pos = |o: u32| soon.writes.iter().position(|w| w.0 == o).unwrap();
         assert!(pos(0x1170) < pos(0x1100), "the pass-through comes before the read-out window");
         assert_eq!(soon.writes.last(), Some(&(0x4004, 5)), "the read-out ends with the play-last bit and the FSM run");
+    }
+
+    // Break it catches: a wait for the trigger that cannot be given up (a Force pressed during it came only when it ran
+    // out), or one given up with a read-out requested.
+    #[test]
+    fn a_wait_can_be_given_up_without_a_read_out() {
+        let s = Snapshot::parse(TEXT).unwrap();
+        let win = s.window(4000);
+        let (mut slept, polls) = (0, std::cell::Cell::new(0));
+        let mut never = Fake { writes: Vec::new(), reads_4080: 0, done_after: u32::MAX };
+        let abort = || {
+            polls.set(polls.get() + 1);
+            polls.get() > 5
+        };
+        let r = acquire_variant_until(
+            &mut never,
+            &mut s.shadows(),
+            &win,
+            (1000, &abort),
+            &mut |ms| slept += ms,
+            &scu::passthrough(),
+            ArmVariant::default(),
+        );
+        assert_eq!(r.map_err(|a| a.ms), Err(10), "given up after five polls, not at the limit");
+        assert_eq!(slept, 10);
+        assert!(!never.writes.iter().any(|w| w.0 == 0x1100), "no read-out window for a wait given up");
     }
 
     // Break it catches: the set-up of another channel replayed on the snapshot's, a select line of the PMIC or the
