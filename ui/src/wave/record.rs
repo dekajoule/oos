@@ -106,6 +106,12 @@ pub fn trigger_point_in(
     let span = (crate::trig::span(m) / f.dt).ceil().max(0.0) as usize;
     let (lo, hi) = if m.trig_type == TrigType::Video {
         (0, len)
+    } else if m.trig_type == TrigType::Bus {
+        // the hardware point is the end of the frame's field where the board's trigger is the protocol's (the frame
+        // lies before it), the first edge of the frame where it is an edge trigger on the line (the MHO900, issue
+        // #1220: an I2C address ended milliseconds after it, more than a tenth of the screen): the rest of the frame
+        // is searched, as for Video
+        (f.pre.saturating_sub(near + span), len)
     } else {
         (f.pre.saturating_sub(near + span), (f.pre + near).min(len))
     };
@@ -546,6 +552,29 @@ mod tests {
             crate::trig::decode(&m, std::array::from_fn(|c| if c == 0 { &means[..] } else { &[][..] }), dt).unwrap();
         let want = crate::trig::points(&m, &p);
         assert!(want.iter().any(|w| (w - t).abs() < 1.0), "at the field: {t} of {want:?}");
+    }
+
+    // Break it catches (issue #1220): an I2C address trigger that finds the address only up to a tenth of a screen after
+    // the hardware point, so with the board's trigger on the first edge of the frame (the MHO900) an address ending
+    // milliseconds later was never found at a fast time base: no trigger, nothing shown. Found, the record stays at the
+    // hardware point where the address would move the screen out of the frame.
+    #[test]
+    fn an_i2c_address_trigger_finds_the_address_after_the_first_edge() {
+        use oos_dsp::sim::{i2c_logic, sample, I2cXfer};
+        let xfers = [I2cXfer { addr: 0x50, read: false, data: vec![0x02], repeated: false, stop: true }];
+        // a slow bus (2.38 kHz) and a fast time base: the address ends 3.8 ms after the start condition, more than a
+        // tenth of the 24 ms screen (2.4 ms) after it
+        let (sda, scl) = i2c_logic(&xfers, 2380.0, 0.0, 3.3);
+        let (dt, n, lead) = (1e-7, 250_000usize, 0.011);
+        let (a, b) = (sample(|t| sda.v(t - lead), 0.0, dt, n), sample(|t| scl.v(t - lead), 0.0, dt, n));
+        let mut m = Model { trig_type: TrigType::Bus, trig_bus: BusWhat::Id, trig_bus_val: 0x50, ..Default::default() };
+        (m.dec_proto, m.dec_src, m.dec_src2, m.dec_thr) = (crate::model::Proto::I2C, 0, 1, 1.65);
+        let first_edge = a.iter().position(|&v| v < 1.0).expect("the start condition");
+        let f =
+            Frame { dt, pre: first_edge, ch: [a, b, Vec::new(), Vec::new()], acq: (1.0 / dt, n), ..Frame::default() };
+        let window = 24e-3;
+        let t = trigger_point(&f, &m, 3600, window, -window / 2.0);
+        assert_eq!(t, Some(first_edge as f64), "the address is found, the record stays at the hardware point");
     }
 
     // Break it catches: the raw screen window of a deep record (`deepmeas::deep_raw_frame`, millions of samples)

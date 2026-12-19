@@ -51,6 +51,18 @@ From the probe (reported by one unit, not checked on hardware by us):
 | calibration | other files (`cal_ac_chan*`, `cal_hfflat_chan*`, `cal_lfflat_chan*`, `cal_offset_chan*`, `cal_afe_bandwidth` ...) | `hal/src/dho/calfile.rs` |
 | WLAN stick shipped | RTL8821CU (`0bda:c820`) | RTL8188EU |
 
+## Triggers on the MHO900
+
+The board is armed with an **edge trigger** on the trigger's channel (the level and slope of the screen) whatever trigger
+type the screen shows; the words the stock firmware writes for the other trigger types (slope, pulse, runt and so on)
+are not recorded yet, so only the edge trigger does what its menu says (verified on the unit, issue #1220). The **bus
+triggers** are the screen's own: the board fires on an edge of the trigger's channel and the screen decodes the record,
+keeping the one that holds the field matched (I2C address, UART byte, frame). **Verified on the unit** (an MHO934, UART
+and I2C, mho-dev-108 and earlier): Frame match, and ID/Addr when the record holds the address; since the board fires on
+the first edge of a frame, leave room after the trigger point for the field (a time base or depth whose record reaches
+past the address) and, at slow bus speeds, before it. The **Force** key makes the sweep AUTO until the next frame (the
+board's timeout makes it), as the board's own force pulse is not known: **verified on the unit** (mho-dev-108).
+
 ## What the build does
 
 - **Kernel**: the same kernel as the DHO, with the device tree `kernel/dts/rk3399-rigol-mho900.dts`. It takes the DHO
