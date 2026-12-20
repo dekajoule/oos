@@ -361,6 +361,104 @@ fn auto_timeout_frames_stay_and_normal_and_single_keep_their_rule() {
     }
 }
 
+// Break it catches: the Auto rule of a frame the hardware fired on taken from the samples with AC, LF-reject or
+// HF-reject trigger coupling, whose comparators decide on a filtered signal that the samples do not hold (trigger.md
+// 2.5): the noisy frames fired on the fall, as frames of the timeout to these couplings, left out although their fall
+// lies beyond the trigger point's column. DC leaves them out (the test above).
+#[test]
+fn a_filtered_auto_trigger_keeps_the_timeout_rule() {
+    let dc = auto_sweep_model();
+    let col = (dc.time_per_div() as f64 * HDIV as f64 / 970.0 / (1.0 / 312.5e6)).floor() as usize;
+    for coup in [TrigCoup::Ac, TrigCoup::LfReject, TrigCoup::HfReject] {
+        let m = Model { trig_coup: coup, ..dc.clone() };
+        let mut far = 0;
+        for seed in 0..12 {
+            let (f, after) = noisy_sine_fired_on_the_fall(seed, 4);
+            assert_eq!(
+                (crate::wave::fired_point(&dc, &f), crate::wave::fired_point(&m, &f)),
+                (Some(f.pre), None),
+                "{coup:?}"
+            );
+            if after <= col + 16 + oos_dsp::edges::near::NEAR_PAD {
+                continue;
+            }
+            far += 1;
+            let src = &f.ch[0];
+            let t = refine_edge(&m, &f, col, |e| oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true));
+            assert!(!t.wrong, "{coup:?} seed {seed}: left out, {after} samples after the fall");
+            let mut ph = Phosphor::new(970, 448);
+            draw_frame(&mut ph, &m, &f, None);
+            assert!(ph.map[0].iter().any(|&x| x > 0), "{coup:?} seed {seed}: not drawn");
+        }
+        assert!(far * 2 > 12, "{coup:?}: {far} of 12 frames beyond the trigger point's column");
+    }
+}
+
+// Break it catches: an Auto frame of the timeout left out because its samples cross the level in the set direction
+// near its trigger point without having fired the comparator: noise smaller than the hysteresis crossing the level at
+// the trigger point of a clean slow fall (the comparator never armed), and a crossing that did fire it but lies 30
+// samples from the trigger point (a frame of the timeout landing next to one; the trigger point of a fired frame is
+// its firing sample, trigger.md 7). Before, any crossing without hysteresis within `NEAR_PAD` samples counted as
+// fired. Normal leaves the clean fall out as before.
+#[test]
+fn an_auto_frame_with_a_crossing_that_did_not_fire_stays() {
+    let m = auto_sweep_model();
+    let dt = 1.0 / 312.5e6;
+    let col = (m.time_per_div() as f64 * HDIV as f64 / 970.0 / dt).floor() as usize;
+    let pad = oos_dsp::edges::near::NEAR_PAD;
+    let up = |f: &Frame, span: usize, hyst: f32| {
+        let s = EdgeSeek::new(0.0, hyst, true, false, span, 1);
+        oos_dsp::edges::near::edge_smooth_near(&f.ch[0], f.pre, s, |_| true).0
+    };
+    let check = |what: &str, f: &Frame| {
+        let src = &f.ch[0];
+        let run =
+            |m: &Model| refine_edge(m, f, col, |e| oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true));
+        let t = run(&m);
+        assert!(!t.wrong && !t.triggered && t.ti == f.pre as f64, "Auto, {what}: left out");
+        let mut ph = Phosphor::new(970, 448);
+        draw_frame(&mut ph, &m, f, None);
+        assert!(ph.map[0].iter().any(|&x| x > 0), "Auto, {what}: not drawn");
+        let (bytes, fb, s, p) = frames_of(0xf, 125_000, 1, &|_, c, i| if c == 0 { src[i] as f64 } else { 0.0 });
+        let mut g = Frame::default();
+        let lay = crate::board::dho::hw::codes_into(&bytes[..fb], &s, &p, 0, &mut g).expect("raw frame");
+        assert_eq!((g.pre, g.full_rate), (62_500, true));
+        g.pre = f.pre;
+        let mut ph = Phosphor::new(970, 448);
+        assert_eq!(draw_frame_codes(&mut ph, &m, &g, &bytes[..fb], &lay, None), Some(false), "{what}: codes");
+        assert!(ph.map[0].iter().any(|&x| x > 0), "Auto, {what}: not drawn from the codes");
+        run(&Model { trig_mode: TrigMode::Normal, ..m.clone() })
+    };
+    // a 1 kHz sine of 1 Vpp falling through 0 V 300 samples after the trigger point (+3 mV there), +-10 mV of noise
+    // from sample to sample: it crosses the level both ways at every sample, a sixth of the 60 mV hysteresis
+    let fall = Frame {
+        pre: 62_500,
+        dt,
+        ch: std::array::from_fn(|c| {
+            (0..125_000)
+                .map(|i| {
+                    let v = -0.5 * ((i as f64 - 62_800.0) * dt * 1e3 * std::f64::consts::TAU).sin();
+                    (if c == 0 { v + if i % 2 == 0 { 0.01 } else { -0.01 } } else { 0.0 }) as f32
+                })
+                .collect()
+        }),
+        full_rate: true,
+        ..Frame::default()
+    };
+    assert!(up(&fall, 1, 0.0).is_some() && up(&fall, pad, 0.06).is_none(), "the noise crosses, it does not fire");
+    assert!(check("noise below the hysteresis", &fall).wrong, "Normal: the fall drawn");
+    // the noisy frames fired on the fall, their trigger point moved 30 samples off the crossing that fired
+    for seed in 0..6 {
+        for d in [-30, 30] {
+            let (mut f, _) = noisy_sine_fired_on_the_fall(seed, 4);
+            f.pre = (f.pre as isize + d) as usize;
+            let near = |t: Option<f64>, r: f64| t.is_some_and(|t| (t - f.pre as f64).abs() <= r);
+            assert!(near(up(&f, pad, 0.0), pad as f64) && !near(up(&f, pad, 0.0), crate::wave::FIRED_AT));
+            check(&format!("seed {seed}, {d} samples off"), &f);
+        }
+    }
+}
+
 /// The frame of `sig` on CH1 (100,000 samples at 1.25 GSa/s, the hardware point at 50,000), read with the FPGA compression `k`:
 /// min/max pairs of 2k samples in time order (`oos_hal::dho::pairs`, docs/fork/compress.md), decoded.
 fn compressed(k: u32, sig: &dyn Fn(usize, usize, usize) -> f64) -> Frame {

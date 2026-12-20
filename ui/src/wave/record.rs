@@ -81,6 +81,20 @@ pub fn trig_point_stands(m: &Model, f: &Frame) -> bool {
         || trig_near_only(m, f) && m.trig_mode != TrigMode::Auto
 }
 
+/// The trigger point of frame `f` where its samples can show that the hardware fired there (`other_slope`): a frame
+/// of samples read at the full rate (`Frame::full_rate`, not the live compression's min/max pairs) with DC trigger
+/// coupling. Its trigger point is the sample the comparator fired on (trigger.md 7); with AC, LF or HF reject the
+/// comparators decide on a filtered signal (trigger.md 2.5) that the samples do not hold, and min/max pairs straddle
+/// the level wherever the signal is within their spread of it.
+pub fn fired_point(m: &Model, f: &Frame) -> Option<usize> {
+    (f.full_rate && !f.envelope && m.trig_coupling() == TrigCoup::Dc).then_some(f.pre)
+}
+
+/// Samples from the trigger point of a full-rate frame within which its samples cross the level where the comparator
+/// fired (`other_slope`): the trigger point is the sample it fired on, the share of frames off the edge about 0 % at
+/// the full rate (trigger.md 7). Assumed: a sample for the crossing between two samples, the rest margin.
+pub const FIRED_AT: f64 = 4.0;
+
 /// The software trigger of `to_record`: the event nearest the hardware trigger point as a fractional sample index
 /// of `f`, None without one (or in roll and scan).
 pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
@@ -223,7 +237,7 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
     // the only crossing nearby is of the other slope: the hardware fired on it, the trace would draw mirrored; the fast
     // path rejects the frame the same way (`drawpipe::refine_edge`)
     let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
-    let modes = (near_only, f.full_rate && !f.envelope);
+    let modes = (near_only, fired_point(m, f));
     if other_slope(m, (rising, either), modes, (seek, narrow), (found, any), near, &mut refine) {
         return None;
     }
@@ -233,17 +247,16 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
 /// Whether the hardware fired on the other slope: no edge of the set direction (`e` None) where the search looked, but
 /// one of the other direction. In Normal and Single every frame was triggered, so one within half a screen is the one
 /// it fired on (on a slow slope the comparator fires hundreds of samples from the level crossing, #580); in Auto only
-/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own, unless the frame holds the
-/// samples as read at the full rate (`raw`: `Frame::full_rate`, not the live compression's min/max pairs) and they
-/// cross the level in the set direction at the trigger point: the hardware fired there, so it is decided as in Normal
-/// (noise above the hysteresis on a slow slope, trigger.md 7). Pairs straddling the level cross it both ways and show
-/// no such thing.
+/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own, unless the samples at the
+/// trigger point (`fired`: `fired_point`, a full-rate frame of samples with DC trigger coupling) show the comparator
+/// of the set direction firing there: the hardware fired, so it is decided as in Normal (noise above the hysteresis on
+/// a slow slope, trigger.md 7).
 /// `seek` is the wide search, `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine`
 /// runs a search. Shared by `edge_near` and `drawpipe::refine_edge`.
 pub fn other_slope(
     m: &Model,
     (rising, either): (bool, bool),
-    (near_only, raw_full_rate): (bool, bool),
+    (near_only, fired_at): (bool, Option<usize>),
     (seek, narrow): (EdgeSeek, EdgeSeek),
     (e, any): (Option<f64>, Option<oos_dsp::edges::Edge>),
     near: impl Fn(f64) -> bool,
@@ -262,16 +275,27 @@ pub fn other_slope(
     // the near search saw the near window only, where the comparators of a slow slope need not arm: a crossing of the
     // other direction there (without hysteresis) is decided as on the wide search, over half a screen
     let seen = refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some();
-    // Auto: a frame read at the full rate whose samples, unsmoothed and without hysteresis, cross the level in the set
-    // direction within `NEAR_PAD` samples of the trigger point was fired there by the hardware (at the full rate the
-    // trigger point is the sample it fired on, trigger.md 7), not by the timeout, which lands anywhere on the signal;
-    // a crossing back within that span stands for `seen` (a spike of noise the smoothing hides). Searches of a few dozen
-    // samples, and only on a frame without an edge near the trigger point. Not on the live compression's min/max pairs
-    // (`raw_full_rate` false): where the signal is within their spread of the level they cross it both ways
+    // Auto: the trigger point of a full-rate frame is the sample its comparator fired on (trigger.md 7). A first,
+    // cheap sign of that: the samples, unsmoothed, cross the level in the set direction within `FIRED_AT` samples of
+    // it; then a crossing back within `NEAR_PAD` samples stands for `seen` (a spike of noise the smoothing hides).
+    // Searches of a few dozen samples, and only on a frame without an edge near the trigger point
     let raw = EdgeSeek { hyst: 0.0, l: 1, span: narrow.span.min(oos_dsp::edges::near::NEAR_PAD), ..narrow };
-    let fired = !normal && raw_full_rate && refine(EdgeSeek { rising, ..raw }).0.is_some();
-    let back = fired && !seen && refine(EdgeSeek { rising: !rising, ..raw }).0.is_some();
-    (seen || back) && other(refine(seek), normal || fired)
+    let at = |p: usize, t: Option<f64>| t.is_some_and(|t| (t - p as f64).abs() <= FIRED_AT);
+    let crossing = fired_at.filter(|&p| !normal && at(p, refine(EdgeSeek { rising, ..raw }).0));
+    let back = crossing.is_some() && !seen && refine(EdgeSeek { rising: !rising, ..raw }).0.is_some();
+    if !(seen || back) {
+        return false;
+    }
+    let wide = refine(seek);
+    if other(wide, normal) {
+        return true;
+    }
+    // only where the wide search shows the other slope alone: the crossing fired the comparator if the samples armed
+    // it before (beyond the level -+ hysteresis, with no crossing of the level since), as the hardware's comparator,
+    // unsmoothed (`l` 1), up to half a screen back (near first, `edge_smooth_near`). A crossing of noise smaller than
+    // the hysteresis never fired it; a frame of the timeout shows this only where the signal itself fires the
+    // comparator at that sample, and is left out as well (trigger.md 7)
+    crossing.is_some_and(|p| other(wide, true) && at(p, refine(EdgeSeek { l: 1, ..seek }).0))
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the
