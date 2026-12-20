@@ -242,14 +242,12 @@ impl Ui {
         cv.no_clip();
     }
 
-    /// Whether the level marker of trigger source `c` goes into the window being drawn: its channel's window, or, in
-    /// Stacked, the first lane when the source has no lane of its own (off, acquired hidden for the trigger, #1185);
-    /// it is placed there in that lane's scale, as the source's trace would be.
+    /// Whether the level marker of trigger source `c` goes into the window being drawn: its channel's window. In
+    /// Stacked a source that is off (acquired hidden for the trigger, #1185) has no lane, and every lane is the axis of
+    /// another source, where its level would point nowhere (the trigger card shows it), so it only goes into a plot that
+    /// has no lane of a source, as in Overlay.
     fn trigger_marker_here(&self, c: usize) -> bool {
-        self.shows(c)
-            || (self.stacked()
-                && self.plot.cur_win == 0
-                && !self.trace_sources().contains(&workspace::Trace::Channel(c)))
+        self.shows(c) || (self.stacked() && self.trace_sources().is_empty())
     }
 
     pub(super) fn draw_markers(&self, cv: &mut Canvas) {
@@ -734,17 +732,14 @@ mod trigger_marker_tests {
     use super::*;
 
     /// The pixels of the level markers' column at the right edge of the grid (in Stacked: of the first lane), with
-    /// the trigger on CH2 and CH2 `on`.
-    fn level_column(t: TrigType, on: bool, stacked: bool) -> Vec<Rgb> {
+    /// the trigger on CH2 and CH2 `on`, after `setup`.
+    fn level_column(t: TrigType, on: bool, setup: impl FnOnce(&mut Ui)) -> Vec<Rgb> {
         let mut ui = crate::ui::testkit::fresh(false, 1);
         (ui.m.trig_type, ui.m.trig_src, ui.m.trig_ref) = (t, 1, None);
         (ui.m.trig_level, ui.m.trig_level2, ui.m.ch[1].on) = (0.3, -0.3, on);
-        if stacked {
-            ui.workspace.stacked = true;
-            ui.relayout();
-            assert!(ui.stacked());
-            (ui.plot.cur_win, ui.plot.area) = (0, ui.plot.wins[0]);
-        }
+        setup(&mut ui);
+        ui.relayout();
+        (ui.plot.cur_win, ui.plot.area) = (0, ui.plot.wins[0]);
         let mut cv = Canvas::new(PANEL_W, PANEL_H);
         ui.draw_markers(&mut cv);
         let a = ui.plot.area;
@@ -759,21 +754,34 @@ mod trigger_marker_tests {
     #[test]
     fn a_trigger_source_that_is_off_keeps_its_level_markers() {
         for t in [TrigType::Edge, TrigType::Slope] {
-            let (on, off) = (level_column(t, true, false), level_column(t, false, false));
+            let (on, off) = (level_column(t, true, |_| ()), level_column(t, false, |_| ()));
             assert!(on.contains(&ACCENT), "{t:?}: the marker with CH2 on");
             assert!(on == off, "{t:?}: the same markers with CH2 off");
         }
     }
 
-    // Break it catches (#1185, Stacked): a trigger source that is off has no lane of its own (only the traces on get
-    // one), and its level markers were left out of every lane; they go into the first lane
+    // Break it catches (#1185, Stacked): only the sources that are on get a lane, each on its own scale. The level of
+    // a source that is off drawn in another source's lane (CH1 at another scale than CH2) points at a height that
+    // means nothing there; with no lane of a source it is drawn as in Overlay
     #[test]
-    fn a_trigger_source_that_is_off_keeps_its_level_markers_in_stacked() {
+    fn in_stacked_an_off_trigger_source_marks_no_lane_of_another_source() {
+        let stacked = |ch1: bool| {
+            move |ui: &mut Ui| {
+                ui.workspace.stacked = true;
+                ui.m.ch[0].on = ch1;
+                (ui.m.ch[0].vscale, ui.m.ch[1].vscale) = (ui.m.ch[1].vscale + 2, ui.m.ch[1].vscale);
+                (ui.m.ch[0].offset, ui.m.ch[1].offset) = (-0.5, 0.0);
+            }
+        };
         for t in [TrigType::Edge, TrigType::Slope] {
-            let off = level_column(t, false, true);
-            assert!(off.contains(&ACCENT), "{t:?}: the level marker in the first lane");
             let lower = mix(BG, ACCENT, 170);
-            assert!(t != TrigType::Slope || off.contains(&lower), "{t:?}: the lower level's marker in the first lane");
+            let foreign = level_column(t, false, stacked(true));
+            assert!(!foreign.contains(&ACCENT) && !foreign.contains(&lower), "{t:?}: no marker in CH1's lane");
+            let own = level_column(t, true, stacked(true));
+            assert!(!own.contains(&ACCENT), "{t:?}: with CH2 on its marker is in its own lane, not CH1's");
+            let empty = level_column(t, false, stacked(false));
+            assert!(empty.contains(&ACCENT), "{t:?}: the marker with no lane of a source");
+            assert!(t != TrigType::Slope || empty.contains(&lower), "{t:?}: the lower level's marker too");
         }
     }
 }
