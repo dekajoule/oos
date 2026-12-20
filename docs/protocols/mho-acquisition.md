@@ -2025,6 +2025,13 @@ back afterwards. **Verified on the unit** where not marked otherwise; one unit, 
   (an MHO934 and an MHO954; under the stock system each channel alone with the trigger on it shows 4 GSa/s, issue
   #1186). From mho-dev-104 the tool puts the trigger on the first channel on, and `--singles-only` records each
   channel alone again (`/oos/mho-singles.txt`, laid over the earlier recording).
+  Its time bases are recorded at 1 V/div, and they hold the channel's gain and offset in all four slots of the read
+  path (section 12.3); the scale recordings of CH2 to CH4 were made together with CH1 and hold them in slots 1 and 3
+  only. Up to mho-dev-109 OOS laid the scale's change over the slots the scale recording changes, so slots 0 and 2 kept
+  the gain and offset of 1 V/div at every other scale: interleaved samples with two gains and offsets, which fits the
+  ripple and noise of CH2 to CH4 alone that are clean with another channel on (issue #1206). After mho-dev-109 the change
+  of the channel's own slot (slot 1; CH1's slot 0) goes into every slot the channel has in the record. **Not yet
+  verified on hardware.**
 
 ### 12.2 Start
 
