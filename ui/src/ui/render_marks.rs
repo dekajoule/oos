@@ -259,12 +259,12 @@ impl Ui {
         }
         // trigger level marker at the right edge of the grid, its value next to it. Not with AC or LF reject trigger
         // coupling: the level then counts from the signal's mean, a mark at that level in volts would point nowhere
-        // (the trigger card shows the level)
+        // (the trigger card shows the level). Also for a source that is off: it is acquired for the trigger all the
+        // same (trigger.md 2.4), and its level still counts (#1185)
         let ts = self.m.trig_src;
         let lvl = self.trig_level_shown();
         let filtered = matches!(self.m.trig_coupling(), TrigCoup::Ac | TrigCoup::LfReject);
         if self.m.trig_ref.is_none()
-            && self.m.ch[ts].on
             && self.shows(ts)
             && self.m.trig_line().is_none()
             && !filtered
@@ -293,11 +293,7 @@ impl Ui {
         if let Some((c, tag)) = c2 {
             let secondary = matches!(t, TrigType::Delay | TrigType::SetupHold);
             let source = if secondary { self.m.trigger_wave2() } else { self.m.trigger_wave() };
-            if source == WaveId::Ch(c)
-                && self.m.ch[c].on
-                && self.shows(c)
-                && self.trigger_absolute_level_visible(secondary)
-            {
+            if source == WaveId::Ch(c) && self.shows(c) && self.trigger_absolute_level_visible(secondary) {
                 let y =
                     self.y_of_volts(c, self.m.trig_level2).clamp(a.y + (a.h / 2).min(9), a.y + a.h - (a.h / 2).min(9));
                 let x1 = a.x + a.w - MARK_W;
@@ -718,6 +714,36 @@ mod sample_marks_tests {
                 (d - spacing / 2.0).abs() < spacing / 4.0,
                 "frame {frame}: the marks moved {d:.1} px, {spacing:.1} apart"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod trigger_marker_tests {
+    use super::*;
+
+    /// The pixels of the level markers' column at the right edge of the grid, with the trigger on CH2 and CH2 `on`.
+    fn level_column(t: TrigType, on: bool) -> Vec<Rgb> {
+        let mut ui = crate::ui::testkit::fresh(false, 1);
+        (ui.m.trig_type, ui.m.trig_src, ui.m.trig_ref) = (t, 1, None);
+        (ui.m.trig_level, ui.m.trig_level2, ui.m.ch[1].on) = (0.3, -0.3, on);
+        let mut cv = Canvas::new(PANEL_W, PANEL_H);
+        ui.draw_markers(&mut cv);
+        let a = ui.plot.area;
+        (a.y..a.y + a.h)
+            .flat_map(|y| (a.x + a.w - MARK_W..a.x + a.w).map(move |x| (x, y)))
+            .map(|(x, y)| cv.px[(y * PANEL_W + x) as usize])
+            .collect()
+    }
+
+    // Break it catches (#1185): the level marker of a trigger source that is off left out, while the source is
+    // acquired for the trigger all the same and its level still counts; for the second level (Slope) as for the first
+    #[test]
+    fn a_trigger_source_that_is_off_keeps_its_level_markers() {
+        for t in [TrigType::Edge, TrigType::Slope] {
+            let (on, off) = (level_column(t, true), level_column(t, false));
+            assert!(on.contains(&ACCENT), "{t:?}: the marker with CH2 on");
+            assert!(on == off, "{t:?}: the same markers with CH2 off");
         }
     }
 }
