@@ -474,7 +474,8 @@ impl Ui {
             }
             self.counts.wfm_rate = 0.0;
         } else if !session && !live {
-            // nothing on: no frame comes, so the status of the last one does not stand (#1185)
+            // nothing on: the screen's acquisition step is skipped, no frame is shown, so the status of the last one
+            // does not stand (#1185)
             self.m.status = TrigStatus::Wait;
         }
         self.step_grade();
@@ -1977,8 +1978,8 @@ mod polls_tests {
 mod rate_tests {
     use super::*;
 
-    // Break it catches (#1185): with every channel and the logic analyser off no frame comes, and the status of the
-    // last one (TRIG'D) stood in RUN for good; it waits, and STOP still says STOP
+    // Break it catches (#1185): with every channel and the logic analyser off the screen skips its acquisition step,
+    // and the status of the last frame (TRIG'D) stood in RUN for good; it waits, and STOP still says STOP
     #[test]
     fn with_nothing_on_the_status_waits_in_run() {
         let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
