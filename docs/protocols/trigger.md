@@ -409,18 +409,20 @@ then fires on the other slope (seen on the unit, #581), and hundreds of samples 
 no edge of the set direction within half a screen but one of the other direction, the fast path draws no picture of
 that frame in Normal and Single, where every frame was triggered (`drawpipe::Trigger::wrong`); at `pre` it would show
 the mirrored slope. In Auto only such an edge at `pre` counts, as a frame of the timeout has no edge of its own; a
-frame without any edge is drawn as before. A frame read at the full rate is the exception: its `pre` is the sample the
-trigger fired on (below), so where its samples, unsmoothed and without hysteresis, cross the level in the set
+frame without any edge is drawn as before. A frame read at the full rate as samples is the exception: its `pre` is the
+sample the trigger fired on (below), so where its samples, unsmoothed and without hysteresis, cross the level in the set
 direction within 64 samples of `pre`, the hardware fired there and the frame is decided as in Normal; a crossing
 back within those 64 samples also stands for the crossing of the other direction in the near window (a glitch
-narrower than the smoothing). A frame of the timeout lands anywhere on the signal and keeps the rule above. Seen on a
-DHO924S before the change: a 1 kHz sine of 1 Vpp from the built-in generator on CH1 at 200 mV/div, edge
-rising at 0 V, DC, noise reject off, Auto, four channels (312.5 MSa/s, the full rate) at 100 us/div and faster
-showed a second, falling trace through the trigger point, often doubled about 7 us apart: glitches of +-50 to 70 mV
+narrower than the smoothing). A frame of the timeout lands anywhere on the signal and keeps the rule above, and so
+does a frame of the live compression (k > 1): its min/max pairs straddle the level wherever the signal is within their
+spread of it, and cross it both ways there without the hardware having fired. Seen on a DHO924S before the change: a
+1 kHz sine of 1 Vpp from the built-in generator on CH1 at 200 mV/div, edge rising at 0 V, DC, noise reject off, Auto,
+four channels (312.5 MSa/s, the full rate) at 100 us/div and faster showed a second, falling trace through the trigger point, often doubled about 7 us apart: glitches of +-50 to 70 mV
 every 4 to 6 us, more than the hysteresis of 0.3 div, fire the rising comparator on the falling slope, microseconds
 from where the sine crosses the level, and the next rising crossing (about 510 us away) lies beyond half the screen.
 Noise reject (0.7 div) or the 20 MHz bandwidth limit hide it; the stock firmware draws such frames too. Host tests
-`drawpipe::tests::near`; whether the change removes the trace on the unit is not yet verified on hardware.
+`drawpipe::tests::near`, `drawpipe::refine::tests` (the live compression); whether the change removes the trace on
+the unit is not yet verified on hardware.
 
 With AC or LF-reject coupling (2.5) the comparators decide on the filtered signal, which the samples do not hold. The
 software level (the set level around the frame mean, `wave::sw_trig_level`) only comes close to it, so a crossing of it

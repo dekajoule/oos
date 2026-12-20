@@ -223,7 +223,7 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
     // the only crossing nearby is of the other slope: the hardware fired on it, the trace would draw mirrored; the fast
     // path rejects the frame the same way (`drawpipe::refine_edge`)
     let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
-    let modes = (near_only, f.full_rate);
+    let modes = (near_only, f.full_rate && !f.envelope);
     if other_slope(m, (rising, either), modes, (seek, narrow), (found, any), near, &mut refine) {
         return None;
     }
@@ -233,15 +233,17 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
 /// Whether the hardware fired on the other slope: no edge of the set direction (`e` None) where the search looked, but
 /// one of the other direction. In Normal and Single every frame was triggered, so one within half a screen is the one
 /// it fired on (on a slow slope the comparator fires hundreds of samples from the level crossing, #580); in Auto only
-/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own, unless the frame was read at
-/// the full rate (`full_rate`) and its samples cross the level in the set direction at the trigger point: the hardware
-/// fired there, so it is decided as in Normal (noise above the hysteresis on a slow slope, trigger.md 7).
+/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own, unless the frame holds the
+/// samples as read at the full rate (`raw`: `Frame::full_rate`, not the live compression's min/max pairs) and they
+/// cross the level in the set direction at the trigger point: the hardware fired there, so it is decided as in Normal
+/// (noise above the hysteresis on a slow slope, trigger.md 7). Pairs straddling the level cross it both ways and show
+/// no such thing.
 /// `seek` is the wide search, `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine`
 /// runs a search. Shared by `edge_near` and `drawpipe::refine_edge`.
 pub fn other_slope(
     m: &Model,
     (rising, either): (bool, bool),
-    (near_only, full_rate): (bool, bool),
+    (near_only, raw_full_rate): (bool, bool),
     (seek, narrow): (EdgeSeek, EdgeSeek),
     (e, any): (Option<f64>, Option<oos_dsp::edges::Edge>),
     near: impl Fn(f64) -> bool,
@@ -264,9 +266,10 @@ pub fn other_slope(
     // direction within `NEAR_PAD` samples of the trigger point was fired there by the hardware (at the full rate the
     // trigger point is the sample it fired on, trigger.md 7), not by the timeout, which lands anywhere on the signal;
     // a crossing back within that span stands for `seen` (a spike of noise the smoothing hides). Searches of a few dozen
-    // samples, and only on a frame without an edge near the trigger point
+    // samples, and only on a frame without an edge near the trigger point. Not on the live compression's min/max pairs
+    // (`raw_full_rate` false): where the signal is within their spread of the level they cross it both ways
     let raw = EdgeSeek { hyst: 0.0, l: 1, span: narrow.span.min(oos_dsp::edges::near::NEAR_PAD), ..narrow };
-    let fired = !normal && full_rate && refine(EdgeSeek { rising, ..raw }).0.is_some();
+    let fired = !normal && raw_full_rate && refine(EdgeSeek { rising, ..raw }).0.is_some();
     let back = fired && !seen && refine(EdgeSeek { rising: !rising, ..raw }).0.is_some();
     (seen || back) && other(refine(seek), normal || fired)
 }
