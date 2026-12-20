@@ -484,12 +484,13 @@ impl Settings {
             .map(|s| s.adc.clone())
             .ok_or(format!("no ADC registers of CH{} recorded", ch))?;
         // the scale's bits against 1 V/div, laid over the time base's word
-        let fpga: Vec<(u32, u32)> = tb
+        let word = |s: &Setting, a: u32| s.fpga.get(&a).copied().unwrap_or(0);
+        let mut fpga: Vec<(u32, u32)> = tb
             .fpga
             .iter()
             .filter(|(a, _)| !skipped(**a))
             .map(|(&a, &v)| {
-                let d = sc.fpga.get(&a).copied().unwrap_or(0) ^ reference.fpga.get(&a).copied().unwrap_or(0);
+                let d = word(sc, a) ^ word(reference, a);
                 (a, if a == FILTER { (v ^ d) & !3 | 1 } else { v ^ d })
             })
             .collect();
@@ -500,6 +501,18 @@ impl Settings {
         // 3:0 = 3, 5, 9 in an MHO98's recording, issue #491); the channel's own bit if none is recorded
         let own_bit = 1 << (ch - 1);
         let mask = tb.fpga.get(&super::snapshot::MODE).map(|m| m & 0xf).filter(|m| m & own_bit != 0).unwrap_or(own_bit);
+        // the scale's change of the channel's gain and offset in every slot it has in this record, taken from its own
+        // slot of the scale recordings (`own_slot`): those of CH2 to CH4 were made together with CH1 and change slots
+        // 1 and 3 only, while the channel alone at the rate of one (`/oos/mho-singles.txt`) holds all four; slots 0
+        // and 2 kept the gain and offset of 1 V/div then, at every other scale (issue #1206)
+        let own_slot = slot_words(if ch == 1 { 0 } else { 1 });
+        for k in slots(ch, mask) {
+            for (dst, src) in slot_words(k).into_iter().zip(own_slot).take(2) {
+                if let Some(w) = fpga.iter_mut().find(|w| w.0 == dst) {
+                    w.1 = word(tb, dst) ^ word(sc, src) ^ word(reference, src);
+                }
+            }
+        }
         let normal = normal_of(self.steps(ch, "tdiv"));
         unroll(
             Plan {
@@ -762,6 +775,31 @@ mod tests {
         assert_eq!(p.gain(2), 1.0, "no gain word recorded");
         let p = Plan { fpga: vec![(0x14c8, 0x400), (0x14d4, 0x475)], ..p };
         assert!((p.gain(2) - 1141.0 / 1024.0).abs() < 1e-12 && p.gain(1) == 1.0);
+    }
+
+    // Break it catches (issue #1206): a channel recorded alone at the rate of one (all four slots its own) whose scale
+    // reaches slots 1 and 3 only, as the scale recordings made with CH1 hold it, while 0 and 2 keep 1 V/div's words
+    #[test]
+    fn a_channel_alone_takes_its_scale_in_all_four_slots() {
+        let st = |t: &str, r: &str| format!("on1=0 on2=1 tdiv={} srate={} mdepth=1.0000E+04", t, r);
+        // gain `g` and offset `o` in slots 1 and 3, CH1's 0x3ff and 0x20 in 0 and 2 with `ch1`, else in all four
+        let words = |g: u32, o: u32, ch1: bool| -> Vec<(u32, u32)> {
+            let w = |k: u32| if ch1 && k.is_multiple_of(2) { (0x3ff, 0x20) } else { (g, o) };
+            (0..4).flat_map(|k| [(0x14c8 + 12 * k, w(k).0), (0x14d0 + 12 * k, w(k).1)]).collect()
+        };
+        let alone = [words(0x400, 0x10, false), vec![(0x4008, 0x2)]].concat();
+        let t = "x\n---- oos settings ----\nformat 1\nmodel MHO934\nhwcode 3\n".to_string()
+            + &setting("CH2_tdiv=2e-4", &st("2e-4", "5e6"), &alone, true, &[])
+            + &setting("CH2_scale=0.1", &st("2e-4", "5e6"), &words(0x475, 0x30, true), false, &[])
+            + &setting("CH2_scale=1", &st("2e-4", "5e6"), &words(0x400, 0x10, true), false, &[])
+            + "end\n";
+        let p = Settings::parse(&t).unwrap().plan(2, 2e-4, 0.1).unwrap();
+        assert_eq!(p.mask, 0x2, "CH2 alone");
+        let w: BTreeMap<u32, u32> = p.fpga.iter().copied().collect();
+        for k in 0..4 {
+            let [g, o, zg, zo] = slot_words(k);
+            assert_eq!((w[&g], w[&o], w[&zg], w[&zo]), (0x475, 0x30, 0x475, 0x30), "slot {k}: 0.1 V/div's words");
+        }
     }
 
     // Break it catches: a slow setting recorded at its own rate (its trigger lies anywhere), the depth or the points
