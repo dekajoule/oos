@@ -514,6 +514,18 @@ where
     }
 }
 
+/// The AFE bus of a `CalHw` (for reads interleaved with writes, as the efuse read needs).
+struct CalBus<'a>(&'a mut dyn CalHw);
+
+impl crate::dho::afe::AfeBus for CalBus<'_> {
+    fn write(&mut self, ch: usize, reg: u8, val: u16) {
+        self.0.apply(&[Op::Afe { ch, reg, val }]);
+    }
+    fn read(&mut self, ch: usize, reg: u8) -> u16 {
+        self.0.afe_read(ch, reg)
+    }
+}
+
 fn run(hw: &mut dyn CalHw, a: &mut Afe, f: impl FnOnce(&mut Afe, &mut Vec<Op>)) {
     let mut o = Vec::new();
     f(a, &mut o);
@@ -642,10 +654,12 @@ fn zero_pn(hw: &mut dyn CalHw, a: &mut Afe, mux: bool) -> (i32, i32) {
 
 /// AFE zero calibration of one channel (self-cal.md 3.1): the 20 ints of its `cal_afe_zero` record, starting from
 /// `old` (slots a configuration does not reach keep their value). The item sets the buffer trim r33 for its
-/// measurements; the word the chip had (`a`'s shadow, the efuse word from the start) is written back at its end, also
-/// when it stops with an error, so the zero codes measured afterwards fit the chip's own state.
+/// measurements; the chip's own word, the efuse word the init writes to r33, is read first and written back at its end,
+/// also when it stops with an error, so the zero codes measured afterwards fit the chip's own state. It is read from
+/// the efuse because nothing else holds it: the chip answers a read of r33 with a status pattern, and the shadows of a
+/// running OOS (`seq::State::handover`) never had it.
 pub fn afe_zero(hw: &mut dyn CalHw, a: &mut Afe, old: [i32; 20]) -> Result<[i32; 20], String> {
-    let word = a.reg(0x33);
+    let word = a.read_efuse(&mut CalBus(hw), crate::dho::afe::EFUSE_BUF);
     let z = afe_zero_passes(hw, a, old);
     run(hw, a, |a, o| a.buf_word(o, word));
     z
@@ -1065,6 +1079,8 @@ mod tests {
         writes: usize,
         /// every word written to r33, in order
         buf: Vec<u16>,
+        /// the chip's efuse words by the word select r2b[6:4] (afe-spi.md init step 3); r33 starts at word 0x63's
+        efuse: [u16; 8],
         /// `cancelled` answers true from this call on (0: never)
         cancel_from: usize,
         polls: usize,
@@ -1075,7 +1091,16 @@ mod tests {
             let thr = [(0x23, 1500), (0x26, 600), (0x35, 70), (0x29, 70), (0x07, 40), (0x27, 180), (0x06, 30)]
                 .into_iter()
                 .collect();
-            Model { regs: [0; 0x40], last: 0, thr, slope, zero, writes: 0, buf: Vec::new(), cancel_from: 0, polls: 0 }
+            // distinct words, none of them 0 or the 0x88 the item sets: a read of the wrong word shows
+            let efuse = [0x1101, 0x2202, 0x3303, 0x4404, 0x00a7, 0x0015, 0x6606, 0x7707];
+            let mut regs = [0; 0x40];
+            regs[0x33] = efuse[(crate::dho::afe::EFUSE_BUF as usize + 1) & 7];
+            let (buf, cancel_from, polls) = (Vec::new(), 0, 0);
+            Model { regs, last: 0, thr, slope, zero, writes: 0, buf, efuse, cancel_from, polls }
+        }
+        /// The word the chip had at power-on in r33 (init step 4: `0x33 <- e63`).
+        fn power_on_buf(&self) -> u16 {
+            self.efuse[(crate::dho::afe::EFUSE_BUF as usize + 1) & 7]
         }
         /// The search index the last trim write stands for.
         fn index(&self) -> i32 {
@@ -1113,7 +1138,12 @@ mod tests {
                 }
             }
         }
-        fn afe_read(&mut self, _ch: usize, _reg: u8) -> u16 {
+        fn afe_read(&mut self, _ch: usize, reg: u8) -> u16 {
+            // efuse read mode (r2b[9:8] set): bit 0 of reg 0 is bit r2b[3:0] of the word r2b[6:4] selects
+            let r2b = self.regs[0x2b];
+            if reg == 0 && r2b & 0x300 == 0x300 {
+                return self.efuse[(r2b >> 4 & 7) as usize] >> (r2b & 0xf) & 1;
+            }
             let above = self.thr.get(&self.last).is_some_and(|&t| self.index() > t);
             if above {
                 0b1110
@@ -1164,36 +1194,51 @@ mod tests {
         assert_eq!(m.regs[0x28], 0, "the offset DAC is not touched");
     }
 
-    /// An AFE whose r33 holds a word of its own (as after the power-on efuse read), not the 0x88 the item sets.
-    fn afe_with_buf_word(low: i32, high: i32) -> Afe {
-        let mut a = Afe::new(0);
-        a.cz_buf(&mut Vec::new(), low, high);
+    /// The AFE shadows of channel `ch` as the live paths have them before the item (oos-ui's self-cal and `oos-fpgad
+    /// selfcal`): `seq::State::handover`, then the channel's set-up (`Unit::configure`).
+    fn handed_over(ch: usize) -> Afe {
+        let cal = crate::dho::madeup::afe_cal([0, 1, 2, 3]);
+        let mut state = crate::dho::seq::State::handover(1 << ch, None);
+        let mut st =
+            crate::dho::seq::Settings { mask: 1 << ch, trig_src: ch as u32 + 1, afe: true, ..Default::default() };
+        st.ch[ch].bw = PASS_BW[0];
+        state.configure(&st, Some(&cal), None).unwrap();
+        let a = state.afe[ch].clone();
+        // the shadow never holds the chip's word: why the item reads it from the efuse
+        assert_eq!(a.reg(0x33), 0, "r33 shadow after a hand-over");
         a
     }
 
     // Breaks it catches: the item leaves the buffer trim at 0x88, so every zero code measured afterwards fits that
     // session only (the zero moved by 0.19 div from one start to the next); a restore only on success; a restore of
-    // the 0x88 the item set instead of the word the chip had.
+    // the 0x88 the item set, or of the shadow's word (0 after a hand-over), instead of the chip's power-on word; an
+    // efuse read that leaves r2a/r2b off the set-up.
     #[test]
     fn afe_zero_writes_the_buffer_trim_word_back() {
-        let word = afe_with_buf_word(0xc, 0x5).reg(0x33);
-        assert_eq!(word, 0x5c);
         let mut m = Model::new(1.0, 32768.0);
-        let mut a = afe_with_buf_word(0xc, 0x5);
+        let word = m.power_on_buf();
+        let mut a = handed_over(2);
+        let (r2a, r2b) = (a.reg(0x2a), a.reg(0x2b));
         afe_zero(&mut m, &mut a, [0; 20]).unwrap();
-        // 0x88 for the measurements, then the word the chip had, last of all writes to r33
+        // 0x88 for the measurements, then the chip's own word, last of all writes to r33
         assert_eq!(m.buf, [0x88, word]);
         assert_eq!((m.regs[0x33], a.reg(0x33)), (word, word));
+        // cancelled before the first configuration: after the efuse read the chip has the set-up's r2a/r2b again
+        let mut again = Model::new(1.0, 32768.0);
+        again.cancel_from = 1;
+        let mut b = handed_over(2);
+        afe_zero(&mut again, &mut b, [0; 20]).unwrap_err();
+        assert_eq!((again.regs[0x2a], again.regs[0x2b]), (r2a, r2b));
     }
 
     #[test]
     fn afe_zero_writes_the_buffer_trim_word_back_when_it_stops() {
-        let word = afe_with_buf_word(0x3, 0xa).reg(0x33);
         // polled once per configuration: cancelled before the first, after the first, after the second
         for cancel_from in [1, 2, 3] {
             let mut m = Model::new(1.0, 32768.0);
+            let word = m.power_on_buf();
             m.cancel_from = cancel_from;
-            let mut a = afe_with_buf_word(0x3, 0xa);
+            let mut a = handed_over(0);
             let err = afe_zero(&mut m, &mut a, [0; 20]).unwrap_err();
             assert_eq!(err, "cancelled");
             assert_eq!(m.buf, [0x88, word], "cancelled at poll {cancel_from}");

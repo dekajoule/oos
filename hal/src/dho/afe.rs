@@ -672,6 +672,9 @@ pub trait AfeBus {
     fn read(&mut self, ch: usize, reg: u8) -> u16;
 }
 
+/// The efuse word the init writes to r33, the buffer trim (`afe-spi.md`, init step 4: `0x33 <- e63`).
+pub const EFUSE_BUF: u16 = 0x63;
+
 /// AFE init table (registers 0x20..0x37), same for all channels.
 const INIT_TABLE: [(u8, u16); 24] = [
     (0x20, 0x0008),
@@ -739,6 +742,17 @@ impl Afe {
         r2b &= !0x200;
         self.wb(bus, 0x2b, r2b);
         res
+    }
+
+    /// One factory-trim word read on a running AFE (the read of the init, `efuse`), with r2a and r2b written back to
+    /// their words from before the read afterwards: the init leaves the read's bit selects behind, a running set-up
+    /// keeps its own.
+    pub fn read_efuse(&mut self, bus: &mut impl AfeBus, addr: u16) -> u16 {
+        let (r2a, r2b) = (self.r[0x2a], self.r[0x2b]);
+        let word = self.efuse(bus, addr);
+        self.wb(bus, 0x2a, r2a);
+        self.wb(bus, 0x2b, r2b);
+        word
     }
 
     /// AFE init (as `oos-hw afe-init`, run on the unit 2026-11-02): table, per-channel registers, the six
@@ -1032,6 +1046,23 @@ mod tests {
         let (_, e) = Afe::init(&mut bus, 2);
         assert_eq!(e, [0xffff, 0xffff, 0xffff, 0xffff, 0xffff, 0x1f]);
         assert_eq!(bus.w.last(), Some(&(2, 0x34, 0x1f)));
+    }
+
+    // Breaks it catches: a read on a running AFE that leaves the read's bit selects in r2a/r2b (the init's 0x3c44/0x4c5f)
+    // instead of the set-up's words, or shadows that no longer match the chip
+    #[test]
+    fn a_running_efuse_read_puts_r2a_and_r2b_back() {
+        let mut a = Afe::new(1);
+        a.hz_output(&mut Vec::new(), 1, false);
+        a.comp_self_check(&mut Vec::new());
+        let (r2a, r2b) = (a.reg(0x2a), a.reg(0x2b));
+        assert_ne!((r2a, r2b), (0x3c44, 0x4c5f));
+        let mut bus = Rec { efuse_bit: 1, ..Default::default() };
+        assert_eq!(a.read_efuse(&mut bus, EFUSE_BUF), 0xffff);
+        // 4 + 16 x 3 + 2 writes of the read, then r2a and r2b back
+        assert_eq!(bus.w.len(), 56);
+        assert_eq!(bus.w[54..], [(1, 0x2a, r2a), (1, 0x2b, r2b)]);
+        assert_eq!((a.reg(0x2a), a.reg(0x2b)), (r2a, r2b));
     }
 
     #[test]
