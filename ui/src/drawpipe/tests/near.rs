@@ -360,3 +360,59 @@ fn auto_timeout_frames_stay_and_normal_and_single_keep_their_rule() {
         assert!(t.wrong, "{mode:?}: the noisy fall drawn");
     }
 }
+
+/// The frame of `sig` on CH1 (100,000 samples at 1.25 GSa/s, the hardware point at 50,000), read with the FPGA compression `k`:
+/// min/max pairs of 2k samples in time order (`oos_hal::dho::pairs`, docs/fork/compress.md), decoded.
+fn compressed(k: u32, sig: &dyn Fn(usize, usize, usize) -> f64) -> Frame {
+    let (raw, _, s, p) = frames_of(1, 100_000, 1, sig);
+    let s = oos_hal::dho::seq::Settings { compress: k, ..s };
+    let codes: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|&b| u16::from_le_bytes(b)).collect();
+    let mut bytes = vec![0u8; oos_hal::dho::seq::frame_bytes(&s, &p)];
+    let pairs = oos_hal::dho::pairs::model(&codes, k as usize, oos_hal::dho::pairs::LAYOUT);
+    for (b, x) in bytes.as_chunks_mut::<2>().0.iter_mut().zip(pairs) {
+        *b = x.to_le_bytes();
+    }
+    crate::board::dho::hw::decode(&bytes, &s, &p, 0)
+}
+
+// Break it catches: an Auto frame of the live compression (k > 1, min/max pairs) whose falling crossing lies near the
+// trigger point but beyond its column, left out as fired on the other slope: where the signal is within the pairs'
+// spread of the level, their minima and maxima cross it in both directions, which on a frame of samples would show the
+// hardware fired there (`wave::other_slope`). A frame of the timeout of the compression keeps the Auto rule.
+#[test]
+fn an_auto_frame_of_pairs_near_a_crossing_of_the_other_slope_stays() {
+    let m = model(1e-5, false, false);
+    let auto = Model { trig_mode: TrigMode::Auto, ..m.clone() };
+    let window = m.time_per_div() as f64 * HDIV as f64;
+    // a fall of 1 V per 10,000 samples through the level 640 samples after the hardware point, 0.1 V of noise from
+    // sample to sample: the pairs straddle the level for 1000 samples either side of the crossing
+    let fall = |_k: usize, _c: usize, i: usize| {
+        let v = (-(i as f64 - 50_640.0) / 10_000.0).clamp(-1.0, 1.0);
+        v + if i.is_multiple_of(2) { 0.1 } else { -0.1 }
+    };
+    for k in [4u32, 16] {
+        let f = compressed(k, &fall);
+        assert!(f.full_rate && f.envelope && f.pre == 50_000 / k as usize, "k {k}");
+        let col = (window / 970.0 / f.dt).floor() as usize;
+        let src = &f.ch[0];
+        let refine =
+            |m: &Model| refine_edge(m, &f, col, |e| oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true));
+        // the pairs cross the level upwards within `NEAR_PAD` of the trigger point, and the fall lies beyond its column
+        let up = oos_dsp::edges::near::edge_smooth_near(
+            src,
+            f.pre,
+            EdgeSeek::new(0.0, 0.0, true, false, oos_dsp::edges::near::NEAR_PAD, 1),
+            |_| true,
+        );
+        assert!(up.0.is_some(), "k {k}: no crossing of the pairs near the trigger point");
+        assert!(640 / k as usize > col + 16, "k {k}: the fall within the trigger point's column");
+        let t = refine(&auto);
+        assert!(!t.wrong && !t.triggered, "k {k}, Auto: left out");
+        let mut ph = Phosphor::new(970, 448);
+        draw_frame(&mut ph, &auto, &f, None);
+        assert!(ph.map[0].iter().any(|&x| x > 0), "k {k}, Auto: not drawn");
+        // Normal: every frame was triggered, the fall is the other slope
+        let t = refine(&Model { trig_mode: TrigMode::Normal, ..m.clone() });
+        assert!(t.wrong, "k {k}, Normal: the fall drawn");
+    }
+}
