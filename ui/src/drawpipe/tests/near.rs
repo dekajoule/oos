@@ -184,3 +184,179 @@ fn filtered_trigger_path_at(w: usize) {
         assert!(edges == [0, 0, 1, 0] && (off.1 - 20_000.0).abs() < 100.0, "{w} {:?}: {:?} off {:?}", coup, edges, off);
     }
 }
+
+/// A 1 kHz sine of 1 Vpp at 312.5 MSa/s (four channels at the full rate), with glitches of +-50 to 70 mV every 4 to
+/// 6 us, each half `width` samples wide (a pseudo-random train, seed `seed`), as the built-in generator shows them.
+/// Cut out as the hardware reads a frame at 20 us/div that it fired on the falling slope: 125,000 samples, the trigger
+/// point at sample 62,500 the first crossing of the level 0 V upwards after the rising comparator armed (below
+/// -60 mV, 0.3 div at 200 mV/div) once the sine has fallen through the level. Returns the frame and how many samples
+/// its trigger point lies after that falling crossing.
+fn noisy_sine_fired_on_the_fall(seed: u64, width: usize) -> (Frame, usize) {
+    let dt = 1.0 / 312.5e6;
+    // the sine falls through 0 V at sample 200,000
+    let n = 400_000;
+    let mut v: Vec<f32> = (0..n)
+        .map(|i| {
+            (0.5 * ((i as f64 - 200_000.0) * dt * 1e3 * std::f64::consts::TAU + std::f64::consts::PI).sin()) as f32
+        })
+        .collect();
+    let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    let mut next = |k: u64| {
+        x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        (x >> 33) % k
+    };
+    let mut i = next(1250) as usize;
+    while i + 2 * width < n {
+        // a glitch rings: one half up, one down, in either order
+        let a = (50 + next(21)) as f32 * 1e-3 * if next(2) == 0 { 1.0 } else { -1.0 };
+        v[i..i + width].iter_mut().for_each(|y| *y += a);
+        v[i + width..i + 2 * width].iter_mut().for_each(|y| *y -= a);
+        i += 1250 + next(625) as usize;
+    }
+    // the comparators: the first rising edge (hysteresis 60 mV) after the fall
+    let fired = oos_dsp::edges::trigger_edges(&v[200_000..300_000], 0.0, 0.06)
+        .into_iter()
+        .find(|e| e.rising)
+        .expect("the noise fires the rising comparator on the fall");
+    let pre = 200_000 + fired.t.ceil() as usize;
+    let ch = std::array::from_fn(|c| if c == 0 { v[pre - 62_500..pre + 62_500].to_vec() } else { vec![0.0; 125_000] });
+    (Frame { pre: 62_500, dt, ch, full_rate: true, ..Frame::default() }, pre - 200_000)
+}
+
+/// 20 us/div, four channels (312.5 MSa/s is their full rate), CH1 at 200 mV/div, Peak (at the full rate a plain
+/// frame), edge rising at 0 V on CH1, DC.
+fn auto_sweep_model() -> Model {
+    let mut m = model(2e-5, false, false);
+    (m.ch[0].vscale, m.acq) = (10, AcqMode::Peak);
+    m.ch.iter_mut().for_each(|c| c.on = true);
+    assert!(!crate::wave::drawn_as_record(&Frame { dt: 1.0 / 312.5e6, ..Frame::default() }, &m));
+    m
+}
+
+// Break it catches (Auto sweep, noise above the trigger hysteresis): a full-rate frame the hardware fired on the
+// falling slope of a slow sine, its falling crossing more than the near window's column from the trigger point, drawn
+// at the trigger point as a frame of the timeout (a second, mirrored trace through the trigger point), by the workers
+// on the decoded frame or on its codes, or by the record path where its smoothing shows no edge of the set direction;
+// glitches of 13 and 32 ns a half, which the smoothing to a screen column hides.
+#[test]
+fn an_auto_frame_fired_on_the_other_slope_by_noise_is_not_drawn() {
+    let m = auto_sweep_model();
+    assert_eq!(m.trig_mode, TrigMode::Auto);
+    let col = (m.time_per_div() as f64 * HDIV as f64 / 970.0 / (1.0 / 312.5e6)).floor() as usize;
+    let (mut far, mut frames, mut records) = (0, 0, 0);
+    for width in [4, 10] {
+        for seed in 0..12 {
+            let (f, after) = noisy_sine_fired_on_the_fall(seed, width);
+            frames += 1;
+            far += usize::from(after > col + 16);
+            let src = &f.ch[0];
+            let t = refine_edge(&m, &f, col, |e| oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true));
+            assert!(
+                t.wrong && !t.triggered,
+                "width {width} seed {seed}: drawn, {after} samples after the fall {:?}",
+                t.class
+            );
+            let mut ph = Phosphor::new(970, 448);
+            assert!(!draw_frame(&mut ph, &m, &f, None) && ph.map[0].iter().all(|&x| x == 0), "{width} {seed}: drawn");
+            // the workers' codes path, on the read-out words of the four channels
+            let (bytes, fb, s, p) = frames_of(0xf, 125_000, 1, &|_, c, i| if c == 0 { src[i] as f64 } else { 0.0 });
+            let mut g = Frame::default();
+            let lay = crate::board::dho::hw::codes_into(&bytes[..fb], &s, &p, 0, &mut g).expect("raw frame");
+            assert_eq!((g.pre, g.full_rate), (f.pre, true));
+            let mut ph = Phosphor::new(970, 448);
+            let drawn = draw_frame_codes(&mut ph, &m, &g, &bytes[..fb], &lay, None);
+            assert!(drawn == Some(false) && ph.map[0].iter().all(|&x| x == 0), "{width} {seed}: drawn from the codes");
+            let window = m.time_per_div() as f64 * HDIV as f64;
+            // the record path smooths to one of its 3600 points (17 samples), where a glitch of 10 samples a half
+            // can still arm and fire the comparators of the set direction at the trigger point: it then keeps that
+            // edge, as before. Where it sees no such edge it decides as the workers.
+            let rec = crate::wave::trigger_point(&f, &m, 3600, window, -window / 2.0);
+            let own = (window / 3600.0 / f.dt).floor() as usize;
+            let seen = oos_dsp::edges::near::edge_smooth(
+                src,
+                f.pre,
+                EdgeSeek::new(0.0, 0.06, true, false, 31_250, own).near(crate::wave::near_col(window / f.dt)),
+                |_| true,
+            )
+            .0;
+            assert_eq!(rec, seen, "width {width} seed {seed}: the record path");
+            records += usize::from(rec.is_none());
+        }
+    }
+    // the case of the fault: most frames fire microseconds after the fall, beyond the old `near`
+    assert!(far * 2 > frames, "{far} of {frames} frames beyond the trigger point's column");
+    assert!(records * 2 > frames, "the record path decided {records} of {frames} frames as the workers");
+}
+
+// Break it catches: an Auto frame of the timeout left out (a flat source at, or away from, the level; a slow clean
+// sine whose falling crossing lies 300 samples from the trigger point), a frame of the set slope left out, Normal and
+// Single no longer leaving out a frame of the other slope, or the fast path of a frame with its edge near the trigger
+// point running more searches than the one, a frame without one a search over more than `NEAR_PAD` samples of the
+// raw samples or the wide search.
+#[test]
+fn auto_timeout_frames_stay_and_normal_and_single_keep_their_rule() {
+    let m = auto_sweep_model();
+    let dt = 1.0 / 312.5e6;
+    let col = (m.time_per_div() as f64 * HDIV as f64 / 970.0 / dt).floor() as usize;
+    let frame = |sig: &dyn Fn(usize) -> f64| Frame {
+        pre: 62_500,
+        dt,
+        ch: std::array::from_fn(|c| (0..125_000).map(|i| if c == 0 { sig(i) as f32 } else { 0.0 }).collect()),
+        full_rate: true,
+        ..Frame::default()
+    };
+    // a sine of 1 Vpp at `hz` that crosses 0 V `d` samples after the trigger point, falling (`s` -1) or rising (+1)
+    let sine = |hz: f64, s: f64, d: f64| {
+        move |i: usize| s * 0.5 * ((i as f64 - 62_500.0 - d) * dt * hz * std::f64::consts::TAU).sin()
+    };
+    let noise = |i: usize| ((i as u64).wrapping_mul(2654435761) % 1000) as f64 * 6e-6 - 3e-3;
+    // the searches `refine_edge` runs: (span, smoothing)
+    let run = |m: &Model, f: &Frame| {
+        let mut seen = Vec::new();
+        let src = &f.ch[0];
+        let t = refine_edge(m, f, col, |e| {
+            seen.push((e.span, e.l));
+            oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true)
+        });
+        (t, seen)
+    };
+    let narrow = oos_dsp::edges::near::near_span(crate::wave::near_col(m.time_per_div() as f64 * HDIV as f64 / dt));
+    let pad = oos_dsp::edges::near::NEAR_PAD;
+    for (what, f) in [
+        ("flat at the level", frame(&noise)),
+        ("flat away from the level", frame(&|i| 0.3 + noise(i))),
+        ("a clean fall 300 samples on", frame(&sine(1e3, -1.0, 300.0))),
+    ] {
+        let (t, seen) = run(&m, &f);
+        assert!(!t.wrong && !t.triggered && t.ti == f.pre as f64, "{what}: {seen:?}");
+        let mut ph = Phosphor::new(970, 448);
+        draw_frame(&mut ph, &m, &f, None);
+        assert!(ph.map[0].iter().any(|&x| x > 0), "Auto, {what}: left out");
+        // beyond today's two searches of the near window only the raw ones of `NEAR_PAD` samples, and the wide
+        // search only where the near window holds a crossing of the other direction
+        let wide = what != "flat away from the level";
+        assert!(
+            seen.iter().all(|&(span, l)| span <= narrow && (l > 1 || span <= pad) || wide && span > narrow),
+            "{what}: {seen:?}"
+        );
+        assert!(seen.len() <= 2 + usize::from(wide) + 2, "{what}: {seen:?}");
+    }
+    // the set slope near the trigger point, armed within the near window (50 kHz): the one search, as before; a slow
+    // one (1 kHz) arms outside it and is drawn at the trigger point as before, after two raw searches
+    let (t, seen) = run(&m, &frame(&sine(5e4, 1.0, 0.0)));
+    assert!(!t.wrong && t.triggered && seen.len() == 1, "{seen:?}");
+    let (t, seen) = run(&m, &frame(&sine(1e3, 1.0, 0.0)));
+    assert!(!t.wrong && t.ti == 62_500.0 && seen.iter().all(|&(span, l)| span <= narrow && (l > 1 || span <= pad)));
+    assert!(seen.len() <= 4, "{seen:?}");
+    // Normal and Single: every frame was triggered; the clean fall is the other slope and is left out, the rise drawn
+    for mode in [TrigMode::Normal, TrigMode::Single] {
+        let m = Model { trig_mode: mode, ..m.clone() };
+        let (t, _) = run(&m, &frame(&sine(1e3, -1.0, 300.0)));
+        assert!(t.wrong && !t.triggered, "{mode:?}: the fall drawn");
+        let (t, seen) = run(&m, &frame(&sine(5e4, 1.0, 0.0)));
+        assert!(!t.wrong && t.triggered && seen.len() == 1, "{mode:?}: {seen:?}");
+        // a noisy fall whose glitches (40 samples a half) the smoothing shows near the trigger point
+        let (t, _) = run(&m, &noisy_sine_fired_on_the_fall(3, 40).0);
+        assert!(t.wrong, "{mode:?}: the noisy fall drawn");
+    }
+}

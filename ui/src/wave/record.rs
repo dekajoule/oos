@@ -223,7 +223,8 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
     // the only crossing nearby is of the other slope: the hardware fired on it, the trace would draw mirrored; the fast
     // path rejects the frame the same way (`drawpipe::refine_edge`)
     let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
-    if other_slope(m, (rising, either), near_only, (seek, narrow), (found, any), near, &mut refine) {
+    let modes = (near_only, f.full_rate);
+    if other_slope(m, (rising, either), modes, (seek, narrow), (found, any), near, &mut refine) {
         return None;
     }
     found.or(trig_point_stands(m, f).then_some(f.pre as f64))
@@ -232,32 +233,42 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
 /// Whether the hardware fired on the other slope: no edge of the set direction (`e` None) where the search looked, but
 /// one of the other direction. In Normal and Single every frame was triggered, so one within half a screen is the one
 /// it fired on (on a slow slope the comparator fires hundreds of samples from the level crossing, #580); in Auto only
-/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own. `seek` is the wide search,
-/// `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine` runs a search. Shared by
-/// `edge_near` and `drawpipe::refine_edge`.
+/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own, unless the frame was read at
+/// the full rate (`full_rate`) and its samples cross the level in the set direction at the trigger point: the hardware
+/// fired there, so it is decided as in Normal (noise above the hysteresis on a slow slope, trigger.md 7).
+/// `seek` is the wide search, `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine`
+/// runs a search. Shared by `edge_near` and `drawpipe::refine_edge`.
 pub fn other_slope(
     m: &Model,
     (rising, either): (bool, bool),
-    near_only: bool,
+    (near_only, full_rate): (bool, bool),
     (seek, narrow): (EdgeSeek, EdgeSeek),
     (e, any): (Option<f64>, Option<oos_dsp::edges::Edge>),
     near: impl Fn(f64) -> bool,
     refine: &mut impl FnMut(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>),
 ) -> bool {
-    let triggered_frame = m.trig_mode != TrigMode::Auto;
-    let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>)| {
-        e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (triggered_frame || near(n.t)))
+    let normal = m.trig_mode != TrigMode::Auto;
+    let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>), fired: bool| {
+        e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (fired || near(n.t)))
     };
+    if !near_only {
+        return other((e, any), normal);
+    }
+    if e.is_some() || either {
+        return false;
+    }
     // the near search saw the near window only, where the comparators of a slow slope need not arm: a crossing of the
     // other direction there (without hysteresis) is decided as on the wide search, over half a screen
-    if near_only {
-        e.is_none()
-            && !either
-            && refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some()
-            && other(refine(seek))
-    } else {
-        other((e, any))
-    }
+    let seen = refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some();
+    // Auto: a frame read at the full rate whose samples, unsmoothed and without hysteresis, cross the level in the set
+    // direction within `NEAR_PAD` samples of the trigger point was fired there by the hardware (at the full rate the
+    // trigger point is the sample it fired on, trigger.md 7), not by the timeout, which lands anywhere on the signal;
+    // a crossing back within that span stands for `seen` (a spike of noise the smoothing hides). Searches of a few dozen
+    // samples, and only on a frame without an edge near the trigger point
+    let raw = EdgeSeek { hyst: 0.0, l: 1, span: narrow.span.min(oos_dsp::edges::near::NEAR_PAD), ..narrow };
+    let fired = !normal && full_rate && refine(EdgeSeek { rising, ..raw }).0.is_some();
+    let back = fired && !seen && refine(EdgeSeek { rising: !rising, ..raw }).0.is_some();
+    (seen || back) && other(refine(seek), normal || fired)
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the

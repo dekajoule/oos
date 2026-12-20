@@ -20,8 +20,8 @@ pub struct Trigger {
     pub class: Option<(usize, f64)>,
     pub triggered: bool,
     /// the hardware fired on the other slope: no edge of the set direction within half a screen, but one of the other
-    /// direction (in Auto: at the trigger point) — a slow, noisy signal, #581. The frame is not drawn: at its trigger point it
-    /// would show the mirrored slope.
+    /// direction (in Auto: at the trigger point, or anywhere there on a full-rate frame the hardware fired on) — a slow,
+    /// noisy signal, #581. The frame is not drawn: at its trigger point it would show the mirrored slope.
     pub wrong: bool,
 }
 
@@ -70,9 +70,9 @@ pub fn refine_edge(
         // Normal and Single: every frame was triggered, so with no edge of the set direction within half a screen an
         // edge of the other direction there is the one it fired on (on a slow slope the comparator fires hundreds of
         // samples from the level crossing, #580); Auto: only one at the trigger point, as a frame of the timeout has
-        // no edge of its own
-        let wrong =
-            crate::wave::other_slope(m, (rising, either), near_only, (seek, narrow), (e, any), near, &mut refine);
+        // no edge of its own, unless a full-rate frame shows that the hardware fired at its trigger point
+        let modes = (near_only, f.full_rate);
+        let wrong = crate::wave::other_slope(m, (rising, either), modes, (seek, narrow), (e, any), near, &mut refine);
         (e, Some(class), wrong)
     };
     // the hardware point stands where the samples show no crossing (`wave::trig_point_stands`, as `wave::edge_near`)
