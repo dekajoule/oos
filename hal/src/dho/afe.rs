@@ -531,6 +531,10 @@ impl Afe {
         self.bf(0x33, 0, 8, ((a & 0xf) | (b & 0xf) << 4) as i64);
         self.w(o, 0x33);
     }
+    /// Writes the whole buffer trim word r33 (the word the chip had before `cz_buf` changed its low byte).
+    pub fn buf_word(&mut self, o: &mut Vec<Op>, word: u16) {
+        self.set(o, 0x33, word as i64);
+    }
     /// Offset DAC on/off (r27 bits 15 and 7).
     pub fn dac_enable(&mut self, o: &mut Vec<Op>, en: bool) {
         self.bf(0x27, 7, 1, en as i64);

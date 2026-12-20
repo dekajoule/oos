@@ -641,8 +641,17 @@ fn zero_pn(hw: &mut dyn CalHw, a: &mut Afe, mux: bool) -> (i32, i32) {
 }
 
 /// AFE zero calibration of one channel (self-cal.md 3.1): the 20 ints of its `cal_afe_zero` record, starting from
-/// `old` (slots a configuration does not reach keep their value).
+/// `old` (slots a configuration does not reach keep their value). The item sets the buffer trim r33 for its
+/// measurements; the word the chip had (`a`'s shadow, the efuse word from the start) is written back at its end, also
+/// when it stops with an error, so the zero codes measured afterwards fit the chip's own state.
 pub fn afe_zero(hw: &mut dyn CalHw, a: &mut Afe, old: [i32; 20]) -> Result<[i32; 20], String> {
+    let word = a.reg(0x33);
+    let z = afe_zero_passes(hw, a, old);
+    run(hw, a, |a, o| a.buf_word(o, word));
+    z
+}
+
+fn afe_zero_passes(hw: &mut dyn CalHw, a: &mut Afe, old: [i32; 20]) -> Result<[i32; 20], String> {
     let ch = a.ch;
     let mut z = old;
     run(hw, a, |a, o| {
@@ -1054,6 +1063,11 @@ mod tests {
         slope: f64,
         zero: f64,
         writes: usize,
+        /// every word written to r33, in order
+        buf: Vec<u16>,
+        /// `cancelled` answers true from this call on (0: never)
+        cancel_from: usize,
+        polls: usize,
     }
 
     impl Model {
@@ -1061,7 +1075,7 @@ mod tests {
             let thr = [(0x23, 1500), (0x26, 600), (0x35, 70), (0x29, 70), (0x07, 40), (0x27, 180), (0x06, 30)]
                 .into_iter()
                 .collect();
-            Model { regs: [0; 0x40], last: 0, thr, slope, zero, writes: 0 }
+            Model { regs: [0; 0x40], last: 0, thr, slope, zero, writes: 0, buf: Vec::new(), cancel_from: 0, polls: 0 }
         }
         /// The search index the last trim write stands for.
         fn index(&self) -> i32 {
@@ -1093,6 +1107,9 @@ mod tests {
                         self.last = reg;
                     }
                     self.writes += 1;
+                    if reg == 0x33 {
+                        self.buf.push(val);
+                    }
                 }
             }
         }
@@ -1108,6 +1125,10 @@ mod tests {
             Some((ADC_ZERO + self.slope * (self.regs[0x28] as f64 - self.zero)).clamp(0.0, 65535.0))
         }
         fn sleep_ms(&mut self, _ms: u32) {}
+        fn cancelled(&mut self) -> bool {
+            self.polls += 1;
+            self.cancel_from != 0 && self.polls >= self.cancel_from
+        }
         fn configure(&mut self, ch: usize, _bw: u32) -> Result<Afe, String> {
             Ok(Afe::new(ch))
         }
@@ -1141,6 +1162,43 @@ mod tests {
         // SGA threshold 180 >= 128: (0, ~52); MUX threshold 30 < 128: (0, ~97) with the swapped MUX mapping
         assert!(z[3] == 0 && (z[4] - 52).abs() <= 1 && z[5] == 0 && (z[6] - 97).abs() <= 1, "sga/mux {:?}", &z[3..7]);
         assert_eq!(m.regs[0x28], 0, "the offset DAC is not touched");
+    }
+
+    /// An AFE whose r33 holds a word of its own (as after the power-on efuse read), not the 0x88 the item sets.
+    fn afe_with_buf_word(low: i32, high: i32) -> Afe {
+        let mut a = Afe::new(0);
+        a.cz_buf(&mut Vec::new(), low, high);
+        a
+    }
+
+    // Breaks it catches: the item leaves the buffer trim at 0x88, so every zero code measured afterwards fits that
+    // session only (the zero moved by 0.19 div from one start to the next); a restore only on success; a restore of
+    // the 0x88 the item set instead of the word the chip had.
+    #[test]
+    fn afe_zero_writes_the_buffer_trim_word_back() {
+        let word = afe_with_buf_word(0xc, 0x5).reg(0x33);
+        assert_eq!(word, 0x5c);
+        let mut m = Model::new(1.0, 32768.0);
+        let mut a = afe_with_buf_word(0xc, 0x5);
+        afe_zero(&mut m, &mut a, [0; 20]).unwrap();
+        // 0x88 for the measurements, then the word the chip had, last of all writes to r33
+        assert_eq!(m.buf, [0x88, word]);
+        assert_eq!((m.regs[0x33], a.reg(0x33)), (word, word));
+    }
+
+    #[test]
+    fn afe_zero_writes_the_buffer_trim_word_back_when_it_stops() {
+        let word = afe_with_buf_word(0x3, 0xa).reg(0x33);
+        // polled once per configuration: cancelled before the first, after the first, after the second
+        for cancel_from in [1, 2, 3] {
+            let mut m = Model::new(1.0, 32768.0);
+            m.cancel_from = cancel_from;
+            let mut a = afe_with_buf_word(0x3, 0xa);
+            let err = afe_zero(&mut m, &mut a, [0; 20]).unwrap_err();
+            assert_eq!(err, "cancelled");
+            assert_eq!(m.buf, [0x88, word], "cancelled at poll {cancel_from}");
+            assert_eq!((m.regs[0x33], a.reg(0x33)), (word, word));
+        }
     }
 
     #[test]
