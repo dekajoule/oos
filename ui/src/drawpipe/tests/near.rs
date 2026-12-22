@@ -192,13 +192,27 @@ fn filtered_trigger_path_at(w: usize) {
 /// -60 mV, 0.3 div at 200 mV/div) once the sine has fallen through the level. Returns the frame and how many samples
 /// its trigger point lies after that falling crossing.
 fn noisy_sine_fired_on_the_fall(seed: u64, width: usize) -> (Frame, usize) {
+    let (f, after) = noisy_sine_fired(seed, width, (false, true), (0.0, 0.06));
+    (f, after as usize)
+}
+
+/// As `noisy_sine_fired_on_the_fall`, the sine rising (`rise_sine`) or falling through 0 V, fired by the comparator of
+/// the direction `rising` with the `level` and hysteresis `band` of the hardware (which the samples' volts need not
+/// match, trigger.md 2.3 and 8): on the other slope its first edge after the sine's crossing, on the sine's own slope
+/// its first edge from 160 us before it. Returns the frame and how many samples its trigger point lies after the
+/// sine's crossing.
+fn noisy_sine_fired(
+    seed: u64,
+    width: usize,
+    (rise_sine, rising): (bool, bool),
+    (level, band): (f32, f32),
+) -> (Frame, isize) {
     let dt = 1.0 / 312.5e6;
-    // the sine falls through 0 V at sample 200,000
+    // the sine crosses 0 V at sample 200,000
     let n = 400_000;
+    let phase = if rise_sine { 0.0 } else { std::f64::consts::PI };
     let mut v: Vec<f32> = (0..n)
-        .map(|i| {
-            (0.5 * ((i as f64 - 200_000.0) * dt * 1e3 * std::f64::consts::TAU + std::f64::consts::PI).sin()) as f32
-        })
+        .map(|i| (0.5 * ((i as f64 - 200_000.0) * dt * 1e3 * std::f64::consts::TAU + phase).sin()) as f32)
         .collect();
     let mut x = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     let mut next = |k: u64| {
@@ -213,14 +227,15 @@ fn noisy_sine_fired_on_the_fall(seed: u64, width: usize) -> (Frame, usize) {
         v[i + width..i + 2 * width].iter_mut().for_each(|y| *y -= a);
         i += 1250 + next(625) as usize;
     }
-    // the comparators: the first rising edge (hysteresis 60 mV) after the fall
-    let fired = oos_dsp::edges::trigger_edges(&v[200_000..300_000], 0.0, 0.06)
+    // the comparator: its first edge after the other slope's crossing, or on the sine's own slope
+    let from = if rise_sine == rising { 150_000 } else { 200_000 };
+    let fired = oos_dsp::edges::trigger_edges(&v[from..from + 100_000], level, band)
         .into_iter()
-        .find(|e| e.rising)
-        .expect("the noise fires the rising comparator on the fall");
-    let pre = 200_000 + fired.t.ceil() as usize;
+        .find(|e| e.rising == rising)
+        .expect("the comparator fires");
+    let pre = from + fired.t.ceil() as usize;
     let ch = std::array::from_fn(|c| if c == 0 { v[pre - 62_500..pre + 62_500].to_vec() } else { vec![0.0; 125_000] });
-    (Frame { pre: 62_500, dt, ch, full_rate: true, ..Frame::default() }, pre - 200_000)
+    (Frame { pre: 62_500, dt, ch, full_rate: true, ..Frame::default() }, pre as isize - 200_000)
 }
 
 /// 20 us/div, four channels (312.5 MSa/s is their full rate), CH1 at 200 mV/div, Peak (at the full rate a plain
@@ -395,11 +410,11 @@ fn a_filtered_auto_trigger_keeps_the_timeout_rule() {
 }
 
 // Break it catches: an Auto frame of the timeout left out because its samples cross the level in the set direction
-// near its trigger point without having fired the comparator: noise smaller than the hysteresis crossing the level at
-// the trigger point of a clean slow fall (the comparator never armed), and a crossing that did fire it but lies 30
-// samples from the trigger point (a frame of the timeout landing next to one; the trigger point of a fired frame is
-// its firing sample, trigger.md 7). Before, any crossing without hysteresis within `NEAR_PAD` samples counted as
-// fired. Normal leaves the clean fall out as before.
+// near its trigger point without having fired the comparator: noise smaller than half the hysteresis (`FIRED_BAND`)
+// crossing the level at the trigger point of a clean slow fall (the comparator never armed), and a crossing that did
+// fire it but lies more than `FIRED_AT` samples from the trigger point (a frame of the timeout landing next to one).
+// Before, any crossing without hysteresis within `NEAR_PAD` samples counted as fired. Normal leaves the clean fall out
+// as before.
 #[test]
 fn an_auto_frame_with_a_crossing_that_did_not_fire_stays() {
     let m = auto_sweep_model();
@@ -429,8 +444,8 @@ fn an_auto_frame_with_a_crossing_that_did_not_fire_stays() {
         assert!(ph.map[0].iter().any(|&x| x > 0), "Auto, {what}: not drawn from the codes");
         run(&Model { trig_mode: TrigMode::Normal, ..m.clone() })
     };
-    // a 1 kHz sine of 1 Vpp falling through 0 V 300 samples after the trigger point (+3 mV there), +-10 mV of noise
-    // from sample to sample: it crosses the level both ways at every sample, a sixth of the 60 mV hysteresis
+    // a 1 kHz sine of 1 Vpp falling through 0 V 300 samples after the trigger point (+3 mV there), +-25 mV of noise
+    // from sample to sample: it crosses the level both ways at every sample, less than half the 60 mV hysteresis
     let fall = Frame {
         pre: 62_500,
         dt,
@@ -438,23 +453,101 @@ fn an_auto_frame_with_a_crossing_that_did_not_fire_stays() {
             (0..125_000)
                 .map(|i| {
                     let v = -0.5 * ((i as f64 - 62_800.0) * dt * 1e3 * std::f64::consts::TAU).sin();
-                    (if c == 0 { v + if i % 2 == 0 { 0.01 } else { -0.01 } } else { 0.0 }) as f32
+                    (if c == 0 { v + if i % 2 == 0 { 0.025 } else { -0.025 } } else { 0.0 }) as f32
                 })
                 .collect()
         }),
         full_rate: true,
         ..Frame::default()
     };
-    assert!(up(&fall, 1, 0.0).is_some() && up(&fall, pad, 0.06).is_none(), "the noise crosses, it does not fire");
-    assert!(check("noise below the hysteresis", &fall).wrong, "Normal: the fall drawn");
-    // the noisy frames fired on the fall, their trigger point moved 30 samples off the crossing that fired
+    let band = 0.06 * crate::wave::FIRED_BAND;
+    assert!(up(&fall, 1, 0.0).is_some() && up(&fall, pad, band).is_none(), "the noise crosses, it does not fire");
+    assert!(up(&fall, 31_250, band).is_none_or(|t| (t - 62_500.0).abs() > crate::wave::FIRED_AT), "armed near pre");
+    assert!(check("noise below half the hysteresis", &fall).wrong, "Normal: the fall drawn");
+    // the noisy frames fired on the fall, their trigger point moved beyond `FIRED_AT` from the crossing that fired
+    let off = crate::wave::FIRED_AT as isize + 40;
     for seed in 0..6 {
-        for d in [-30, 30] {
+        for d in [-off, off] {
             let (mut f, _) = noisy_sine_fired_on_the_fall(seed, 4);
             f.pre = (f.pre as isize + d) as usize;
-            let near = |t: Option<f64>, r: f64| t.is_some_and(|t| (t - f.pre as f64).abs() <= r);
-            assert!(near(up(&f, pad, 0.0), pad as f64) && !near(up(&f, pad, 0.0), crate::wave::FIRED_AT));
+            assert!(up(&f, pad, 0.0).is_none_or(|t| (t - f.pre as f64).abs() > crate::wave::FIRED_AT), "{seed} {d}");
             check(&format!("seed {seed}, {d} samples off"), &f);
+        }
+    }
+}
+
+/// Whether the workers leave frame `f` out under `m`, on the decoded frame and on its codes (they must agree).
+fn left_out(m: &Model, f: &Frame, what: &str) -> bool {
+    let col = (m.time_per_div() as f64 * HDIV as f64 / 970.0 / f.dt).floor() as usize;
+    let src = &f.ch[0];
+    let t = refine_edge(m, f, col, |e| oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true));
+    let mut ph = Phosphor::new(970, 448);
+    draw_frame(&mut ph, m, f, None);
+    let drawn = ph.map[0].iter().any(|&x| x > 0);
+    assert_eq!(t.wrong, !drawn, "{what}: {:?}", t.class);
+    let (bytes, fb, s, p) = frames_of(0xf, 125_000, 1, &|_, c, i| if c == 0 { src[i] as f64 } else { 0.0 });
+    let mut g = Frame::default();
+    let lay = crate::board::dho::hw::codes_into(&bytes[..fb], &s, &p, 0, &mut g).expect("raw frame");
+    g.pre = f.pre;
+    let mut ph = Phosphor::new(970, 448);
+    draw_frame_codes(&mut ph, m, &g, &bytes[..fb], &lay, None);
+    assert_eq!(ph.map[0].iter().any(|&x| x > 0), drawn, "{what}: the codes decide otherwise");
+    t.wrong
+}
+
+// Break it catches (the unit's case, trigger.md 7): an Auto frame fired on the other slope by noise drawn because its
+// trigger point is not the sample the samples show the comparator firing on: up to 48 samples before or after that
+// crossing, or a comparator whose level and band differ from those in the samples' volts (8 mV off, 20 % narrower or
+// wider). On the unit a window of 4 samples with the full band recognised none of these frames; the test counts those
+// that rule would miss here.
+#[test]
+fn an_auto_frame_fired_on_the_other_slope_off_its_trigger_point_is_not_drawn() {
+    let m = auto_sweep_model();
+    let (mut frames, mut missed) = (0, 0);
+    for (level, band) in [(0.0, 0.06), (0.008, 0.048), (-0.008, 0.048), (0.008, 0.072), (-0.008, 0.072)] {
+        for seed in 0..6 {
+            for d in [-48isize, -12, 0, 12, 48] {
+                let (mut f, _) = noisy_sine_fired(seed, 4, (false, true), (level, band));
+                f.pre = (f.pre as isize + d) as usize;
+                frames += 1;
+                // 4 samples, the full band: the nearest armed crossing of the samples
+                let s = EdgeSeek::new(0.0, 0.06, true, false, 31_250, 1);
+                let full = oos_dsp::edges::near::edge_smooth_near(&f.ch[0], f.pre, s, |_| true).0;
+                missed += usize::from(full.is_none_or(|t| (t - f.pre as f64).abs() > 4.0));
+                assert!(left_out(&m, &f, &format!("{level} V {band} V seed {seed} {d} samples off")));
+            }
+        }
+    }
+    assert!(missed * 2 > frames, "the 4-sample rule missed {missed} of {frames}");
+}
+
+// Break it catches: a frame that fired on the set slope left out, with either slope set (a falling slope chosen by
+// the user is decided as the rising one): the noisy sine of the set direction, fired by its comparator at its
+// crossing (also with the comparator's level and band off the samples', and the trigger point up to 48 samples off),
+// is drawn in Auto, Normal and Single; in Auto the one of the other direction, fired by the set comparator on noise,
+// is left out (Normal and Single keep their smoothed gate, which glitches this narrow pass: the known gap of #1235).
+#[test]
+fn a_frame_fired_on_the_set_slope_is_drawn_with_either_slope_set() {
+    for slope in [Slope::Rise, Slope::Fall] {
+        let rising = slope == Slope::Rise;
+        for mode in [TrigMode::Auto, TrigMode::Normal, TrigMode::Single] {
+            let m = Model { slope, trig_mode: mode, ..auto_sweep_model() };
+            for (level, band) in [(0.0, 0.06), (0.008, 0.048), (-0.008, 0.072)] {
+                for seed in 0..4 {
+                    for d in [-48isize, 0, 48] {
+                        let what = format!("{slope:?} {mode:?} {level} V {band} V seed {seed} {d} off");
+                        let (mut f, _) = noisy_sine_fired(seed, 4, (rising, rising), (level, band));
+                        f.pre = (f.pre as isize + d) as usize;
+                        assert!(!left_out(&m, &f, &what), "{what}: the set slope left out");
+                        if mode != TrigMode::Auto {
+                            continue;
+                        }
+                        let (mut f, _) = noisy_sine_fired(seed, 4, (!rising, rising), (level, band));
+                        f.pre = (f.pre as isize + d) as usize;
+                        assert!(left_out(&m, &f, &what), "{what}: the other slope drawn");
+                    }
+                }
+            }
         }
     }
 }

@@ -410,29 +410,34 @@ set direction within half a screen but one of the other direction, the fast path
 Normal and Single, where every frame was triggered (`drawpipe::Trigger::wrong`); at `pre` it would show the mirrored
 slope. In Auto only such an edge at `pre` counts, as a frame of the timeout has no edge of its own; a frame without any
 edge is drawn as before. A frame read at the full rate as samples with DC trigger coupling is the exception: its `pre`
-is the sample the comparator fired on (below), so where its samples show that comparator firing at `pre`, the frame is
-decided as in Normal. Firing means, as in 2.3: the samples, unsmoothed, cross the level in the set direction within 4
-samples of `pre` (`wave::FIRED_AT`, assumed: a sample for the crossing between two samples, the rest margin; the share
-of full-rate frames off the edge was about 0 %, below), after they were beyond the level -+ the hysteresis with no
-crossing of the level since (the comparator armed). A crossing of noise smaller than the hysteresis did not fire it, nor
-does a crossing farther from `pre`. A crossing back within 64 samples also stands for the crossing of the other
-direction in the near window (a glitch narrower than the smoothing). Every other frame keeps the rule above: with AC, LF
-or HF reject (2.5) the comparators decide on a filtered signal the samples do not hold, and a frame of the live
-compression (k > 1) holds min/max pairs that straddle the level wherever the signal is within their spread of it. A
-frame of the timeout lands anywhere on the signal and cannot be told apart where the signal itself fires the comparator
-within 4 samples of its `pre`; with the other slope alone within half a screen it is then left out too. That needs noise
-larger than the hysteresis at the level: on the signal below, a firing crossing every 4 to 6 us during the about 25 us
-of each period near the level on the falling side, so about one frame of the timeout in 7000 (9 samples in 1500, 25 us
-in 1000 us; estimated, not measured), on a signal the hardware fires on anyway; what is lost is that one picture, which
-would show the other slope at `pre`, the mirrored trace this rule removes. Seen on a DHO924S before the change: a 1 kHz
-sine of 1 Vpp from the built-in generator on CH1 at 200 mV/div, edge rising at 0 V, DC, noise reject off, Auto, four
-channels (312.5 MSa/s, the full rate) at 100 us/div and faster showed a second, falling trace through the trigger point,
-often doubled about 7 us apart: glitches of +-50 to 70 mV every 4 to 6 us, more than the hysteresis of 0.3 div, fire the
+lies next to the crossing the comparator fired on (below), so where its samples show that comparator firing next to
+`pre`, the frame is decided as in Normal. Firing means, as in 2.3: the samples, unsmoothed, cross the level in the set
+direction within 64 samples of `pre` (`wave::FIRED_AT`), after they were beyond the level -+ half the hysteresis
+(`wave::FIRED_BAND`) with no crossing of the level since (the comparator armed). A crossing of noise smaller than half
+the hysteresis did not fire it, nor does a crossing farther from `pre`. The window is what the unit showed: with 64
+samples (and any crossing, without the band) the frames fired on the other slope at 20 us/div were all left out (0 of 32
+screenshots with the mirrored trace against 30 of 32 before), with 4 samples and the full band none (27 of 32 against 28
+of 32 on main, 2026-12-22). Where within the window the comparator fires is not yet verified on hardware: the share of
+frames off the edge was measured at the resolution of a screen column (below), and the units of `pre`, the pre-sample
+compensation (section 4) and the sample delays of the channels (`cold-boot.md` 3.10) may each move it by samples. The
+half band is assumed: the comparators compare codes of their own level and band (2.3), whose match to the samples' volts
+is open (section 8, item 5). A crossing back within 64 samples also stands for the crossing of the other direction in
+the near window (a glitch narrower than the smoothing). Every other frame keeps the rule above: with AC, LF or HF reject
+(2.5) the comparators decide on a filtered signal the samples do not hold, and a frame of the live compression (k > 1)
+holds min/max pairs that straddle the level wherever the signal is within their spread of it. A frame of the timeout
+lands anywhere on the signal and cannot be told apart where the signal itself fires the comparator within 64 samples of
+its `pre`; with the other slope alone within half a screen it is then left out too. That needs noise larger than half
+the hysteresis at the level: on the signal below, a firing crossing every 4 to 6 us during the about 25 us of each
+period near the level on the falling side, so about one frame of the timeout in 500 (129 samples in 1500, 25 us in 1000
+us; estimated, not measured), on a signal the hardware fires on anyway; what is lost is that one picture, which would
+show the other slope at `pre`, the mirrored trace this rule removes. Seen on a DHO924S before the change: a 1 kHz sine
+of 1 Vpp from the built-in generator on CH1 at 200 mV/div, edge rising at 0 V, DC, noise reject off, Auto, four channels
+(312.5 MSa/s, the full rate) at 100 us/div and faster showed a second, falling trace through the trigger point, often
+doubled about 7 us apart: glitches of +-50 to 70 mV every 4 to 6 us, more than the hysteresis of 0.3 div, fire the
 rising comparator on the falling slope, microseconds from where the sine crosses the level, and the next rising crossing
 (about 510 us away) lies beyond half the screen. Noise reject (0.7 div) or the 20 MHz bandwidth limit hide it; the stock
-firmware draws such frames too. An earlier form of the rule (any crossing in the set direction within 64 samples of
-`pre`, every coupling) removed the trace on the unit at 20 us/div (0 of 32 screenshots against 30 of 32 before); this
-form is tested on the host only (`drawpipe::tests::near`), on a unit not yet verified on hardware.
+firmware draws such frames too. The band and the DC-only rule of this form are tested on the host only
+(`drawpipe::tests::near`), on a unit not yet verified on hardware.
 
 With AC or LF-reject coupling (2.5) the comparators decide on the filtered signal, which the samples do not hold. The
 software level (the set level around the frame mean, `wave::sw_trig_level`) only comes close to it, so a crossing of it
