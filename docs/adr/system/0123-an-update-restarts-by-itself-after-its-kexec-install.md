@@ -32,9 +32,10 @@ that fails); a restart that fails falls back to the message. Evidence:
     it is no evidence for the default.
 - A contributor's DHO924S: 6 of 6 kexec installs with the setting restarted by themselves and confirmed their trial
   (98 to 102 s from the install command to the confirmation).
-- Not yet verified on hardware on a DHO800 (DHO804): no install with the setting has run there. Nothing on the
-  install start's path is model-specific (rcS, `oos-update boot`, the install word; the board start-up is skipped in an
-  install start), but that is assumed, not seen.
+- Verified on the unit, a contributor's DHO804, 2026-12-22, after this record was written: 1 of 1 kexec install without
+  the key, from 0.2.3 to a build with this record's rcS, restarted by itself and confirmed its trial 98 s after the
+  install command. The next power-on, from off, started the new build too (persist mode). Not run there:
+  `update.warm_restart = off`, a handoff from the rollback slot (0.2.3 hands over the whole package), a rollback.
 
 ## Decision
 
@@ -71,8 +72,8 @@ owner accepted the default on 15 December 2026 with the DHO924S runs only.
   1.8 V (`docs/boot.md` lists a warm restart from a card left at 1.8 V as not verified). This record adds no new kind
   of restart; it only makes this one more frequent. A UHS unit that does not start after an update is a reason to look
   here.
-- A DHO800 where the restart fails, hangs or starts the wrong build is a reason to look again; until a run there, the
-  documents say it is not yet verified on hardware on that model.
+- A DHO800 where the restart fails, hangs or starts the wrong build is a reason to look again: one run on one DHO804
+  is all that is known of that series.
 
 ## References
 

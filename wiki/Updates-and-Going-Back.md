@@ -21,8 +21,8 @@ by itself into the new build's trial start, and the new build confirms itself ab
 nothing to do, and no message on the screen. On a DHO924S that took about two to two and a half minutes from the
 install. **Leave the scope on until the new build has confirmed itself** (System > Update shows it): switching it off
 and on before that counts as a failed start of the new build. Stock starts next (in Persist mode too), and the next
-OOS start goes back to the build before, so the update is lost. The automatic restart ran on DHO924S units only so far;
-on a DHO800 it is not yet verified on hardware.
+OOS start goes back to the build before, so the update is lost. The automatic restart ran on DHO924S units and
+once on a DHO804, where the new build had confirmed itself 98 seconds after the install command.
 
 To have the scope wait for you instead, set `update.warm_restart = off` in `/oos/system.conf` (exactly `off`: `OFF`,
 `0`, `false`, `no` or an empty value keep the automatic restart). Then, and also when the

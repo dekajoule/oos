@@ -8,8 +8,8 @@ and its confirmation. **Not yet verified on hardware: the automatic rollback of 
 The kexec trial start (below) ran on the unit (2026-11-08): from `install --execute` to the installed build about 20 s,
 then the power-on as trial start, confirmed. After the install the scope restarts warm into the trial start by itself
 (on by default since 2026-12-15, [ADR 0123](adr/system/0123-an-update-restarts-by-itself-after-its-kexec-install.md)):
-verified on the unit on a DHO924S only, 3 of 3 kexec installs on 2026-12-15 and 6 of 6 on a contributor's DHO924S;
-not yet verified on hardware on a DHO800. `update.warm_restart = off` in `/oos/system.conf` is the way back: the
+verified on the unit on a DHO924S, 3 of 3 kexec installs on 2026-12-15 and 6 of 6 on a contributor's DHO924S, and on a
+contributor's DHO804, 1 of 1 on 2026-12-22. `update.warm_restart = off` in `/oos/system.conf` is the way back: the
 install start then ends at a message to power-cycle. Only the value `off` stops the restart: `OFF`, `0`, `false`, `no`
 and an empty value restart (unlike the on/off keys of oos-ui, which also take `false` and `0`). Acquisition stays off
 in the install kernel. The first kexec run

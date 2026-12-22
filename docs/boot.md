@@ -302,7 +302,7 @@ from `/etc/oos-board` ([porting.md](porting.md)):
    program, with the guarded shell fallback above if disarm fails, so a hanging new build on trial is followed by stock
    at the next power-on (`update.md`), then the start count of 4c. A successful kexec install ends rcS before the clock
    trial and board start-up: it closes the data partition and restarts warm, and that warm start is the first trial
-   ([updates](update.md); verified on the unit on a DHO924S, not yet on a DHO800). With `update.warm_restart = off`,
+   ([updates](update.md); verified on the unit on a DHO924S and a DHO804). With `update.warm_restart = off`,
    or when the restart fails, it waits for a power cycle, and the panel shows what to do in place of a shell prompt
    (`oos-console`, [updates](update.md#trial-start-by-kexec)). A failed install also ends rcS before the experimental
    ADC clock check or board start-up.

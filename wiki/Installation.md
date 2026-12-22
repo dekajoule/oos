@@ -268,7 +268,7 @@ By default OOS is **one-shot**: every start of OOS restores the stock boot, so t
 system**. This is the safe mode for a new installation.
 
 An update through kexec first installs from its kexec start, then restarts by itself into its trial start (verified
-on DHO924S units; not yet verified on hardware on a DHO800). Leave the scope on until the new build has confirmed
+on DHO924S units and, in one run, on a DHO804). Leave the scope on until the new build has confirmed
 itself, about two to two and a half minutes after the install: a power cycle before that counts as a failed start,
 and the update is lost. With `update.warm_restart = off` (exactly `off`) in `/oos/system.conf` it waits for a power
 cycle instead, and the screen says so (under 0.3.0-rc.1 it showed a shell prompt). The install start does not run
