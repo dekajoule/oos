@@ -637,3 +637,115 @@ fn an_auto_frame_of_pairs_near_a_crossing_of_the_other_slope_stays() {
         assert!(t.wrong, "k {k}, Normal: the fall drawn");
     }
 }
+
+// Break it catches: the Auto rule of a frame the hardware fired on (`wave::fired_point`) taken from the samples under a
+// trigger type other than the edge (pulse, video, bus; `Model::trig_coupling` is DC for them all), whose hardware fires
+// at the end of its own condition, not on a crossing of the level in a slope's direction: the noisy frames fired on
+// the fall, read as the raw window of a deep record (only its near window counts under every type,
+// `wave::trig_near_only`), left out under these types where their fall lies beyond the trigger point's column. The
+// edge trigger leaves them out as before.
+#[test]
+fn an_auto_frame_of_another_trigger_type_keeps_the_timeout_rule() {
+    let edge = auto_sweep_model();
+    let col = (edge.time_per_div() as f64 * HDIV as f64 / 970.0 / (1.0 / 312.5e6)).floor() as usize;
+    let deep = crate::board::policy::compress::MAX_DEPTH as usize + 1;
+    let mut far = 0;
+    for seed in 0..12 {
+        let (f, after) = noisy_sine_fired_on_the_fall(seed, 4);
+        if after <= col + 16 + oos_dsp::edges::near::NEAR_PAD {
+            continue;
+        }
+        far += 1;
+        let f = Frame { acq: (312.5e6, deep), ..f };
+        assert!(crate::deepmeas::deep_raw_frame(&f));
+        for ty in [TrigType::Edge, TrigType::Pulse, TrigType::Video, TrigType::Bus] {
+            let m = Model { trig_type: ty, ..edge.clone() };
+            let what = format!("{ty:?}, seed {seed}, {after} samples after the fall");
+            let on_edge = ty == TrigType::Edge;
+            assert!(crate::wave::trig_near_only(&m, &f), "{what}");
+            assert_eq!(crate::wave::fired_point(&m, &f), on_edge.then_some(f.pre), "{what}");
+            let src = &f.ch[0];
+            let t = refine_edge(&m, &f, col, |e| oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true));
+            let mut ph = Phosphor::new(970, 448);
+            draw_frame(&mut ph, &m, &f, None);
+            let drawn = ph.map[0].iter().any(|&x| x > 0);
+            assert_eq!((t.wrong, drawn), (on_edge, !on_edge), "{what}");
+        }
+    }
+    assert!(far * 2 > 12, "{far} of 12 frames beyond the trigger point's column");
+}
+
+/// What the workers draw of frame `f` under `m` on a 970-column picture: whether they count it as triggered, whether
+/// they drew it.
+fn drawn(m: &Model, f: &Frame) -> (bool, bool) {
+    let mut ph = Phosphor::new(970, 448);
+    let t = draw_frame(&mut ph, m, f, None);
+    (t, ph.map.iter().any(|map| map.iter().any(|&x| x > 0)))
+}
+
+// Break it catches: a frame fired on the other slope (`wave::other_slope`) drawn where the workers and the frame loop
+// draw a frame from its screen record (`wave::draw_record`, `wave::to_record_drawn`) instead of its samples: the sparse
+// path of fast time bases (5 ns/div, falling back to the record when it finds no edge) and High res (every time base),
+// where the record path drew it at the hardware trigger point; the dense path leaves it out. And the verdict changing
+// anything else there: a frame of the set slope, a frame of the Auto timeout and the record of the measurements
+// (`to_record`) stay as they were.
+#[test]
+fn a_frame_fired_on_the_other_slope_is_not_drawn_from_its_record() {
+    // 5 ns/div, one channel at 1.25 GSa/s read at the full rate: 62 samples on the screen, 15 columns a sample
+    let fast = model(5e-9, false, false);
+    assert_eq!(fast.trig_mode, TrigMode::Auto);
+    let dt = 0.8e-9;
+    let (len, pre) = (4000usize, 2000usize);
+    let at = |sig: &dyn Fn(f64) -> f64| Frame {
+        pre,
+        dt,
+        ch: std::array::from_fn(|c| if c == 0 { (0..len).map(|i| sig(i as f64) as f32).collect() } else { Vec::new() }),
+        full_rate: true,
+        ..Frame::default()
+    };
+    // 1 V edges through the level 3 samples after the hardware point, and a flat source away from it
+    let fall = at(&|i| (-(i - pre as f64 - 3.0) / 8.0).clamp(-1.0, 1.0));
+    let rise = at(&|i| ((i - pre as f64 - 3.0) / 8.0).clamp(-1.0, 1.0));
+    let flat = at(&|_| 0.5);
+    let window = fast.time_per_div() as f64 * HDIV as f64;
+    let t_first = fast.delay as f64 - window / 2.0;
+    let record = |m: &Model, f: &Frame| {
+        let fr = Arc::new(f.clone());
+        let rec = crate::wave::to_record(&fr, m, 3600, window, t_first);
+        (rec, crate::wave::to_record_drawn(&fr, m, 3600, window, t_first))
+    };
+    for mode in [TrigMode::Auto, TrigMode::Normal] {
+        for acq in [AcqMode::Normal, AcqMode::HiRes] {
+            let m = Model { trig_mode: mode, acq, ..fast.clone() };
+            let what = format!("{mode:?} {acq:?}");
+            assert!(f64::from(fast.time_per_div()) * HDIV as f64 / 970.0 < dt / 2.0, "a sparse view");
+            assert_eq!(crate::wave::edge_near(&fall, &m, 3600, window, t_first), None, "{what}");
+            assert_eq!(drawn(&m, &fall), (false, false), "{what}: the fall drawn");
+            let (rec, drawn_rec) = record(&m, &fall);
+            assert!(drawn_rec.is_none() && !rec.triggered && rec.ch[0].iter().any(|y| y.is_finite()), "{what}");
+            assert_eq!(drawn(&m, &rise), (true, true), "{what}: the rise");
+            assert!(record(&m, &rise).1.is_some_and(|r| r.triggered), "{what}: the rise");
+            if mode == TrigMode::Auto {
+                assert_eq!(drawn(&m, &flat), (false, true), "{what}: the timeout");
+                assert!(record(&m, &flat).1.is_some(), "{what}: the timeout");
+            }
+        }
+    }
+    // High res on a dense view (20 us/div): the noisy frames fired on the fall, left out by the record path where it
+    // sees no edge of the set direction (its smoothing is its own, see above), as the dense path leaves them out
+    let hires = Model { acq: AcqMode::HiRes, ..auto_sweep_model() };
+    let window = hires.time_per_div() as f64 * HDIV as f64;
+    let (mut frames, mut left) = (0, 0);
+    for width in [4, 10] {
+        for seed in 0..6 {
+            let (f, _) = noisy_sine_fired_on_the_fall(seed, width);
+            assert!(crate::wave::drawn_as_record(&f, &hires));
+            frames += 1;
+            let rec = crate::wave::to_record_drawn(&Arc::new(f.clone()), &hires, 3600, window, -window / 2.0);
+            let (_, on) = drawn(&hires, &f);
+            assert_eq!(on, rec.is_some(), "width {width} seed {seed}: the workers and the frame loop disagree");
+            left += usize::from(!on);
+        }
+    }
+    assert!(left * 2 > frames, "High res left out {left} of {frames}");
+}

@@ -23,8 +23,8 @@ pub use levels::*;
 pub use record::resample as resample_record;
 pub use record::{
     avg_points, draw_record, drawn_as_record, edge_near, extremes, fired_point, near_col, other_slope, places,
-    sw_trig_level, to_record, trig_filtered, trig_mean, trig_near_only, trig_point_stands, trigger_point,
-    trigger_point_in, Taken,
+    sw_trig_level, to_record, to_record_drawn, trig_filtered, trig_mean, trig_near_only, trig_point_stands,
+    trigger_point, trigger_point_in, Taken,
 };
 #[cfg(test)]
 pub use record::{FIRED_AT, FIRED_BAND};

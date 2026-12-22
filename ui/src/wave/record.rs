@@ -81,16 +81,24 @@ pub fn trig_point_stands(m: &Model, f: &Frame) -> bool {
         || trig_near_only(m, f) && m.trig_mode != TrigMode::Auto
 }
 
-/// The trigger point of frame `f` where its samples can show that the hardware fired there (`other_slope`): a frame
-/// of samples read at the full rate (`Frame::full_rate`, not the live compression's min/max pairs) with DC trigger
-/// coupling, not averaged by the hardware. Its trigger point lies within `FIRED_AT` samples of the crossing the
-/// comparator fired on (trigger.md 7); with AC, LF or HF reject the comparators decide on a filtered signal
-/// (trigger.md 2.5) that the samples do not hold, min/max pairs straddle the level wherever the signal is within their
-/// spread of it, and the samples of a hardware average (`Frame::hw_avg`) are the mean of several acquisitions, not the
-/// ones that armed and fired the comparator.
+/// The trigger point of frame `f` where its samples can show that the hardware fired there (`other_slope`): under an
+/// edge trigger on a channel, a frame of samples read at the full rate (`Frame::full_rate`, not the live compression's
+/// min/max pairs) with DC trigger coupling, not averaged by the hardware. Its trigger point lies within `FIRED_AT`
+/// samples of the crossing the comparator fired on (trigger.md 7); the other trigger types (pulse, video, bus, ...)
+/// fire at the end of their own condition, not on a crossing of the level in a slope's direction (`trig_coupling` is
+/// DC for them all), with AC, LF or HF reject the comparators decide on a filtered signal (trigger.md 2.5) that the
+/// samples do not hold, min/max pairs straddle the level wherever the signal is within their spread of it, and the
+/// samples of a hardware average (`Frame::hw_avg`) are the mean of several acquisitions, not the ones that armed and
+/// fired the comparator.
 pub fn fired_point(m: &Model, f: &Frame) -> Option<usize> {
-    (f.full_rate && !f.envelope && !f.hw_avg && m.trig_coupling() == TrigCoup::Dc).then_some(f.pre)
+    let edge = m.trig_type == TrigType::Edge && m.trig_line().is_none();
+    (edge && f.full_rate && !f.envelope && !f.hw_avg && m.trig_coupling() == TrigCoup::Dc).then_some(f.pre)
 }
+
+/// A frame the hardware fired on the other slope (`other_slope`, `edge_near`): no drawing path draws it, the picture
+/// before it stays (`drawpipe::dense`, `draw_record`, `to_record_drawn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wrong;
 
 /// Samples from the trigger point of a full-rate frame within which its samples cross the level where the comparator
 /// fired (`other_slope`), `NEAR_PAD`: with this window the frames fired on the other slope were all recognised on the
@@ -120,6 +128,19 @@ pub fn trigger_point_in(
     window: f64,
     t_first: f64,
 ) -> Option<f64> {
+    trigger_of(f, s, m, n, window, t_first).0
+}
+
+/// `trigger_point_in`, and whether `edge_near` found the frame fired on the other slope (`Wrong`): the trigger point
+/// stays as it was without that verdict, which only the drawing paths act on (`record_ti`).
+fn trigger_of(
+    f: &Frame,
+    s: &(impl Samples + ?Sized),
+    m: &Model,
+    n: usize,
+    window: f64,
+    t_first: f64,
+) -> (Option<f64>, bool) {
     // the software trigger looks only around the hardware trigger point: searching whole 100 k-point frames for
     // every record cost most of the frame time; the video trigger counts fields and keeps the whole frame
     let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
@@ -147,7 +168,9 @@ pub fn trigger_point_in(
         && !f.scan
         && f.fixed_ti.is_none()
         && s.len(m.trig_src) > 1;
-    let smooth = plain.then(|| edge_near_in(f, s, m, n, window, t_first)).flatten();
+    let edge = plain.then(|| edge_near_in(f, s, m, n, window, t_first));
+    let wrong = edge == Some(Err(Wrong));
+    let smooth = edge.and_then(|r| r.ok().flatten());
     let found = if let Some(t) = f.fixed_ti {
         // read again in STOP: the trigger of the record as it was shown
         Some(t)
@@ -184,7 +207,7 @@ pub fn trigger_point_in(
         let inp = oos_dsp::trigger::Input { ch: refs, dt: f.dt, hyst };
         let usable = m.trig_channels().iter().enumerate().all(|(c, &u)| !u || !refs[c].is_empty());
         if !usable {
-            return None;
+            return (None, wrong);
         }
         // nearest the hardware trigger among the events that leave the screen window inside the frame: the frame holds
         // little more than the window, and a noisy slow edge can cross the level far from `pre`
@@ -209,7 +232,7 @@ pub fn trigger_point_in(
                 .or_else(|| (!all.is_empty() || !wide.is_empty()).then_some(f.pre as f64))
         })
     };
-    found
+    (found, wrong)
 }
 
 /// The plain edge trigger on a channel, for `trigger_point` and the sparse path: the edge of the set direction nearest
@@ -220,11 +243,19 @@ pub fn trigger_point_in(
 /// without an edge there the hardware point stands (trigger.md 7), for a full-rate frame in Auto not: it may be a frame
 /// of the timeout.
 pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
-    edge_near_in(f, f, m, n, window, t_first)
+    edge_near_in(f, f, m, n, window, t_first).ok().flatten()
 }
 
-/// `edge_near` of the frame `f` with the samples `s` of its channels (`trigger_point_in`).
-fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
+/// `edge_near` of the frame `f` with the samples `s` of its channels (`trigger_point_in`), a frame the hardware fired
+/// on the other slope (`other_slope`) told apart as `Err(Wrong)`.
+fn edge_near_in(
+    f: &Frame,
+    s: &(impl Samples + ?Sized),
+    m: &Model,
+    n: usize,
+    window: f64,
+    t_first: f64,
+) -> Result<Option<f64>, Wrong> {
     let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
     let hyst = m.trig_hyst_div() * m.ch[m.trig_src].volts_per_div();
@@ -248,9 +279,9 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
     let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
     let modes = (near_only, fired_point(m, f));
     if other_slope(m, (rising, either), modes, (seek, narrow), (found, any), near, &mut refine) {
-        return None;
+        return Err(Wrong);
     }
-    found.or(trig_point_stands(m, f).then_some(f.pre as f64))
+    Ok(found.or(trig_point_stands(m, f).then_some(f.pre as f64)))
 }
 
 /// Whether the hardware fired on the other slope: no edge of the set direction (`e` None) where the search looked, but
@@ -399,13 +430,22 @@ pub fn places<R>(t_first: f64, dt: f64, sample_dt: f64, n: usize, f: impl FnOnce
 /// Turns the latest frame into a screen record: software trigger (oos-dsp) closest to the hardware trigger point,
 /// then the screen window (`n` points over `window` s from `t_first` relative to the trigger) by linear interpolation.
 pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64) -> crate::wave::Record {
-    let (ti, found) = record_ti(f, m, n, window, t_first);
+    let (ti, found, _) = record_ti(f, m, n, window, t_first);
     resample(f, m, n, window, t_first, ti, Taken::now(f, m, found))
 }
 
-/// The trigger point of `to_record` as a fractional sample index of `f`, and whether the software trigger found one.
-fn record_ti(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> (f64, bool) {
-    let found = trigger_point(f, m, n, window, t_first);
+/// `to_record` of a frame to draw: none of a frame the hardware fired on the other slope (`Wrong`), which the frame
+/// loop leaves out as the workers do (`fast_plan`, `draw_record`, `drawpipe::dense`). The records of the measurements,
+/// the average and STOP keep `to_record`.
+pub fn to_record_drawn(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64) -> Option<crate::wave::Record> {
+    let (ti, found, wrong) = record_ti(f, m, n, window, t_first);
+    (!wrong).then(|| resample(f, m, n, window, t_first, ti, Taken::now(f, m, found)))
+}
+
+/// The trigger point of `to_record` as a fractional sample index of `f`, whether the software trigger found one, and
+/// whether the frame was fired on the other slope (`Wrong`; its trigger point is the one it had before that verdict).
+fn record_ti(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> (f64, bool, bool) {
+    let (found, wrong) = trigger_of(f, f, m, n, window, t_first);
     // roll: right-aligned like a chart recorder, the start of the stream may be left of the buffer (blank)
     let ti = if f.roll {
         let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0) as f64;
@@ -416,7 +456,7 @@ fn record_ti(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> (f64,
     } else {
         found.unwrap_or(f.pre as f64)
     };
-    (ti, found.is_some())
+    (ti, found.is_some(), wrong)
 }
 
 thread_local! {
@@ -428,12 +468,16 @@ thread_local! {
 /// `Phosphor::draw_ex` of each channel that is on), as the fast path draws a frame it does not draw from its samples
 /// (`drawn_as_record`): the same points and pixels, without a copy of the frame and a record around them (the points
 /// go into buffers kept per thread). Returns whether the software trigger found the frame's trigger; `drew[c]` gets
-/// the rows of channel `c`'s map it drew.
+/// the rows of channel `c`'s map it drew. A frame fired on the other slope (`Wrong`) is not drawn, as on the dense
+/// path (`drawpipe::dense`): the sparse path and High res leave it out too.
 pub fn draw_record(ph: &mut super::Phosphor, m: &Model, f: &Frame, wgt: u16, drew: &mut [Range<usize>; NCH]) -> bool {
     let n = crate::sparse::POINTS;
     let window = m.time_per_div() as f64 * HDIV as f64;
     let t_first = m.delay as f64 - window / 2.0;
-    let (ti, found) = record_ti(f, m, n, window, t_first);
+    let (ti, found, wrong) = record_ti(f, m, n, window, t_first);
+    if wrong {
+        return false;
+    }
     POINTS.with(|p| {
         let p = &mut *p.borrow_mut();
         let pairs = points_into(f, m, (n, window, t_first), ti, Taken::now(f, m, found), p);

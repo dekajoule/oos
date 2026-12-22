@@ -1727,8 +1727,13 @@ pub fn fast_plan(
     let x_per_sample = f.dt / tdiv * w as f64 / HDIV as f64;
     if x_per_sample > 0.5 || f.envelope || f.roll || f.scan || crate::wave::drawn_as_record(f, m) {
         // the record's 3600 points: fewer thin out the picture of a fast signal (at 8 samples a period, two points a
-        // column lit a fifth fewer pixels than 3600, and those a sixth fewer than a nearly continuous curve)
-        let rec = crate::wave::to_record(f, m, FAST_POINTS, window, t_first);
+        // column lit a fifth fewer pixels than 3600, and those a sixth fewer than a nearly continuous curve); none of a
+        // frame triggered on the other slope (#581): nothing drawn, as on the workers (`wave::draw_record`)
+        let Some(rec) = crate::wave::to_record_drawn(f, m, FAST_POINTS, window, t_first) else {
+            let spans = std::array::from_fn(|_| None);
+            let plan = FastPlan::Raw { ti: f.pre as f64, class: None, off: 0.0, spans, drawn: false };
+            return FastFrame { plan, triggered: false, fold: [None; NCH], per_column: Some(0) };
+        };
         // the statistics on the screen record, as the measurements of a sparse record; none of a frame drawn as its
         // record, as on the workers (`framestats::fold_frame`): its measurements come from the record path
         let counts = !crate::wave::drawn_as_record(f, m);
