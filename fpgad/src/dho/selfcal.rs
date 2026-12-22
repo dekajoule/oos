@@ -72,6 +72,7 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
         .filter(|c| *c < 4)
         .ok_or("--ch 1..4")?;
     let var = get("--var").map_or(Ok(2), |v| v.parse::<usize>()).map_err(|e| e.to_string())?.min(3);
+    let bw = pass_bw(get("--bw").as_deref(), var)?;
     let limit = get("--limit").map_or(Ok(usize::MAX), |v| v.parse::<usize>()).map_err(|e| e.to_string())?;
     let rigol = cal_dir();
     let sel = oos_hal::dho::calfile::selection(oos_hal::dho::calfile::OOS_CAL_DIR);
@@ -90,10 +91,11 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
         None => entries.iter().map(|e| e.g).take(limit).collect(),
     };
     println!(
-        "selfcal {} CH{} block group {} ({} configurations in the table; inputs must be open)",
+        "selfcal {} CH{} block group {}, bandwidth {:#x} ({} configurations in the table; inputs must be open)",
         what,
         ch + 1,
         var,
+        bw,
         entries.len()
     );
     if !has("--execute") {
@@ -106,7 +108,8 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
         let mut afe_bus = afe::GpioAfe::open().map_err(|e| format!("AFE GPIO: {}", e))?;
         // a full configuration of the channel first, so the AFE shadows match the unit (ADC mode = this channel only)
         let mut state = seq::State::handover(1, cal_adc.as_ref());
-        let st = Settings { mask: 1 << ch, trig_src: ch as u32 + 1, afe: true, ..Settings::default() };
+        let mut st = Settings { mask: 1 << ch, trig_src: ch as u32 + 1, afe: true, ..Settings::default() };
+        st.ch[ch].bw = bw;
         let (steps, _) = state.configure(&st, Some(&cal), cal_adc.as_ref())?;
         let mut c2h = c2h()?;
         seq::execute(&steps, &mut bar, Some(&mut afe_bus), &mut c2h, |_| {})?;
@@ -132,9 +135,21 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = (tuples, block, sel, cal_adc);
+        let _ = (tuples, block, sel, cal_adc, bw);
         Err("selfcal --execute needs the unit (Linux)".into())
     }
+}
+
+/// The bandwidth value the channel is set up with: the one of block group `var`'s pass (self-cal.md 2.1), so entry and
+/// vertical measure the group under the filter it is read with; `--bw` another value (afe-settings.md 5.1), decimal or
+/// 0x hex.
+fn pass_bw(arg: Option<&str>, var: usize) -> Result<u32, String> {
+    let Some(v) = arg else { return Ok(oos_hal::dho::selfcal::PASS_BW[var.min(3)]) };
+    match v.strip_prefix("0x") {
+        Some(h) => u32::from_str_radix(h, 16),
+        None => v.parse::<u32>(),
+    }
+    .map_err(|e| format!("--bw {}: {}", v, e))
 }
 
 /// The dry run: what `what` would measure on channel `ch` and the table's values, nothing written.
@@ -403,7 +418,21 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
 
 #[cfg(test)]
 mod tests {
+    use oos_hal::dho::afe::{block_group, bw};
     use oos_hal::dho::calfile::{self, Selected};
+
+    /// Entry and vertical set the channel up with the bandwidth of the group's pass: group 3 under OFF (issue #1225),
+    /// not the default of the settings for every group.
+    #[test]
+    fn the_set_up_takes_the_bandwidth_of_the_group() {
+        for var in 0..4 {
+            assert_eq!(block_group(super::pass_bw(None, var).unwrap(), 0), var);
+        }
+        assert_eq!(super::pass_bw(None, 3), Ok(bw::OFF));
+        assert_eq!(super::pass_bw(Some("0xa"), 3), Ok(bw::M350));
+        assert_eq!(super::pass_bw(Some("2"), 3), Ok(bw::S20M));
+        assert!(super::pass_bw(Some("0xz"), 0).is_err());
+    }
 
     /// The tables come from the selection resolved before them: a publication between the resolution and the reads
     /// does not give AFE and ADC tables of different sets.
