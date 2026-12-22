@@ -623,9 +623,10 @@ class PullRequests(unittest.TestCase):
         # ADR 0125: a pull request without a milestone gets the one every issue it closes has
         name = lambda path: self.dir / (path.replace("/", "_").replace("?", "_").replace("=", "_") + ".json")
 
-        def closes(*milestones):
+        def closes(*milestones, total=None):
             name("graphql_datareposito").write_text(json.dumps({"data": {"repository": {"pullRequest": {
-                "closingIssuesReferences": {"nodes": [{"milestone": None if m is None else {"number": m}}
+                "closingIssuesReferences": {"totalCount": len(milestones) if total is None else total,
+                                            "nodes": [{"milestone": None if m is None else {"number": m}}
                                                       for m in milestones]}}}}}))
 
         self.pull(["docs/x.md"], title="Docs: something")
@@ -640,6 +641,8 @@ class PullRequests(unittest.TestCase):
         self.assertNotIn("milestone=5", self.labels(), "an issue without one: none")
         closes(None)
         self.assertEqual(self.labels(), {"area/docs", "type/docs"})
+        closes(5, total=101)
+        self.assertNotIn("milestone=5", self.labels(), "more issues than one page: not every one was seen")
         # without --dry it is set through the API
         closes(5)
         out = self.run_tool("pr-labels.sh", dry=False)

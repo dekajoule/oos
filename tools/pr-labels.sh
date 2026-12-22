@@ -72,14 +72,15 @@ one() {
 			echo "#$n: unit-tested taken away: a commit came after it (ADR 0069)"
 		fi
 	fi
-	# the milestone of the issues it closes (ADR 0125): only when it has none and every one of them has the same
+	# the milestone of the issues it closes (ADR 0125): only when it has none and every one of them has the same; more
+	# than the 100 one page holds: none, as not every one was seen
 	milestone=
 	if [ "$(printf '%s' "$pr" | jq -r '.milestone // empty')" = "" ]; then
 		milestone=$(gh api graphql -F owner="${repo%/*}" -F name="${repo#*/}" -F n="$n" -f query='
 			query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
-				pullRequest(number: $n) { closingIssuesReferences(first: 20) { nodes { milestone { number } } } } } }' \
-			--jq '.data.repository.pullRequest.closingIssuesReferences.nodes // [] | map(.milestone.number) | unique
-				| if length == 1 and .[0] != null then .[0] else empty end')
+				pullRequest(number: $n) { closingIssuesReferences(first: 100) { totalCount nodes { milestone { number } } } } } }' \
+			--jq '.data.repository.pullRequest.closingIssuesReferences // {}
+				| select((.totalCount // 0) <= (.nodes // [] | length)) | .nodes // [] | map(.milestone.number) | unique | if length == 1 and .[0] != null then .[0] else empty end')
 	fi
 	if [ -n "$milestone" ] && [ $dry = 1 ]; then
 		labels="$labels milestone=$milestone"
