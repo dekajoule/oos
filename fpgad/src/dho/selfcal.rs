@@ -107,7 +107,7 @@ pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
         let mut bar = bar_checked()?;
         let mut afe_bus = afe::GpioAfe::open().map_err(|e| format!("AFE GPIO: {}", e))?;
         // a full configuration of the channel first, so the AFE shadows match the unit (ADC mode = this channel only)
-        let mut state = seq::State::handover(1, cal_adc.as_ref());
+        let mut state = seq::State::handover(1, cal_adc.as_ref()).mode_unknown();
         let mut st = Settings { mask: 1 << ch, trig_src: ch as u32 + 1, afe: true, ..Settings::default() };
         if let Some(v) = bw {
             st.ch[ch].bw = v;

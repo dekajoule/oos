@@ -225,8 +225,8 @@ mask to 0x4008[3:0] (`acquisition-start.md`).
 ### 5.1 State to keep
 
 ADC register values: sel1/sel2, reg 0x09, reg 0x04, reg 0x05, reg 0x01, gain[8], offset[8] (start values of 2.2), the
-current ADC mode (or "unknown" after a warm hand-over), and the kept value for 0x105c. Load `cal_adc.hex` once
-using the search in section 3.
+current ADC mode (or "unknown" after a warm hand-over or a restart of the program), and the kept value for 0x105c.
+Load `cal_adc.hex` once using the search in section 3.
 
 ### 5.2 Ordered write list for a mode switch
 
@@ -295,6 +295,11 @@ Then the acquire block for ratio 1 / 2 / 4 as in `horizontal-config.md` and the 
 ### 5.4 Verified vs guessed
 
 Verified on the unit: 0x1058 and the ADC register values after start in mode 0, 0x105c = 0x5555.
+
+Verified on the unit (DHO804, 2026-12-22): the core offsets stay in the ADC when the program ends. Restarted with CH1 alone
+after CH2 alone or CH4 alone, a program that took the mode for that of CH1 and wrote nothing showed CH1's zero 0.07 and
+0.11 div low, as far as the offsets of the two modes in `cal_adc.hex` are apart, until the channel set changed. Writing the
+mode at the first set-up brings the zero back to within 0.01 div.
 
 Assumed: the channel order of the 0x105c writes, the meaning of the sel1/sel2 fields and of the core-to-channel
 assignment, whether the sleeps can be replaced by polling 0x1038. The meaning of the fine-gain codes 0..3 is not known.

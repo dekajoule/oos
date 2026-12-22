@@ -1078,3 +1078,21 @@ fn a_crop_under_the_compression_plays_its_own_points() {
         assert_eq!(raw_settings(&plain).window, plain.window, "{}", what);
     }
 }
+
+/// A program that starts does not know the ADC mode the one before it left: its first set-up writes the mode's input
+/// words and core offsets, also for the assumed mode, and the next one does not. Without the calibration there is nothing
+/// to write. Break it catches: CH1 alone after a restart measured with the core offsets of another channel set.
+#[test]
+fn an_unknown_adc_mode_is_written_by_the_first_set_up() {
+    let cal = crate::dho::madeup::adc_cal([0, 1, 2, 3]);
+    let adc_words = |st: &mut State, c: Option<&adc::CalAdc>| {
+        let steps = st.configure(&Settings::default(), None, c).unwrap().0;
+        writes(&steps).iter().filter(|w| w.0 == 0x1034).count()
+    };
+    assert_eq!(adc_words(&mut State::handover(1, Some(&cal)), Some(&cal)), 0, "a known mode");
+    let mut st = State::handover(1, Some(&cal)).mode_unknown();
+    assert_eq!(adc_words(&mut st, None), 0, "no calibration to write from");
+    // input mode, reference, 8 gains, 8 offsets, 4 sample-clock delays, clock delay
+    assert_eq!(adc_words(&mut st, Some(&cal)), 2 + 1 + 8 + 8 + 4 + 1);
+    assert_eq!(adc_words(&mut st, Some(&cal)), 0, "known from then on");
+}

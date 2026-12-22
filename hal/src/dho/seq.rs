@@ -68,6 +68,8 @@ pub struct State {
     pub afe: [afe::Afe; 4],
     pub adc: adc::Adc,
     pub mode: usize,
+    /// false: `mode` is a guess, so the next set-up writes it when it can (`mode_unknown`)
+    pub mode_known: bool,
     /// FPGA digital gain of the trigger source channel (cal_vertical record), 1.0 when OOS did not set the AFE
     pub gain: [f64; 4],
     /// the LA was on in the last set-up: 0x131c goes back when it is off again
@@ -150,6 +152,7 @@ impl State {
             afe,
             adc,
             mode,
+            mode_known: true,
             gain: [1.0; 4],
             la_was_on: false,
             holdoff_set: false,
@@ -174,6 +177,13 @@ impl State {
             }
         }
         State::new(scu::Shadows::HANDOVER, [0, 1, 2, 3].map(afe::Afe::new), a, mode)
+    }
+
+    /// The ADC may be in another mode than `mode`: the program that set it up is gone (adc-mode.md 5.1). The first set-up
+    /// with the calibration writes the mode, also when it is the assumed one.
+    pub fn mode_unknown(mut self) -> State {
+        self.mode_known = false;
+        self
     }
 
     /// Configuration steps for `s` (ADC mode if the channel set changed, AFEs, trigger, acquisition registers).
@@ -219,7 +229,7 @@ impl State {
         Ok((st, p))
     }
 
-    /// Steps that switch the ADC to the mode of the channel set, when it is not in it.
+    /// Steps that switch the ADC to the mode of the channel set, when it is not in it or may not be.
     fn adc_mode_steps(
         &mut self,
         s: &Settings,
@@ -227,9 +237,11 @@ impl State {
         st: &mut Vec<Step>,
     ) -> Result<(), String> {
         let mode = adc::mode_of_mask(s.mask).ok_or("no ADC mode for an empty channel mask")?;
-        if mode != self.mode {
+        // without the calibration an assumed mode stays: there is nothing to write it from
+        if mode != self.mode || (!self.mode_known && cal_adc.is_some()) {
             let c = cal_adc.ok_or("a channel set different from the current ADC mode needs cal_adc.hex")?;
-            st.push(Step::Note(format!("ADC mode {} -> {}", self.mode, mode)));
+            let from = if self.mode_known { self.mode.to_string() } else { "unknown".into() };
+            st.push(Step::Note(format!("ADC mode {from} -> {mode}")));
             for w in self.adc.channel_mode(c, mode) {
                 if w.pre_us > 0 {
                     st.push(Step::Sleep { us: w.pre_us });
@@ -243,6 +255,7 @@ impl State {
                 st.push(Step::Wr((0x105c, v)));
             }
             self.mode = mode;
+            self.mode_known = true;
         }
         Ok(())
     }

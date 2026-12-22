@@ -313,7 +313,8 @@ impl<P: port::Port> Loop<P> {
         } else {
             oos_hal::dho::la::Cal::default()
         };
-        let state = seq::State::handover(app_mask, cal_adc.as_ref());
+        // the program before this one may have left the ADC in the mode of any channel set
+        let state = seq::State::handover(app_mask, cal_adc.as_ref()).mode_unknown();
         let slow = SlowRun::new(clock.now_us());
         let afg = AfgRun::<P::Gen>::new(&cal_dir);
         Loop {

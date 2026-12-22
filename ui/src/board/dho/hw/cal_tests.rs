@@ -70,3 +70,17 @@ fn a_self_cal_reads_the_tables_again_when_the_selection_changed_since_the_loop_s
     assert!(lock(&out).cal_result.take().is_some_and(|r| r.is_err_and(|e| e.contains("AFE bus"))));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The acquisition loop starts without knowing the ADC mode. Break it catches: `Loop::new` taking the mode of `app_mask`
+/// for the ADC's, which leaves CH1 with the core offsets of the channel set before a restart.
+#[test]
+fn the_loop_starts_with_the_adc_mode_unknown() {
+    use oos_hal::dho::sim::{unit, Scene, View};
+    let view = View { cal: [(1.0, 0.0); 4], dot_fs: 1, pre: 0, post: 1 };
+    let scene = Scene { volts: Box::new(|_, _| 0.0), la: None, first_fs: 0, period_fs: None, auto_fs: None, view };
+    let (_u, bar, c2h, clock) = unit(scene);
+    let lines = oos_hal::dho::lines::Recorded::default();
+    let hw = super::port::Hw { bar, c2h, afe: None, lines, clock, port: super::liverun::SimPort(None) };
+    let l = super::Loop::new(hw, 1, false, "/nonexistent".into(), crate::board::HwShared::default());
+    assert!(!l.state.mode_known);
+}
