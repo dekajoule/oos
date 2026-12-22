@@ -52,14 +52,17 @@ class DataMountStartup(unittest.TestCase):
         source = source[:source.index("# 0d)")]
         source = source.replace("/bin/oos-", "./oos-").replace("ST=/tmp/oos-boot.status", "ST=boot.status")
         source = source.replace("> /tmp/oos-", "> oos-").replace("/proc/uptime", "uptime")
-        for mount_status in (0, 1):
-            with self.subTest(mount_status=mount_status), tempfile.TemporaryDirectory() as d:
+        source = source.replace("' /tmp/oos-data.log", "' oos-data.log")
+        repaired = ("oos-mount-data: repaired after a cut: unattached files in /oos/lost+found, checks in"
+                    " /oos/oos-data-repair.log")
+        for mount_status, said in ((0, "stdout"), (1, "stdout"), (0, repaired)):
+            with self.subTest(mount_status=mount_status, said=said), tempfile.TemporaryDirectory() as d:
                 root = Path(d)
                 (root / "uptime").write_text("1.0 0.0\n")
                 (root / "cmdline").write_text("\n")
                 for name, body in {
                     "oos-oneshot": 'echo oneshot >> trace',
-                    "oos-mount-data": 'echo data >> trace\necho stdout\necho stderr >&2\nexit "$MOUNT_STATUS"',
+                    "oos-mount-data": 'echo data >> trace\necho "$SAID"\necho stderr >&2\nexit "$MOUNT_STATUS"',
                     "oos-update": 'echo "update $*" >> trace',
                     "oos-mount-rigol": 'echo rigol >> trace\necho stock',
                     "reboot": 'echo "unexpected reboot" >> trace\nexit 99',
@@ -67,15 +70,19 @@ class DataMountStartup(unittest.TestCase):
                     path = root / name
                     path.write_text("#!/bin/sh\n" + body + "\n")
                     path.chmod(0o700)
-                env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], OOS_PROC=d, MOUNT_STATUS=str(mount_status))
+                env = dict(os.environ, PATH=d + ":" + os.environ["PATH"], OOS_PROC=d, MOUNT_STATUS=str(mount_status),
+                           SAID=said)
                 result = subprocess.run(["sh", "-c", source], cwd=root, env=env, capture_output=True,
                                         text=True, timeout=60)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((root / "trace").read_text().splitlines(), ["oneshot", "data", "update boot", "rigol"])
-                self.assertEqual((root / "oos-data.log").read_text().splitlines(), ["stdout", "stderr", "stock"])
+                self.assertEqual((root / "oos-data.log").read_text().splitlines(), [said, "stderr", "stock"])
                 status = (root / "boot.status").read_text().splitlines()
                 warnings = [line.split("\t")[1:] for line in status if line.split("\t")[1] == "warn"]
-                expected = [["warn", "Data storage", "Mount failed. See /tmp/oos-data.log"]] if mount_status else []
+                # Break it catches: a repair after a cut that the start-up screen does not mention
+                expected = [["warn", "Data storage", "Mount failed. See /tmp/oos-data.log"]] if mount_status else [
+                    ["warn", "Data storage", "Repaired after a power cut. See /oos/oos-data-repair.log"]] * (
+                    said == repaired)
                 self.assertEqual(warnings, expected)
 
     @staticmethod
@@ -224,7 +231,9 @@ sleep() { :; }
         for preen in (2, 3, 4, 8, 16, 32, 128, 127, "TERM"):
             with self.subTest(preen=preen):
                 result, calls = self.run_mount(preen)
-                self.assertEqual(calls, ["check -fp card"])
+                # status 4 is repaired only for the leftovers of a cut, which a read-only check must report first
+                # (tools/tests/test_data_repair.py); this one reports nothing
+                self.assertEqual(calls, ["check -fp card", *["check -fn card"] * (preen == 4)])
                 self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
                 self.assertIn("e2fsck -fp returned ", result.stdout)
 
@@ -250,5 +259,5 @@ sleep() { :; }
         second, second_calls = self.run_mount("inconsistent", 4)
         self.assertEqual(second.returncode, 1, second.stdout + second.stderr + repr(second_calls))
         self.assertEqual(first_calls, ["check -fp card", "check -fn card"])
-        self.assertEqual(second_calls, ["check -fp card"])
+        self.assertEqual(second_calls, ["check -fp card", "check -fn card"])
         self.assertIn("e2fsck -fp returned 4", second.stdout)

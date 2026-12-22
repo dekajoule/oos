@@ -115,7 +115,14 @@ class KexecInstallStart(unittest.TestCase):
             # after an install that did not finish or in an ordinary start (the start after the restart has no install
             # word: a restart there would loop)
             warm = result == 10 and setting != "off"
-            self.assertEqual(got[3:], ["oos-data-close close", *tried] if warm else expected)
+            # Break it catches: an install start that ends at the message to cut the power with /oos still writable
+            # (a cut while the kernel holds the install's writes left the data partition for a repair)
+            ends = (result == 10 and not (warm and restart != (1, 1))) or (result != 10 and install)
+            close = ["oos-data-close close"] if ends else []
+            if warm:
+                self.assertEqual(got[3:], ["oos-data-close close", *tried, *close])
+            else:
+                self.assertEqual(got[3:], close or expected)
             self.assertEqual((d / "oos/clock-try").exists(), result != 10 and not install)
             self.assertEqual(limits.read_text(), "adc.clock_hz = 1300000000\n")
             log = d / "tmp/oos-update.log"
@@ -132,15 +139,16 @@ class KexecInstallStart(unittest.TestCase):
             end = d / "tmp/oos-install.end"
             # the script's paths were moved under the temporary directory, the message's too
             told = end.read_text().replace(f"{d}/tmp/", "/tmp/").splitlines() if end.exists() else None
-            power = "Switch the scope off at the mains, wait 30 seconds and switch it on again:"
+            power = ["OOS storage is closed: switching off now is safe.",
+                     "Switch the scope off at the mains, wait 30 seconds and switch it on again:"]
             # a restart that failed (both requests refused) ends at the message, as `off` does
             if result == 10 and not (warm and restarted):
                 self.assertEqual(told, [
-                    "The update is installed.", power, "the new build then starts and confirms itself about 20 seconds"
+                    "The update is installed.", *power, "the new build then starts and confirms itself about 20 seconds"
                     " after start-up; nothing else to do."])
             elif result != 10 and install:
                 self.assertEqual(told, [
-                    "The update did not finish (details: /tmp/oos-update.log).", power,
+                    "The update did not finish (details: /tmp/oos-update.log).", *power,
                     "the build before it or stock Android starts."])
             else:
                 self.assertIsNone(told)
@@ -241,7 +249,9 @@ class KexecInstallStart(unittest.TestCase):
                 watchdog = ["oos-panic-count"] * asked + ["oos-watchdog"] * started
                 later = [] if install else ["oos-mount-rigol"]
                 # a finished install restarts (update.warm_restart is not set here) before the watchdog's place
-                restart = ["oos-data-close close", "reboot"] if result == 10 else []
+                # an install that did not finish ends at the message, with /oos closed before it
+                close = ["oos-data-close close"]
+                restart = [*close, "reboot"] if result == 10 else close if install else []
                 self.assertEqual(got, ["oos-oneshot", "oos-mount-data", "oos-update boot", *restart, *watchdog, *later])
                 for name, value in (("panic", "10"), ("softlockup_panic", "1")):
                     f = d / "sys/kernel" / name

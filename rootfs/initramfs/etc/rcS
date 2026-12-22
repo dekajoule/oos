@@ -14,11 +14,23 @@ oneshot=$?
 #     an update becomes untracked), then count this start of an image on trial right here, so that a hang in anything
 #     below still counts; one that already started once without being confirmed is rolled back (log
 #     /tmp/oos-update.log)
-/bin/oos-mount-data > /tmp/oos-data.log 2>&1 || st warn "Data storage" "Mount failed. See /tmp/oos-data.log"
+if /bin/oos-mount-data > /tmp/oos-data.log 2>&1; then
+	grep -q '^oos-mount-data: repaired after a cut' /tmp/oos-data.log &&
+		st warn "Data storage" "Repaired after a power cut. See /oos/oos-data-repair.log"
+else
+	st warn "Data storage" "Mount failed. See /tmp/oos-data.log"
+fi
 # An install start ends rcS before oos-ui and the network: what to do next, for the panel's console (oos-console in
-# inittab), which shows it in place of a shell prompt that looks like a hung update
+# inittab), which shows it in place of a shell prompt that looks like a hung update. /oos is closed first (synced, read
+# only), as before any restart: the message asks for a mains cut, and a cut while the kernel still holds writes of the
+# install can leave the data partition for a repair (docs/update.md)
 ended() {
-	printf '%s\n' "$1" "Switch the scope off at the mains, wait 30 seconds and switch it on again:" "$2" \
+	if /bin/oos-data-close close >> /tmp/oos-update.log 2>&1; then
+		closed="OOS storage is closed: switching off now is safe."
+	else
+		closed="OOS storage could not be closed: wait one minute before switching off."
+	fi
+	printf '%s\n' "$1" "$closed" "Switch the scope off at the mains, wait 30 seconds and switch it on again:" "$2" \
 		> /tmp/oos-install.end
 }
 if [ -x /bin/oos-update ]; then

@@ -100,8 +100,9 @@ class Journal(unittest.TestCase):
         # the journal's own lines, which the build before it lacks
         for old, new in (("[ ! -d /oos/setups ]", "[ ! -d oos/setups ]"),
                          ("find /oos -type f ! -path '/oos/lost+found/*'",
-                          "find oos -type f ! -path 'oos/lost+found/*'")):
-            self.assertTrue(old in source or "no_owner_data" not in source, old)
+                          "find oos -type f ! -path 'oos/lost+found/*'"),
+                         (">> /oos/oos-data-repair.log", ">> oos/oos-data-repair.log")):
+            self.assertTrue(old in source or "no_owner_data" not in source or "repair" in old, old)
             source = source.replace(old, new)
         return source
 
@@ -193,9 +194,10 @@ class Journal(unittest.TestCase):
                     self.assert_clean(result)
 
     # The fault seen on a unit: oos-ui replaced its setup file, and the cut left the new inode written but not the
-    # directory entry. ext2 cannot take that without a person; the journal holds the whole step, and the check replays
-    # it.
-    def test_a_cut_replace_is_replayed_with_a_journal_and_left_unmounted_without(self):
+    # directory entry. The journal holds the whole step, and the check replays it; on ext2 e2fsck -p drops the entry of
+    # the old file and stops at the new one, which the repair of the leftovers of a cut puts into lost+found
+    # (test_data_repair.py).
+    def test_a_cut_replace_is_replayed_with_a_journal_and_repaired_into_lost_found_without(self):
         for journal in (False, True):
             with self.subTest(journal=journal):
                 card = self.root / "card"
@@ -226,9 +228,12 @@ class Journal(unittest.TestCase):
                     self.assertEqual(calls[-1], "mount", result.stdout)
                     self.assertEqual(self.tool("debugfs", "-R", "cat oos-ui.setup", image=card).stdout, new)
                 else:
-                    self.assertEqual(result.returncode, 1)
-                    self.assertIn("e2fsck -fp returned 4, leaving card unmounted", result.stdout)
-                    self.assertNotIn("mount", calls)
+                    self.assertEqual(calls[-1], "mount", result.stdout)
+                    self.assertIn("oos-mount-data: repaired after a cut", result.stdout)
+                    found = self.tool("debugfs", "-R", "ls -p lost+found", image=card).stdout.decode().split("/#")[1:]
+                    self.assertEqual(len(found), 1, found)
+                    cat = self.tool("debugfs", "-R", f"cat lost+found/#{found[0].split('/')[0]}", image=card)
+                    self.assertEqual(cat.stdout, new)
 
     def test_an_ext2_area_gets_no_journal_without_the_setting(self):
         self.ext2(self.root / "card")
