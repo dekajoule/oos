@@ -30,8 +30,9 @@ Each place has one job, and work moves through them in one direction:
    a GitHub account can open one, and votes are a 👍 (an upvote) on it. A discussion is not a piece of work. When
    something in it is agreed, it becomes one or more issues ("Create issue from discussion"), and the discussion links
    them. A decision that others will build on also becomes a decision record (this directory), through a pull request.
-2. **Issue: one piece of work.** It comes from an issue form, which sets its type; its areas are labels. It gets the
-   milestone of the goal it serves, if it serves one. Whoever takes it is assigned, or says so on the issue. A 👍 on
+2. **Issue: one piece of work.** It comes from an issue form. The problem and wish forms set its type (`type/fix`,
+   `type/feat`); a report from a scope (`hardware`) and a task (`agent-ready`) get theirs when a maintainer looks at
+   them. Its areas are labels. It gets the milestone of the goal it serves, if it serves one. Whoever takes it is assigned, or says so on the issue. A 👍 on
    an issue is a vote; the list sorted by 👍 is one of the inputs when the maintainers set the order of the roadmap.
 3. **Milestone: one goal of the roadmap.** Its description says the goal and when it is done. Its issues show the
    progress. A new goal gets no issue of its own that describes it: the milestone does that. Releases are not
@@ -46,7 +47,7 @@ Each place has one job, and work moves through them in one direction:
 6. **Release.** Tagged from main. A release candidate is announced in the forum thread and in the discussions
    (Announcements); `CHANGELOG.md` comes from `changelog.d/`.
 
-The README opens with where these places are and how to report, wish and vote. CONTRIBUTING.md (How work flows) and
+The README opens with where these places are and how to report, wish and vote (pull request #1244). CONTRIBUTING.md (How work flows) and
 AGENTS.md say the same for people and agents. The pull request template asks for the issue, what the change touches
 (UI, DSP, SCPI, hardware path), which real signal checked a measurement or a decoder, and before and after pictures of
 a change on the screen.

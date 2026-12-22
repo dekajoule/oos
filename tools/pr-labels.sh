@@ -11,7 +11,7 @@
 #   agent           opened by a bot: Dependabot, or the development agent (tools/as-agent.sh)
 #   risk/hardware   changes what is only proven on a scope (the paths of tools/pr-gate.sh)
 #   milestone       not a label: a pull request without one gets the milestone of the issues it closes
-#                   (`Closes #N`), when they all have the same one (ADR 0125)
+#                   (`Closes #N`), when every one of them has the same (ADR 0125); --dry prints it as milestone=N
 #
 #   tools/pr-labels.sh NUMBER        one pull request
 #   tools/pr-labels.sh --all         every open one
@@ -72,23 +72,20 @@ one() {
 			echo "#$n: unit-tested taken away: a commit came after it (ADR 0069)"
 		fi
 	fi
-	# the milestone of the issues it closes (ADR 0125): only when it has none and they agree on one
+	# the milestone of the issues it closes (ADR 0125): only when it has none and every one of them has the same
 	milestone=
 	if [ "$(printf '%s' "$pr" | jq -r '.milestone // empty')" = "" ]; then
-		owner=${repo%/*} name=${repo#*/}
-		milestone=$(gh api graphql -F owner="$owner" -F name="$name" -F n="$n" -f query='
+		milestone=$(gh api graphql -F owner="${repo%/*}" -F name="${repo#*/}" -F n="$n" -f query='
 			query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
 				pullRequest(number: $n) { closingIssuesReferences(first: 20) { nodes { milestone { number } } } } } }' \
-			--jq '[.data.repository.pullRequest.closingIssuesReferences.nodes[].milestone.number // empty] | unique
-				| if length == 1 then .[0] else empty end')
+			--jq '.data.repository.pullRequest.closingIssuesReferences.nodes // [] | map(.milestone.number) | unique
+				| if length == 1 and .[0] != null then .[0] else empty end')
 	fi
-	if [ -n "$milestone" ]; then
-		if [ $dry = 1 ]; then
-			echo "#$n: milestone $milestone"
-		else
-			gh api --method PATCH "repos/$repo/issues/$n" -F milestone="$milestone" >/dev/null
-			echo "#$n: milestone $milestone (from the issues it closes)"
-		fi
+	if [ -n "$milestone" ] && [ $dry = 1 ]; then
+		labels="$labels milestone=$milestone"
+	elif [ -n "$milestone" ]; then
+		gh api --method PATCH "repos/$repo/issues/$n" -F milestone="$milestone" >/dev/null
+		echo "#$n: milestone $milestone (from the issues it closes)"
 	fi
 	# shellcheck disable=SC2086
 	set -- $labels
