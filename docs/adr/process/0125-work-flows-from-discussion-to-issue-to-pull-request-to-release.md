@@ -1,6 +1,7 @@
 # ADR 0125: Work flows from a discussion to an issue, a pull request, main and a release, and each place has one job
 
-- Status: proposed
+- Status: accepted (2026-12-22, by the maintainer, without the 72-hour wait of ADR 0031; in force since that day,
+  and an objection is an issue or a reply in discussion #586 and can change it)
 - Date: 2026-12-22
 - Category: process
 
@@ -68,7 +69,9 @@ a change on the screen.
 - The development agent opens or names an issue for larger work and writes `Closes #N` or `Refs #N`; a pull request
   that closes an issue of a milestone moves that milestone's progress.
 - The open issues need one pass: a `type/` label each, and the milestone where one fits. Issues that are really
-  questions or ideas move to the discussions.
+  questions or ideas move to the discussions. Done on 2026-12-22: every open issue has a type, and the goals got
+  milestones M7 (fast display), M8 (measurements you can trust), M9 (analog accuracy), M10 (safe install and update)
+  and M11 (more models), next to M5 and M6.
 - Worth a second look: when the share of pull requests with `Issue: none` stays high, or when the milestones stop
   telling where the project is.
 

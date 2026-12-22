@@ -138,7 +138,7 @@ A decision that touches two categories goes where its consequences are largest a
 | [0122](hardware/0122-aimed-batches-are-read-back-to-back-by-default.md) | hardware | aimed batches are read back to back by default | proposed |
 | [0123](system/0123-an-update-restarts-by-itself-after-its-kexec-install.md) | system | an update restarts by itself after its kexec install | proposed |
 | [0124](code/0124-a-failed-gpu-helper-is-restarted-up-to-three-times.md) | code | A failed GPU helper is restarted up to three times, and the frame loop never waits for its end | proposed |
-| [0125](process/0125-work-flows-from-discussion-to-issue-to-pull-request-to-release.md) | process | Work flows from a discussion to an issue, a pull request, main and a release, and each place has one job | proposed |
+| [0125](process/0125-work-flows-from-discussion-to-issue-to-pull-request-to-release.md) | process | Work flows from a discussion to an issue, a pull request, main and a release, and each place has one job | accepted |
 <!-- end of the index -->
 
 ## Reading order for agents
