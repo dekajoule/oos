@@ -80,7 +80,8 @@ one() {
 			query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
 				pullRequest(number: $n) { closingIssuesReferences(first: 100) { totalCount nodes { milestone { number } } } } } }' \
 			--jq '.data.repository.pullRequest.closingIssuesReferences // {}
-				| select((.totalCount // 0) <= (.nodes // [] | length)) | .nodes // [] | map(.milestone.number) | unique | if length == 1 and .[0] != null then .[0] else empty end')
+				| select((.totalCount // 0) <= (.nodes // [] | length)) | .nodes // [] | map(.milestone.number) | unique
+				| if length == 1 and .[0] != null then .[0] else empty end')
 	fi
 	if [ -n "$milestone" ] && [ $dry = 1 ]; then
 		labels="$labels milestone=$milestone"
