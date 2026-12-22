@@ -26,6 +26,8 @@
 How work moves: a discussion becomes an issue, an issue a pull request, a pull request a change on `main`, and `main` a
 release. [CONTRIBUTING.md](CONTRIBUTING.md#coordinating-work) has the details.
 
+## What is OOS?
+
 OOS replaces the software of a Rigol DHO800/DHO900 oscilloscope with a Linux 6.12 kernel and a new scope application
 written in Rust. It runs from the scope's own SD card, next to the stock system, and you can switch back at any time.
 
@@ -69,6 +71,7 @@ Sources and licences of the kernel parts are listed in [kernel/README.md](kernel
 
 ## Contents
 
+- [What is OOS?](#what-is-oos)
 - [Disclaimer](#disclaimer)
 - [How OOS is made](#how-oos-is-made)
 - [Supported models](#supported-models)
