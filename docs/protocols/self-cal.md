@@ -59,7 +59,8 @@ line says `self-cal: calibration tables read again from <folder>`.
 On success the results are published as a new calibration set in `/oos/cal` (7.3) and take effect at the next set-up.
 `oos-fpgad selfcal entry|probe|zero|vertical|all` does the same from the command line. `--save` publishes to
 `/oos/cal` only. `entry` and `vertical` set the channel up with the bandwidth of the pass of `--var` (2.1); `--bw`
-measures under another bandwidth value (`afe-settings.md` 5.1), for comparisons only.
+measures under another bandwidth value (`afe-settings.md` 5.1), for comparisons only (refused with `--save` and by the
+other commands, which keep the default OFF).
 
 ### 1.2 Items and order
 
