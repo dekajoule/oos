@@ -409,6 +409,36 @@ fn a_filtered_auto_trigger_keeps_the_timeout_rule() {
     }
 }
 
+// Break it catches: a hardware-averaged Auto frame (`Frame::hw_avg`) left out because its samples, the mean of several
+// acquisitions and not the ones that armed and fired the comparator, show the other slope: the noisy frames fired on
+// the fall, left out as they are (`wrong`, not drawn), stay and are drawn once flagged as averaged by the hardware,
+// where their fall lies beyond the trigger point's column.
+#[test]
+fn a_hardware_averaged_auto_frame_keeps_the_timeout_rule() {
+    let m = auto_sweep_model();
+    let col = (m.time_per_div() as f64 * HDIV as f64 / 970.0 / (1.0 / 312.5e6)).floor() as usize;
+    let mut far = 0;
+    for seed in 0..12 {
+        let (plain, after) = noisy_sine_fired_on_the_fall(seed, 4);
+        if after <= col + 16 + oos_dsp::edges::near::NEAR_PAD {
+            continue;
+        }
+        far += 1;
+        let avg = Frame { hw_avg: true, ..plain.clone() };
+        assert_eq!((crate::wave::fired_point(&m, &plain), crate::wave::fired_point(&m, &avg)), (Some(plain.pre), None));
+        for (f, left_out) in [(&plain, true), (&avg, false)] {
+            let src = &f.ch[0];
+            let t = refine_edge(&m, f, col, |e| oos_dsp::edges::near::edge_smooth_near(src, f.pre, e, |_| true));
+            let mut ph = Phosphor::new(970, 448);
+            draw_frame(&mut ph, &m, f, None);
+            let drawn = ph.map[0].iter().any(|&x| x > 0);
+            let what = format!("seed {seed}, hw_avg {}, {after} samples after the fall", f.hw_avg);
+            assert_eq!((t.wrong, drawn), (left_out, !left_out), "{what}");
+        }
+    }
+    assert!(far * 2 > 12, "{far} of 12 frames beyond the trigger point's column");
+}
+
 // Break it catches: an Auto frame of the timeout left out because its samples cross the level in the set direction
 // near its trigger point without having fired the comparator: noise smaller than half the hysteresis (`FIRED_BAND`)
 // crossing the level at the trigger point of a clean slow fall (the comparator never armed), and a crossing that did

@@ -83,11 +83,13 @@ pub fn trig_point_stands(m: &Model, f: &Frame) -> bool {
 
 /// The trigger point of frame `f` where its samples can show that the hardware fired there (`other_slope`): a frame
 /// of samples read at the full rate (`Frame::full_rate`, not the live compression's min/max pairs) with DC trigger
-/// coupling. Its trigger point lies within `FIRED_AT` samples of the crossing the comparator fired on (trigger.md 7);
-/// with AC, LF or HF reject the comparators decide on a filtered signal (trigger.md 2.5) that the samples do not hold,
-/// and min/max pairs straddle the level wherever the signal is within their spread of it.
+/// coupling, not averaged by the hardware. Its trigger point lies within `FIRED_AT` samples of the crossing the
+/// comparator fired on (trigger.md 7); with AC, LF or HF reject the comparators decide on a filtered signal
+/// (trigger.md 2.5) that the samples do not hold, min/max pairs straddle the level wherever the signal is within their
+/// spread of it, and the samples of a hardware average (`Frame::hw_avg`) are the mean of several acquisitions, not the
+/// ones that armed and fired the comparator.
 pub fn fired_point(m: &Model, f: &Frame) -> Option<usize> {
-    (f.full_rate && !f.envelope && m.trig_coupling() == TrigCoup::Dc).then_some(f.pre)
+    (f.full_rate && !f.envelope && !f.hw_avg && m.trig_coupling() == TrigCoup::Dc).then_some(f.pre)
 }
 
 /// Samples from the trigger point of a full-rate frame within which its samples cross the level where the comparator

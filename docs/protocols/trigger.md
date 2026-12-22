@@ -424,7 +424,8 @@ half band is assumed: the comparators compare codes of their own level and band 
 is open (section 8, item 5). A crossing back within 64 samples also stands for the crossing of the other direction in
 the near window (a glitch narrower than the smoothing). Every other frame keeps the rule above: with AC, LF or HF reject
 (2.5) the comparators decide on a filtered signal the samples do not hold, and a frame of the live compression (k > 1)
-holds min/max pairs that straddle the level wherever the signal is within their spread of it. A frame of the timeout
+holds min/max pairs that straddle the level wherever the signal is within their spread of it. The same holds for a frame of the hardware average, whose samples are the mean of several acquisitions, not
+the ones that armed and fired the comparator. A frame of the timeout
 lands anywhere on the signal and cannot be told apart where the signal itself fires the comparator within 64 samples of
 its `pre`; with the other slope alone within half a screen it is then left out too. That needs noise larger than half
 the hysteresis at the level: on the signal below, a firing crossing every 4 to 6 us during the about 25 us of each
