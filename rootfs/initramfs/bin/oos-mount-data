@@ -170,11 +170,13 @@ add_journal() {
 	set -- $(od -An -tu4 -j1032 -N8 "$F") $(od -An -tu4 -j1048 -N4 "$F")
 	[ $# = 3 ] && [ $(( ($2 - $1) * (1024 << $3) )) -ge 1048576 ] ||
 		{ echo "oos-mount-data: less than 1 MiB would stay free, no journal added"; return 1; }
-	# the runs of sectors that differ, "FIRST COUNT", without sectors 2 and 3; cmp's status comes last
-	{ cmp -l "$R" "$F"; echo "cmp $?"; } | awk 'BEGIN { last = -1 } $1 == "cmp" { st = $2; next }
+	# the runs of sectors that differ, "FIRST COUNT", without sectors 2 and 3; cmp's status comes last. A listed byte
+	# says the files differ: GNU cmp 3.11 and 3.12 exit 0 after -l listed differences (diffutils bug#82289), so the
+	# status only tells trouble.
+	{ cmp -l "$R" "$F"; echo "cmp $?"; } | awk 'BEGIN { last = -1 } $1 == "cmp" { st = $2; next } { any = 1 }
 		{ s = int(($1 - 1) / 512); if (s == last) next; last = s; if (s == 2 || s == 3) next
 		  if (n && s == first + n) n++; else { if (n) print first, n; first = s; n = 1 } }
-		END { if (n) print first, n; exit st != "1" }' > "$N" ||
+		END { if (n) print first, n; exit !any || (st != "0" && st != "1") }' > "$N" ||
 		{ echo "oos-mount-data: compare error, nothing written"; return 1; }
 	echo "oos-mount-data: adding a journal to $P"
 	while read -r first count; do

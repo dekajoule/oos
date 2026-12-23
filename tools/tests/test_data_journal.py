@@ -82,6 +82,10 @@ class Journal(unittest.TestCase):
                            f'exec {E2FSPROGS["e2fsck"]} "$@"')
         fakes["mke2fs-e2fsprogs"] = f'#!/bin/sh\nexec {E2FSPROGS["mke2fs"]} "$@"'
         fakes["tune2fs-e2fsprogs"] = f'#!/bin/sh\necho tune2fs >> trace\nexec {E2FSPROGS["tune2fs"]} "$@"'
+        # CMP_L_EXIT0: cmp -l exits 0 after it listed differences, as GNU diffutils 3.11 and 3.12 do (bug#82289)
+        cmp = shutil.which("cmp")
+        fakes["cmp"] = (f'#!/bin/sh\n[ -n "$CMP_L_EXIT0" ] && [ "$1" = -l ] || exec {cmp} "$@"\n'
+                        f'{cmp} "$@"; s=$?; [ $s = 1 ] && exit 0; exit $s')
         for name, body in fakes.items():
             (root / "bin" / name).write_text(body + "\n")
             (root / "bin" / name).chmod(0o700)
@@ -171,6 +175,13 @@ class Journal(unittest.TestCase):
         self.assertEqual(others[:5], [*first.FORMAT, "flush"], result.stdout)
         self.assertEqual(others[5:8], ["mount", "umount", "tune2fs"], result.stdout)
         self.assertEqual(others[-3:], ["write 2 2", "flush", "mount"], result.stdout)
+
+    def test_the_journal_does_not_rest_on_the_status_of_cmp_l(self):
+        (self.root / "oos/setups").rmdir()
+        (self.root / "card").write_bytes(bytes(AREA))
+        result, _ = self.run_mount(CMP_L_EXIT0="1")
+        self.assertNotIn("compare error", result.stdout)
+        self.assert_clean(result)
 
     # The intent of a first format names the bytes of main's mke2fs options: a first format cut under one build is
     # finished by the other, an update's trial start and its rollback alike; the journal follows on the next start of
