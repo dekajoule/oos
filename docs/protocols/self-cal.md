@@ -4,8 +4,8 @@ The code is `hal::dho::selfcal`, `hal::dho::calfile`, `hal::dho::adc::measure`, 
 System > Self-cal of `oos-ui`.
 A made-up set of calibration files for computers without a scope is in section 16 (`hal::dho::madeup`).
 
-Status: the vertical and AFE zero calibrations ran on the unit (section 13). The ADC core calibration is host-tested
-only and not yet verified on hardware (section 15).
+Status: the vertical and AFE zero calibrations ran on the unit (section 13). The ADC core calibration ran on two
+DHO924S (section 15).
 
 Related docs: `afe-settings.md` (cal file formats, scale and offset, AFE primitives, block groups),
 `cold-boot.md` (boot-time ADC calibrations), `afe-spi.md`, `adc-mode.md`, `adc-spu-init.md`.
@@ -734,14 +734,26 @@ Volatile writes only:
 6. Two DAC levels (55268 / 10268 targets) at the cal set-up with the stored trims: span spread across cores should be <=
    ~64 codes if the stored gains are still valid. The spread at 32768 shows the offset drift.
 
-## 15. OOS ADC core calibration (host-tested only)
+## 15. OOS ADC core calibration
 
-`hal::dho::selfcal::adc_cores` follows 14.3/14.5/14.6 with these differences (not yet verified on hardware):
+`hal::dho::selfcal::adc_cores` follows 14.3/14.5/14.6 with these differences; where an item says nothing else, it is not
+yet verified on hardware:
 - The core order is detected in the normal acquisition state, in single-channel mode of the first channel. 0x1004 bit 0 is
   never set (read-back on the unit: 0x1004 = 0x04008000, bit 0 = 0).
 - The fine gains (0x1058) are set to 0, their payload fields are cleared, and the correction is by the core gains only.
 - A cancel is a failure.
 - Offsets outside -1024..1023 end the loop as not converged.
+- The offset loop (14.6 step 3) damps itself and has up to 40 rounds. The cores' offset registers are coupled (a step of
+  one moves other slots too), so one register step moves a slot by about 0.6 ADC step far from the solution and up to 2
+  near it, and the rule of 14.6, `o[n] = trunc(o[n] - e)`, swung the cores of mode 3 of a DHO924S by +5 / -4 steps every
+  round for ever (issue #897). Each core's step is halved, down to a quarter, whenever its error changes sign; a damped
+  step is rounded and at least one register step. Known how: **verified on the unit** (DHO924S, 2026-12-13, single
+  channel runs of `oos-fpgad selfcal adc --ch 1..4` in 6 to 11 rounds each, CH4 twice, and the ADC cores stage of the
+  whole System > Self-cal run for all 11 modes twice; the run was stopped before the vertical passes and nothing was
+  saved); the undamped rule failed CH4 in 4 of 4 runs. On a second DHO924S, the one of the report, every channel
+  converged (CH3, which failed at mode 2 before, in 3 of 3 runs), and a whole System > Self-cal with ADC cores On saved
+  a new set; with it the spread of the 8 core slots at 100 mV/div fell on every channel (for example 12.0 to 5.7 ADC
+  steps) and the zero error stayed within its repeatability (reported on #897, measured on a fork with this loop).
 
 `adc_plan` = table 14.7. `run_all_with` runs it before the vertical passes and hands the new trims to `configure`
 (`CalHw::use_cal_adc`), `save` publishes the new `cal_adc.hex` in a set (7.3) and `CalAdc::load` prefers it. UI: System > Self-cal > ADC cores
