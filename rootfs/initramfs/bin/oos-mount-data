@@ -27,9 +27,9 @@ have=$(cat $S/size) && [ -n "$have" ] && have=$((have)) && want=$((AREA / 512)) 
 	{ echo "oos-mount-data: $P is $((want - (have < OOS_OOSDATA_SECTORS ? have : OOS_OOSDATA_SECTORS))) sectors short: the layout needs $want, the partition has $have, the board names $OOS_OOSDATA_SECTORS, not touching it"; exit 1; }
 [ "$have" = "$OOS_OOSDATA_SECTORS" ] || not_area
 # dd also succeeds on a short read: a read of the area decides nothing unless it succeeded with every byte asked for
-R=$(mktemp) && N=$(mktemp) && I=$(mktemp) && F=$(mktemp) ||
+R=$(mktemp) && N=$(mktemp) && I=$(mktemp) && F=$(mktemp) && L=$(mktemp) ||
 	{ echo "oos-mount-data: no scratch file, not touching $P"; exit 1; }
-trap 'rm -f "$R" "$N" "$I" "$F"' EXIT
+trap 'rm -f "$R" "$N" "$I" "$F" "$L"' EXIT
 refuse_read() { echo "oos-mount-data: $1 on $P, not touching it"; exit 1; }
 # the size of a file, or a refusal: an empty or failed count is never read as zero
 size() { count=$(wc -c < "$1") && [ -n "$count" ] || refuse_read "count error"; count=$((count)); }
@@ -136,6 +136,50 @@ elif [ "$magic" != 53ef ]; then
 	put "$I" 0 1 || unmounted "write error"
 	finish
 fi
+# The leftovers of a cut that e2fsck -p does not repair by itself (docs/boot.md, "Repair after a cut"): a file whose
+# inode was written but not its directory entry (an unattached inode), with the bitmap bits and free counts of the same
+# cut. True when the read-only check e2fsck -fn, its output in $N, returns 4 and reports these and nothing else, each
+# with its question declined; any other line (a directory, a data block, the superblock, blocks two files claim, a
+# count of directories, another pass) makes it false.
+leftovers() {
+	e2fsck -fn "$P" > "$N" 2>&1
+	rc=$?
+	cat "$N"
+	[ "$rc" = 4 ] || return 1
+	# awk's END runs after an exit too: it has the last word, from `bad`
+	awk 'function no() { bad = 1; exit }
+		function ask(q) { if (want != "") no(); want = q; found++ }
+		$0 == want { want = ""; next }
+		want != "" { no() }
+		/^$/ || /^e2fsck [0-9.]+ \([^)]*\)$/ { next }
+		$0 == "Pass 1: Checking inodes, blocks, and sizes" || $0 == "Pass 2: Checking directory structure" { next }
+		$0 == "Pass 3: Checking directory connectivity" || $0 == "Pass 4: Checking reference counts" { next }
+		$0 == "Pass 5: Checking group summary information" { next }
+		/^Unattached inode [0-9]+$/ { ask("Connect to /lost+found? no"); next }
+		/^Unattached zero-length inode [0-9]+\.  Clear\? no$/ { found++; next }
+		/^(Block|Inode) bitmap differences:( +[-+]([0-9]+|\([0-9]+--[0-9]+\)))+$/ { ask("Fix? no"); next }
+		/^Free (blocks|inodes) count wrong( for group #[0-9]+)? \([0-9]+, counted=[0-9]+\)\.$/ { ask("Fix? no"); next }
+		/^[^ ]+: \*+ WARNING: Filesystem still has errors \*+$/ { next }
+		/^[^ ]+: [0-9]+\/[0-9]+ files \([0-9.]+% non-contiguous\), [0-9]+\/[0-9]+ blocks$/ { next }
+		{ no() }
+		END { exit bad || want != "" || !found }' "$N"
+}
+# e2fsck -fy after leftovers() only; the area must then pass e2fsck -fn. The output of all three goes to the log, the
+# first two also into $L for /oos/oos-data-repair.log (written at the end). e2fsck connects an unattached file to
+# /oos/lost+found as #<inode>, its data untouched, and corrects the bitmaps and counts: what it writes takes no byte of
+# a file or of another directory, so a copy of the area beforehand would keep nothing that the repair loses.
+repair() {
+	echo "oos-mount-data: e2fsck -fp returned 4 for the leftovers of a cut only, repairing them with e2fsck -fy"
+	cp "$N" "$L" || return 1
+	e2fsck -fy "$P" > "$N" 2>&1
+	rc=$?
+	cat "$N"
+	cat "$N" >> "$L" || return 1
+	case $rc in 0 | 1) ;; *) return 1 ;; esac
+	e2fsck -fn "$P"
+	rc=$?
+	[ "$rc" = 0 ] && repaired=1
+}
 # Each start forces a check before the mount (docs/boot.md); e2fsck replays a journal a cut left.
 check_mount() {
 	# Force preen even with a clean flag. A previous preen may have set it before read-only verification failed.
@@ -147,6 +191,10 @@ check_mount() {
 			e2fsck -fn "$P"
 			rc=$?
 			[ "$rc" = 0 ] || { echo "oos-mount-data: e2fsck -fn returned $rc, leaving $P unmounted"; exit 1; }
+			;;
+		4)
+			leftovers || unmounted "e2fsck -fp returned 4, e2fsck -fn $rc, not only for the leftovers of a cut"
+			repair || unmounted "the repair did not end clean (e2fsck returned $rc)"
 			;;
 		*) echo "oos-mount-data: e2fsck -fp returned $rc, leaving $P unmounted"; exit 1 ;;
 	esac
@@ -185,6 +233,7 @@ add_journal() {
 	take_area && cmp -s "$R" "$F" ||
 		{ echo "oos-mount-data: the area with the journal does not read back"; return 1; }
 }
+repaired=
 check_mount
 # $R begins with the superblock as this start found it. Only an area without owner data gets the journal without being
 # asked (ADR 0117): no start has finished on it (/oos/setups is made below) and no file is on it (a first format, or one
@@ -205,4 +254,10 @@ if ! journaled "$R"; then
 	fi
 fi
 mkdir -p /oos/cal /oos/setups /oos/shots
+# a repair is kept on /oos as well, for the starts after the next power-off; rcS warns on the start-up screen when it
+# finds the line below in /tmp/oos-data.log
+if [ -n "$repaired" ]; then
+	{ echo "== $(date)"; cat "$L"; } >> /oos/oos-data-repair.log
+	echo "oos-mount-data: repaired after a cut: unattached files in /oos/lost+found, checks in /oos/oos-data-repair.log"
+fi
 echo "oos-mount-data: $P on /oos ($(df -h /oos | tail -1 | awk '{print $4}') free)"

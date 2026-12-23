@@ -1,5 +1,33 @@
 # OOS: an open operating system for the Rigol DHO800/DHO900
 
+[![Release](https://img.shields.io/github/v/release/dekajoule/oos?filter=v*&label=release)](https://github.com/dekajoule/oos/releases/latest)
+[![Pre-release](https://img.shields.io/github/v/release/dekajoule/oos?include_prereleases&filter=v*&label=pre-release)](https://github.com/dekajoule/oos/releases)
+[![Milestones](https://img.shields.io/github/milestones/open/dekajoule/oos?label=milestones)](https://github.com/dekajoule/oos/milestones)
+[![Issues](https://img.shields.io/github/issues/dekajoule/oos)](https://github.com/dekajoule/oos/issues)
+[![Pull requests](https://img.shields.io/github/issues-pr/dekajoule/oos)](https://github.com/dekajoule/oos/pulls)
+[![Discussions](https://img.shields.io/github/discussions/dekajoule/oos)](https://github.com/dekajoule/oos/discussions)
+
+| | Where | What it is for |
+|---|---|---|
+| **Roadmap** | [Milestones](https://github.com/dekajoule/oos/milestones) | The project's goals, each with its issues and progress: [M7](https://github.com/dekajoule/oos/milestone/7) ![M7](https://img.shields.io/github/milestones/progress/dekajoule/oos/7?label=) fast display, [M8](https://github.com/dekajoule/oos/milestone/8) ![M8](https://img.shields.io/github/milestones/progress/dekajoule/oos/8?label=) measurements you can trust, [M9](https://github.com/dekajoule/oos/milestone/9) ![M9](https://img.shields.io/github/milestones/progress/dekajoule/oos/9?label=) analog accuracy, [M10](https://github.com/dekajoule/oos/milestone/10) ![M10](https://img.shields.io/github/milestones/progress/dekajoule/oos/10?label=) safe install and update, [M11](https://github.com/dekajoule/oos/milestone/11) ![M11](https://img.shields.io/github/milestones/progress/dekajoule/oos/11?label=) more models, [M5](https://github.com/dekajoule/oos/milestone/5) ![M5](https://img.shields.io/github/milestones/progress/dekajoule/oos/5?label=) a stable remote interface, [M6](https://github.com/dekajoule/oos/milestone/6) ![M6](https://img.shields.io/github/milestones/progress/dekajoule/oos/6?label=) add-ons outside the core. The display speed work follows the [draw pipeline plan](docs/draw-pipeline-plan.md). |
+| **Work** | [Issues](https://github.com/dekajoule/oos/issues) | One issue per piece of work: bugs, features, hardware reports, tasks. Say on the issue what you take. |
+| **Changes** | [Pull requests](https://github.com/dekajoule/oos/pulls) | Every change enters `main` through a pull request, after checks and a review. |
+| **Talk** | [Discussions](https://github.com/dekajoule/oos/discussions) | Questions, ideas and roadmap topics, before they become issues: [roadmap and working together](https://github.com/dekajoule/oos/discussions/586). |
+| **Releases** | [Releases](https://github.com/dekajoule/oos/releases), [CHANGELOG](CHANGELOG.md) | Tagged from `main`. Release candidates are announced in the [forum thread](https://www.eevblog.com/forum/testgear/oos-an-open-operating-system-for-the-rigol-scopes/) first. |
+
+**Have your say.** Anyone with a GitHub account can take part:
+
+- **Report or wish:** [a problem](https://github.com/dekajoule/oos/issues/new?template=bug.yml), [a report from your scope](https://github.com/dekajoule/oos/issues/new?template=hardware.yml),
+  [a wish](https://github.com/dekajoule/oos/issues/new?template=feature.yml), or [an idea to talk over first](https://github.com/dekajoule/oos/discussions/new?category=ideas).
+- **Vote:** give a 👍 to the issues and ideas you want most. The [most wanted issues](https://github.com/dekajoule/oos/issues?q=is%3Aissue+is%3Aopen+sort%3Areactions-%2B1-desc)
+  and [ideas](https://github.com/dekajoule/oos/discussions/categories/ideas?discussions_q=category%3AIdeas+sort%3Atop) are sorted by votes, and the
+  maintainers look at them when they set the order of the roadmap. Larger questions get a [poll](https://github.com/dekajoule/oos/discussions/categories/polls).
+
+How work moves: a discussion becomes an issue, an issue a pull request, a pull request a change on `main`, and `main` a
+release. [CONTRIBUTING.md](CONTRIBUTING.md#coordinating-work) has the details.
+
+## What is OOS?
+
 OOS replaces the software of a Rigol DHO800/DHO900 oscilloscope with a Linux 6.12 kernel and a new scope application
 written in Rust. It runs from the scope's own SD card, next to the stock system, and you can switch back at any time.
 
@@ -43,6 +71,7 @@ Sources and licences of the kernel parts are listed in [kernel/README.md](kernel
 
 ## Contents
 
+- [What is OOS?](#what-is-oos)
 - [Disclaimer](#disclaimer)
 - [How OOS is made](#how-oos-is-made)
 - [Supported models](#supported-models)

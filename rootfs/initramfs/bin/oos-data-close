@@ -5,7 +5,8 @@
 # 8.3, docs/update.md):
 #   oos-data-close close    the USB stick unmounted, everything synced, /oos read only
 #   oos-data-close reopen   /oos writable again (the power-off or the kexec did not come)
-# Callers: oos-ui's power-off and restart, oos-update before a kexec start, init at shutdown. Every step has a time
+# Callers: oos-ui's power-off and restart, oos-update before a kexec start, rcS before the restart or the message at
+# the end of an install start, init at shutdown. Every step has a time
 # limit, so a card or a stick that hangs does not hold the power-off up. One line on stdout; exit 1 when /oos stays
 # writable (close) or was not made writable (reopen). A stick unmounted here is mounted again when it is put in again.
 # The close begins with /tmp/oos-closing: oos-usb mounts nothing new from then on (oos-ui's power-off has made it and

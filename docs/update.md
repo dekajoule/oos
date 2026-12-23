@@ -102,7 +102,14 @@ OOS has no loader of its own, so nothing counts the starts before rcS. An image 
    a line to the kernel log, which the panel and the serial console show (`oos: update installed, restarting into it.
    Still here after two minutes: switch off at the mains, ...`; a restart that hangs after rcS can show nothing
    else), closes the data partition and requests a warm restart (a failed `reboot` is retried once as `reboot -f`). With
-   `update.warm_restart = off`, or when both restarts fail, it ends rcS and waits for a power cycle. Both paths end
+   `update.warm_restart = off`, or when both restarts fail, it closes the data partition (`oos-data-close close`, as
+   before the restart), ends rcS and waits for a power cycle; an install that did not finish closes it too before its
+   message. The message then says whether the close worked: "OOS storage is closed: switching off now is safe", or,
+   when `/oos` stayed writable, to wait one minute before switching off (after the close's sync, nothing in the
+   install start writes to `/oos` any more, and the kernel writes back what it still holds within about 35 s). Before
+   this close, a mains cut right after the message could find the install's last writes still in RAM, and on an area
+   without a journal leave a file without its directory entry ([boot.md](boot.md), "Repair after a cut"; seen on a
+   DHO924S with `update.warm_restart = off`, reported 2026-12-17; host-tested, not yet verified on hardware). Both paths end
    before starting the board, UI or watcher. The restart cannot loop: it starts from the loader, whose command line
    has no install word, so that start is the trial start and runs the ordinary rcS. An install start that ends
    rcS (installed, failed, or a warm restart that failed) leaves `/tmp/oos-install.end`, and the panel's console
@@ -455,8 +462,8 @@ command and the trial start confirmed itself about 85 s after the restart's star
 minutes in all. Leave the scope on until then: a power cycle before the confirmation leaves the trial start
 unconfirmed, so stock starts next (in persist mode too: only a confirmed start arms OOS again), and the next OOS start
 rolls the update back. With `update.warm_restart = off`, or when the restart fails, the install stops
-instead: the screen says "The update is installed" and to switch the scope off and on; power-cycle into its trial
-start. The install start runs the new build's own rcS, so an older build keeps its own rule: a downgrade to 0.3.0-rc.1
+instead: the screen says "The update is installed", that OOS storage is closed, and to switch the scope off and on;
+power-cycle into its trial start. If it says the storage could not be closed, wait one minute before switching off. The install start runs the new build's own rcS, so an older build keeps its own rule: a downgrade to 0.3.0-rc.1
 stops at a shell prompt and waits for the power cycle unless `update.warm_restart = on`. If the screen stays dark
 after the restart, power-cycle: the previous build starts if the install did not finish. A package without
 `trial kexec`, `--no-kexec` and `--new-dt` write the image directly: then power-cycle to start it on trial.

@@ -353,6 +353,45 @@ The same way for everyone, the maintainer included
   approve and it does not merge. What it is asked to look for is in
   [.github/instructions/review.instructions.md](.github/instructions/review.instructions.md).
 
+## How work flows
+
+Each place has one job, and work moves through them in one direction
+([ADR 0125](docs/adr/process/0125-work-flows-from-discussion-to-issue-to-pull-request-to-release.md)):
+
+```mermaid
+flowchart LR
+    D["Discussion<br/>question, idea, poll"] --> I["Issue<br/>one piece of work"]
+    M["Milestone<br/>one goal"] -.- I
+    I --> P["Pull request<br/>Closes #N / Refs #N"]
+    P --> MAIN["main"]
+    MAIN --> R["Release<br/>tag, CHANGELOG"]
+```
+
+- **[Discussions](https://github.com/dekajoule/oos/discussions): talk.** Questions (Q&A), ideas (Ideas), polls, roadmap and architecture. A 👍 on
+  an idea is a vote. What is agreed becomes one or more issues ("Create issue from discussion"), and the discussion
+  links them; a decision others will build on also becomes a decision record ([docs/adr](docs/adr/README.md)).
+- **[Issues](https://github.com/dekajoule/oos/issues): one piece of work each**, from an issue form. It gets the milestone of the goal it serves.
+  Whoever takes it is assigned, or says so on the issue. A 👍 is a vote: the
+  [list sorted by votes](https://github.com/dekajoule/oos/issues?q=is%3Aissue+is%3Aopen+sort%3Areactions-%2B1-desc) is one input to the order of
+  the roadmap.
+- **[Milestones](https://github.com/dekajoule/oos/milestones): the goals of the roadmap.** The description says the goal and when it is done; its
+  issues show the progress. Releases are not milestones.
+- **Pull requests: one change each.** The description names its issue: `Closes #N` when it finishes it, `Refs #N`
+  when it is a part of it, or `Issue: none` with the reason (a small fix, documentation, CI, a dependency update). It
+  gets the milestone of the issue it closes by itself (`tools/pr-labels.sh`).
+- **main and releases:** a pull request enters main squashed after its checks and its review ([below](#how-a-change-gets-into-main));
+  a release is tagged from main, and its candidates are announced in the forum thread and under Announcements.
+
+### Work from a fork
+
+Work in a fork counts as in progress until its author says it is ready. Before you bring something in from a fork, ask
+its author (on an issue, in the discussions or in the forum), take it from a release of the fork, not from a branch in
+progress, and name the author in the pull request. A pull request from a fork keeps to one topic, names the commits it
+depends on, and fills in the template: what it touches, how it was verified (on a unit, on the host only, or not run,
+ADR 0015), the real signal a measurement or decoder was checked against, and before and after pictures of a change on
+the screen. Keeping the fork in upstream's layout (the same AGENTS.md, ADRs, crates and registries) lets a change be
+lifted out without rework.
+
 ## Coordinating work
 
 - **Before you start something larger, open an issue** (or comment on an existing one) and say what you take. One issue

@@ -303,6 +303,22 @@ const TRIAL_DRAIN_US: u64 = 100_000;
 #[cfg(any(target_os = "linux", test))]
 const LOCK_KEEPS: (u64, u64) = (97, 100);
 
+/// How long after a trial that keeps the lock on its rate a second trial starts (`Trial::Again`), in us: the lock
+/// stays only where the second keeps it too (#1216). A trial whose free window shows late pictures keeps the lock for
+/// good, as before (4 ch 10 us/div on the DHO924S: all 16 trials of 2026-12-17). One pair of half-second windows, taken
+/// right after the settings' first reads, can tip a near tie: on the DHO924S (2026-12-17, the dense four-channel route
+/// after #1213) 6 of 40 visits to the 4 ch 1 us/div views and 2 ch 1 us/div kept the lock with a trial of 0.98 to 1.03
+/// (locked against free), where the other 34 read 0.84 to 0.97, and then read 3,956 to 4,765 records a second locked
+/// where most free visits of the same views read 5,000 to 5,300. Their free windows had read 4,579 to 4,799, and in
+/// three of them the locked rate fell 13 to 16 % under the one their trial measured. 1 ch 1 us/div, which keeps the
+/// lock on its rate, read 1.00 to 1.02 in each of its 16 trials, so no threshold on one pair tells it from those six;
+/// it passes a second trial as the first. A second trial makes such a keep less likely, not impossible: with another
+/// logged trial of the same visit's view standing in for it, 2 of the 6 stay kept. Two seconds: past the first second
+/// of the new settings; by the windows' lengths (not timed) the second trial decides some 4.5 to 5 s after the
+/// settings' first reads, ahead of a bench's measurement (`tools/device-bench.py` settles 6 s).
+#[cfg(any(target_os = "linux", test))]
+pub(super) const TRIAL_AGAIN_US: u64 = 2_000_000;
+
 /// The most late pictures (`stages::Picture::Late`: a step kept while the workers held a batch not yet drawn) of the
 /// screen's steps the free run may show in its window to win the trial (`ReadCost::trial_read`): 2 % of them, the
 /// gate's limit, but at least one. 2 % is less than one below fifty steps, so a window of half a second (some seventeen
@@ -355,12 +371,14 @@ fn on_time(from: (u64, u64), to: (u64, u64)) -> bool {
 
 /// The lock's trial under the settings measured last (`ReadCost::split`): none, a window locked, then a window with the
 /// lock off (after the locked one's records a second, thousandths), then the free run going on until `TRIAL_DRAIN_US`
-/// after that window (both rates, the screen's pictures at the free window's start, and the time).
+/// after that window (both rates, the screen's pictures at the free window's start, and the time); after a first trial
+/// that kept the lock on its rate, the lock on until its second trial starts (`TRIAL_AGAIN_US`, the time).
 #[cfg(any(target_os = "linux", test))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Trial {
     #[default]
     None,
+    Again(u64),
     Locked(Window),
     Free(Window, u64),
     Drain {
@@ -529,7 +547,7 @@ impl Slot {
                 late_us,
                 prep_us,
                 arm_us,
-                off: read.off,
+                off: read.lock_off(),
             });
             read.took(stamp, now_us.saturating_sub(end), count, fill_us);
             read.prep(prep_us, late_us);
@@ -609,9 +627,12 @@ pub(super) struct ReadCost {
     pub(super) off: Option<bool>,
     /// the generation of the workers' view the grant was measured under (`view`)
     gen: Option<u64>,
-    /// the lock's trial under these settings (`split`, counted by `trial_read`)
+    /// the lock's trial under these settings (`split`, counted by `trial_read`), and the rates (records a second
+    /// locked and free, thousandths) of a first trial that kept the lock (`TRIAL_AGAIN_US`; None: no such trial yet)
     #[cfg(any(target_os = "linux", test))]
     pub(super) trial: Trial,
+    #[cfg(any(target_os = "linux", test))]
+    kept: Option<(u64, u64)>,
 }
 
 impl ReadCost {
@@ -642,6 +663,10 @@ impl ReadCost {
     pub(super) fn took(&mut self, stamp: u64, us: u64, frames: u32, fill_us: u64) {
         let ns = (us * 1000 / frames.max(1) as u64).max(1);
         if self.stamp != stamp || self.mean_ns == 0 {
+            #[cfg(any(target_os = "linux", test))]
+            if let Some(line) = self.left_undecided() {
+                eprintln!("oos-ui hw: {}", line);
+            }
             let (done_us, done_stamp, records_16, gen) = (self.done_us, self.done_stamp, frames as u64 * 16, self.gen);
             let fill_us = fill_us + us;
             *self =
@@ -683,7 +708,8 @@ impl ReadCost {
     /// intake's checks), the screen's late pictures and steps so far `pictures` (`stages::Pictures::late_of`): counted
     /// in the lock's trial while one runs under these settings (`split`). The free run wins where it reads more than
     /// `LOCK_KEEPS` allows and its late pictures, counted until `TRIAL_DRAIN_US` after its window, stay within
-    /// `LATE_MOST`.
+    /// `LATE_MOST`. Where it reads too few for that and its pictures are on time, the lock runs on and the trial is
+    /// run once more `TRIAL_AGAIN_US` later: the lock stays only where the second keeps it too.
     #[cfg(any(target_os = "linux", test))]
     pub(super) fn trial_read(&mut self, stamp: u64, now_us: u64, (records, pictures): (u32, (u64, u64))) {
         if self.stamp != stamp {
@@ -698,19 +724,68 @@ impl ReadCost {
                 Some(free) => Trial::Drain { locked, free, from: w.pictures, until_us: now_us + TRIAL_DRAIN_US },
                 None => Trial::Free(w, locked),
             },
+            Trial::Again(at_us) if now_us >= at_us => Trial::Locked(Window::default()),
             Trial::Drain { locked, free, from, until_us } if now_us >= until_us => {
                 let in_time = on_time(from, pictures);
                 let off = locked * LOCK_KEEPS.1 < free * LOCK_KEEPS.0 && in_time;
                 let (l, f) = (locked / 1000, free / 1000);
-                let what = if off { "off" } else { "on" };
                 let late = if in_time { "" } else { ", its pictures late" };
                 let rates = format!("{} records a second locked, {} free{}", l, f, late);
-                eprintln!("oos-ui hw: the locked cadence is {} for these settings ({}; #998)", what, rates);
-                self.off = Some(off);
-                Trial::None
+                match (off, self.kept) {
+                    // the first trial kept the lock on its rate, its free window on time: a second one decides
+                    // (`TRIAL_AGAIN_US`); a free run with late pictures keeps it for good, as a second trial would
+                    (false, None) if in_time => {
+                        eprintln!("oos-ui hw: the locked cadence stays on until its second trial ({}; #998)", rates);
+                        self.kept = Some((locked, free));
+                        Trial::Again(now_us + TRIAL_AGAIN_US)
+                    }
+                    (_, kept) => {
+                        let what = if off { "off" } else { "on" };
+                        let first = kept.map_or(String::new(), |(l, f)| {
+                            format!("; the first trial {} locked, {} free", l / 1000, f / 1000)
+                        });
+                        eprintln!(
+                            "oos-ui hw: the locked cadence is {} for these settings ({}{}; #998)",
+                            what, rates, first
+                        );
+                        self.off = Some(off);
+                        Trial::None
+                    }
+                }
             }
             t => t,
         };
+    }
+
+    /// The final line of a lock kept by its first trial whose settings ended before its second trial decided: while
+    /// it waited for that trial (`Trial::Again`, `TRIAL_AGAIN_US`) or while it ran. Every settings that reached a first
+    /// choice log one (`took`, new settings); None where there is none to log (no first keep, or decided).
+    #[cfg(any(target_os = "linux", test))]
+    pub(super) fn left_undecided(&self) -> Option<String> {
+        let (Some((l, f)), None) = (self.kept, self.off) else {
+            return None;
+        };
+        let when = match self.trial {
+            Trial::Again(_) => "before",
+            _ => "during",
+        };
+        Some(format!(
+            "the locked cadence is on for these settings ({} records a second locked, {} free, left {} its second \
+             trial; #998)",
+            l / 1000,
+            f / 1000,
+            when
+        ))
+    }
+
+    /// Whether the lock is off, for the per-second line of the held reads (`cadence_log`): `off`, and on while a lock
+    /// kept by its first trial waits for the second (`Trial::Again`), not still to be decided.
+    pub(super) fn lock_off(&self) -> Option<bool> {
+        #[cfg(any(target_os = "linux", test))]
+        if matches!(self.trial, Trial::Again(_)) {
+            return Some(false);
+        }
+        self.off
     }
 
     /// The time from a read to the next ring's start (`arm_us`, None: no read before) and the ring's fill a record
@@ -785,7 +860,8 @@ impl ReadCost {
     /// lock off, each counting the records the intake gives the screen from its `TRIAL_LEAD`-th batch on
     /// (`trial_read`); the lock
     /// stays where it reads at least `LOCK_KEEPS` of the free run's records a second, or where the free run shows
-    /// more late pictures than `LATE_MOST` (the screen's count). Where a step's batch is bound
+    /// more late pictures than `LATE_MOST` (the screen's count); kept on the rate alone, in a second trial
+    /// `TRIAL_AGAIN_US` after it too (`Trial::Again`; the lock on in between). Where a step's batch is bound
     /// by the workers' grant, the frame ring or 1000 per ratio below what the free run reads back to back in a step,
     /// one batch a step held to its slot costs records: on 2026-12-10, against main before the lock, 1 ch 200 ns/div
     /// -42 % and 4 ch 1 us/div -16 % on a DHO804, 1 ch 1 us/div Dots On -17 % and 4 ch 1 us/div Auto -17 % on the
@@ -829,6 +905,12 @@ impl ReadCost {
     /// The records the plan of a batch allows (`lifted`: the frame ring, 1000 per ratio, `LOCKED_BYTES`), for `split`.
     pub(super) fn planned(&mut self, frames: u32) {
         self.cap = frames;
+    }
+
+    /// The rates of a first trial that kept the lock on its rate (`kept`), for a test of new settings.
+    #[cfg(test)]
+    pub(super) fn kept_once(&self) -> Option<(u64, u64)> {
+        self.kept
     }
 
     /// The settings of the last read (`read_end`), for a test that measures the reads of a run.

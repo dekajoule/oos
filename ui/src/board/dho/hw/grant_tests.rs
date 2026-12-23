@@ -1387,7 +1387,8 @@ fn free_late(late: u64, after: u64) -> Option<bool> {
     let (mut t, mut free) = (1_000_000, 0);
     while c.off.is_none() {
         if c.split(1, 30_800).0 == 1 {
-            t += 30_800;
+            // each trial's free window as the first's (a kept lock is tried again, `plan::TRIAL_AGAIN_US`)
+            (t, free) = (t + 30_800, 0);
             c.trial_read(1, t, (26, (0, t / 30_800)));
         } else {
             // from the end of the window's second read on, its late pictures spread over its 25 reads, then those
@@ -1397,7 +1398,7 @@ fn free_late(late: u64, after: u64) -> Option<bool> {
             let counted = late * (free.clamp(2, 27) as u64 - 2) / 25 + if free > 28 { after } else { 0 };
             c.trial_read(1, t, (26, (counted, 8 * free as u64)));
         }
-        assert!(free < 100, "a trial that ends");
+        assert!(t < 10_000_000, "a trial that ends");
     }
     c.off
 }
@@ -1419,7 +1420,7 @@ fn free_late(late: u64, after: u64) -> Option<bool> {
 fn the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run() {
     // each window: two reads not counted, then at least half a second and eight reads; 17 steps of 30.8 ms, 25 of 20 ms
     // and five more free until its late pictures are counted (`TRIAL_DRAIN_US`)
-    assert_eq!(trial(17, 0, 0), (Some(false), 19, 32), "17 a free read: kept");
+    assert_eq!(trial(17, 0, 0), (Some(false), 103, 64), "17 a free read: kept, after a second trial two seconds on");
     assert_eq!(trial(18, 0, 0).0, Some(true), "18 a free read: off");
     assert_eq!(trial(26, 0, 0).0, Some(true), "26: off");
     assert_eq!(trial(10, 0, 0).0, Some(false), "10: kept");
@@ -1428,7 +1429,7 @@ fn the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run
     assert_eq!(trial(26, 0, 8).0, Some(false), "26 a free read, two late in the window: kept");
     assert_eq!(trial(26, 0, 16).0, Some(true), "26 a free read, one late in the window: off");
     // a STOP in the locked window: the window starts again after it, not counted as a slow lock
-    assert_eq!(trial(17, 5, 0), (Some(false), 24, 32), "a STOP after five reads");
+    assert_eq!(trial(17, 5, 0), (Some(false), 108, 64), "a STOP after five reads");
     // the 2 % over a window of more steps (a free read every 20 ms, eight steps of a faster screen each: 200 steps in
     // the window): four late pictures go free, five keep the lock
     assert_eq!((free_late(4, 0), free_late(5, 0)), (Some(true), Some(false)), "2 % of 200 steps");
@@ -1457,4 +1458,171 @@ fn the_lock_s_trial_keeps_it_only_where_it_reads_as_many_records_as_the_free_run
     let given =
         |not_taken, filtered, no_buffer, avail| super::batch::Left { not_taken, filtered, no_buffer }.given(avail);
     assert_eq!((given(0, 0, 0, 2), given(0, 1, 0, 2), given(0, 2, 0, 26), given(3, 2, 1, 26)), (2, 1, 24, 20));
+}
+
+/// One read of the lock's trials under the settings `stamp` at `rates` records a second (locked, free): a locked read
+/// every 31.25 ms (32 a second), a free one every 20 ms, the `n`-th read's records spread so that every run of reads
+/// holds its rate (to a record); where `late`, a third of the screen's steps late, else none (the screen's count).
+fn trial_step(
+    c: &mut plan::ReadCost,
+    stamp: u64,
+    (t, n): (&mut u64, &mut u64),
+    (locked, free): (u64, u64),
+    late: bool,
+) {
+    let k = c.split(stamp, 30_800).0;
+    *n += 1;
+    let share = |rate: u64, a_second: u64| (rate * *n / a_second - rate * (*n - 1) / a_second) as u32;
+    let records = if k == 1 { share(locked, 32) } else { share(free, 50) };
+    *t += if k == 1 { 31_250 } else { 20_000 };
+    let steps = *t / 31_250;
+    c.trial_read(stamp, *t, (records, (if late { steps / 3 } else { 0 }, steps)));
+}
+
+/// The lock's trials under the settings 1 after `measured`, a first one at `first` records a second (locked, free) and,
+/// where it keeps the lock on its rate, a second at `second`; the free run's pictures late in the first trial and in
+/// the second where `late`. The choice, whether a second trial was due (`plan::Trial::Again`), and the time from the
+/// first choice to the second trial's locked window (0: none).
+fn two_trials(first: (u64, u64), second: (u64, u64), late: (bool, bool)) -> (Option<bool>, bool, u64) {
+    let mut c = plan::ReadCost::default();
+    measured(&mut c, 1, 8);
+    let (mut t, mut n, mut kept_at, mut waited) = (1_000_000, 0, None, 0);
+    while c.off.is_none() {
+        let (rates, late) = if kept_at.is_some() { (second, late.1) } else { (first, late.0) };
+        trial_step(&mut c, 1, (&mut t, &mut n), rates, late);
+        match (kept_at, c.trial) {
+            (None, plan::Trial::Again(_)) => kept_at = Some(t),
+            (Some(at), plan::Trial::Locked(_)) if waited == 0 => waited = t - at,
+            _ => {}
+        }
+        assert!(n < 1_000, "trials that end");
+    }
+    (c.off, kept_at.is_some(), waited)
+}
+
+/// Four visits of a view: records a second locked, free, and whether that one trial kept the lock.
+type Visits = [(u64, u64, bool); 4];
+
+/// The trials of the DHO924S's oos-ui log of 2026-12-17 (the 4 ch 1 us/div views, 2 ch 1 us/div, 1 ch 1 us/div and 4 ch
+/// 10 us/div; RAM builds A = main before #1213, B = main with it, blocks A1 B1 B2 A2, four visits a view each): records
+/// a second locked, free, and whether that one trial kept the lock. Every 4 ch 10 us/div line also said `its pictures
+/// late`: its free run was late, the lock kept by that.
+#[rustfmt::skip]
+const LOGGED: [(&str, Visits); 28] = [
+    ("A1 4ch-1us-peak", [(4082, 4635, false), (4241, 4743, false), (4147, 4696, false), (4175, 4799, false)]),
+    ("A1 4ch-1us", [(4041, 4435, false), (4131, 4644, false), (4044, 4379, false), (4144, 4618, false)]),
+    ("A1 4ch-1us-measure", [(4038, 4412, false), (4112, 4546, false), (4184, 4608, false), (4101, 4560, false)]),
+    ("A1 4ch-1us-again", [(4136, 4595, false), (4263, 4556, false), (3867, 4330, false), (4094, 4604, false)]),
+    ("A1 2ch-1us", [(4801, 5309, false), (4784, 5334, false), (4832, 5372, false), (5002, 5434, false)]),
+    ("A1 1ch-1us", [(8640, 8635, true), (8743, 8645, true), (8676, 8589, true), (8733, 8549, true)]),
+    ("A1 4ch-10us", [(883, 867, true), (888, 888, true), (895, 885, true), (892, 864, true)]),
+    ("B1 4ch-1us-peak", [(4860, 5216, false), (4673, 4752, true), (4825, 5310, false), (4708, 5283, false)]),
+    ("B1 4ch-1us", [(4831, 5268, false), (4734, 5246, false), (4749, 5264, false), (4746, 4920, false)]),
+    ("B1 4ch-1us-measure", [(4553, 4967, false), (4884, 5237, false), (4781, 4799, true), (4561, 5113, false)]),
+    ("B1 4ch-1us-again", [(4674, 4579, true), (4755, 4641, true), (4724, 4666, true), (4660, 5024, false)]),
+    ("B1 2ch-1us", [(5072, 5615, false), (5057, 5603, false), (5231, 5618, false), (5202, 5727, false)]),
+    ("B1 1ch-1us", [(8728, 8608, true), (8625, 8630, true), (8639, 8562, true), (8637, 8586, true)]),
+    ("B1 4ch-10us", [(875, 859, true), (874, 870, true), (880, 862, true), (875, 871, true)]),
+    ("B2 4ch-1us-peak", [(4309, 4983, false), (4168, 4822, false), (4535, 5242, false), (4400, 5095, false)]),
+    ("B2 4ch-1us", [(4379, 4888, false), (4420, 5027, false), (4240, 4957, false), (4441, 5048, false)]),
+    ("B2 4ch-1us-measure", [(4763, 5111, false), (4642, 5066, false), (4666, 5224, false), (4620, 5154, false)]),
+    ("B2 4ch-1us-again", [(4604, 5163, false), (4792, 5097, false), (4657, 4639, true), (4617, 4945, false)]),
+    ("B2 2ch-1us", [(4872, 5773, false), (4959, 5659, false), (5304, 5558, false), (5113, 5788, false)]),
+    ("B2 1ch-1us", [(8686, 8502, true), (8674, 8652, true), (8683, 8605, true), (8706, 8577, true)]),
+    ("B2 4ch-10us", [(893, 887, true), (881, 888, true), (890, 882, true), (894, 876, true)]),
+    ("A2 4ch-1us-peak", [(4081, 4455, false), (4136, 4480, false), (4135, 4478, false), (3938, 4665, false)]),
+    ("A2 4ch-1us", [(4012, 4568, false), (4007, 4377, false), (3926, 4388, false), (4005, 4603, false)]),
+    ("A2 4ch-1us-measure", [(4036, 4367, false), (4033, 4633, false), (4217, 4648, false), (4091, 4608, false)]),
+    ("A2 4ch-1us-again", [(3939, 4748, false), (4092, 4388, false), (4010, 4393, false), (4144, 4307, false)]),
+    ("A2 2ch-1us", [(4781, 5545, false), (4860, 5583, false), (4849, 5460, false), (4801, 5368, false)]),
+    ("A2 1ch-1us", [(8671, 8541, true), (8701, 8550, true), (8715, 8634, true), (8629, 8602, true)]),
+    ("A2 4ch-10us", [(887, 876, true), (890, 869, true), (893, 883, true), (880, 864, true)]),
+];
+
+/// The two B visits of 4ch-1us-again whose first trial kept the lock and whose next logged trial (the stand-in for a
+/// second trial) keeps it too: 4,755 against 4,641 (1.025) and 4,724 against 4,666 (1.012).
+const STILL_KEPT: [(&str, usize); 2] = [("B1 4ch-1us-again", 0), ("B1 4ch-1us-again", 1)];
+
+// Break it catches (#1216: after #1213 one trial kept the lock in 6 of 40 visits of the 4 ch 1 us/div views and 2 ch 1
+// us/div on the DHO924S, at 0.98 to 1.03 locked against free, those visits then reading 10 to 24 % fewer records a
+// second than the free ones): a lock kept on one pair of windows. 1 ch 1 us/div, which keeps it on its rate, reads 1.00
+// to 1.02 in its 16 trials, so no threshold on the one pair tells the two apart (1.03 turns all 16 off, 0.99 keeps 5 of
+// the 6); 4 ch 10 us/div keeps it because its free run is late (all 16 trials). Each of the 112 logged trials decides
+// as it did on the unit; a lock kept on the rate runs a second trial two seconds later, here the next logged trial of
+// the same view and block, and stays only where that keeps it too: 1 ch 1 us/div stays locked, 4 of the 6 go off, 2
+// stay (`STILL_KEPT`): fewer, not none. A lock kept by late pictures runs no second trial. Also broken by a second
+// trial that can only keep the lock, one at once or sooner than two seconds, one after a keep by late pictures, one
+// blind to late pictures, or a threshold of 1 (a 1 ch 1 us/div trial read 0.9994) or 1.03.
+#[test]
+fn a_lock_kept_by_one_trial_on_its_rate_stays_only_where_a_second_keeps_it_too() {
+    let (mut again, mut off_later) = (0, 0);
+    for (view, pairs) in LOGGED {
+        let (suits, late) = (view.ends_with(" 1ch-1us") || view.ends_with(" 4ch-10us"), view.ends_with(" 4ch-10us"));
+        for (i, &(locked, free, logged)) in pairs.iter().enumerate() {
+            let next = pairs[(i + 1) % pairs.len()];
+            let (off, second, waited) = two_trials((locked, free), (next.0, next.1), (late, late));
+            let still = STILL_KEPT.contains(&(view, i));
+            let what =
+                format!("{} visit {}: {} locked, {} free, then {} and {}", view, i + 1, locked, free, next.0, next.1);
+            assert_eq!(second, logged && !late, "a second trial after a keep on the rate, {}", what);
+            assert_eq!(off, Some(!suits && !still), "the choice, {}", what);
+            assert!(!second || waited >= 2_000_000, "the second trial two seconds after: {} us, {}", waited, what);
+            again += second as u32;
+            off_later += (second && off == Some(true)) as u32;
+        }
+    }
+    assert_eq!((again, off_later), (22, 4), "16 of 1 ch 1 us/div and the 6 tried again, 4 of those off");
+    // the late pictures count in the second trial too: a free run that reads more but is late keeps the lock
+    let (kept, faster) = ((4_674, 4_579), (4_660, 5_024));
+    assert_eq!(two_trials(kept, faster, (false, false)).0, Some(true), "the second trial on time: off");
+    assert_eq!(two_trials(kept, faster, (false, true)).0, Some(false), "the second trial's free run late: kept");
+}
+
+// Break it catches: a lock kept by its first trial, or its wait for the second, carried over to new settings (they
+// would be decided by one trial, or stay locked until the old wait ends), or the wait shown as a lock still to be
+// decided in the per-second line of the held reads (`cadence_log`), or settings left undecided without their final
+// line, with the wrong one (left before the second trial while it ran) or with a second one after their choice. New
+// settings while the lock waits for its second trial, and again while the second trial's free window runs: each runs
+// both trials of its own, and the settings left log their one final line.
+#[test]
+fn new_settings_run_both_trials_of_their_own() {
+    let mut c = plan::ReadCost::default();
+    measured(&mut c, 1, 8);
+    let (mut t, mut n) = (1_000_000, 0);
+    let keeps = (4_674, 4_579);
+    // the final line of settings left undecided, as the bench matches it (`the locked cadence is on/off`)
+    let left = |c: &plan::ReadCost, when: &str| {
+        let (l, f) = c.kept_once().expect("a first keep");
+        let rates = format!("{} records a second locked, {} free", l / 1000, f / 1000);
+        format!("the locked cadence is on for these settings ({}, left {} its second trial; #998)", rates, when)
+    };
+    while !matches!(c.trial, plan::Trial::Again(_)) {
+        assert_eq!(c.left_undecided(), None, "no line before the first trial decided");
+        trial_step(&mut c, 1, (&mut t, &mut n), keeps, false);
+        assert!(c.off.is_none() && n < 1_000, "kept by the first trial, a second to come: {:?}", c.off);
+    }
+    assert_eq!((c.off, c.lock_off(), c.split(1, 30_800).0), (None, Some(false), 1), "locked while it waits");
+    assert_eq!(c.left_undecided(), Some(left(&c, "before")), "settings left while it waits");
+    // new settings during the wait: cold, then a first trial and a second of their own
+    measured(&mut c, 2, 8);
+    assert_eq!((c.off, c.trial), (None, plan::Trial::None), "new settings: nothing carried over");
+    while !matches!(c.trial, plan::Trial::Free(..)) || c.kept_once().is_none() {
+        trial_step(&mut c, 2, (&mut t, &mut n), keeps, false);
+        assert!(c.off.is_none() && n < 1_000, "the second trial's free window: {:?}", c.off);
+    }
+    // and new settings in the second trial's free window: both trials again, the second turning the lock off
+    assert_eq!(c.left_undecided(), Some(left(&c, "during")), "settings left in the second trial");
+    measured(&mut c, 3, 8);
+    assert_eq!((c.off, c.trial, c.kept_once()), (None, plan::Trial::None, None), "new settings again");
+    let (mut seen_again, mut kept_at) = (false, None);
+    while c.off.is_none() {
+        let rates = if kept_at.is_some() { (4_660, 5_024) } else { keeps };
+        trial_step(&mut c, 3, (&mut t, &mut n), rates, false);
+        if !seen_again && matches!(c.trial, plan::Trial::Again(_)) {
+            (seen_again, kept_at) = (true, Some(t));
+        }
+        assert!(n < 2_000, "trials that end");
+    }
+    assert_eq!((seen_again, c.off), (true, Some(true)), "kept by the first, off by the second");
+    assert_eq!(c.left_undecided(), None, "decided: its line was the final one");
 }

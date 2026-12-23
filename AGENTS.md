@@ -80,6 +80,9 @@ work on its own (ADR 0039). Everything above holds for it, and:
 - It acts on GitHub as the App `dekajoule-oos-agent`: `tools/as-agent.sh git push ...`, `tools/as-agent.sh gh pr
   create ...`. Its commits carry the maintainer's sign-off. Its pull requests need no waiting time and merge by
   themselves once `test`, `compare`, `owner`, `unit` and `review` pass; it switches auto-merge on for each one.
+- Its pull requests follow the flow of ADR 0125: larger work has an issue first (an existing one, or one it opens),
+  and the description says `Closes #N`, `Refs #N`, or `Issue: none` with the reason. It does not bring in work from a
+  fork on its own: only from a release of the fork, after its author said it is ready, with the author named.
 - One topic per pull request, about 400 changed lines; `tools/check.sh`, `tools/compare-base.sh` and
   `tools/privacy-scan.py` before every push, and the maintainer's private check (a local hook). A change that is not
   meant to change behaviour says `Behaviour: unchanged`; one that is says what changes.

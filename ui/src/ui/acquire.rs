@@ -473,6 +473,10 @@ impl Ui {
                 self.m.status = TrigStatus::Stop;
             }
             self.counts.wfm_rate = 0.0;
+        } else if !session && !live {
+            // nothing on: the screen's acquisition step is skipped, no frame is shown, so the status of the last one
+            // does not stand (#1185)
+            self.m.status = TrigStatus::Wait;
         }
         self.step_grade();
     }
@@ -1727,8 +1731,13 @@ pub fn fast_plan(
     let x_per_sample = f.dt / tdiv * w as f64 / HDIV as f64;
     if x_per_sample > 0.5 || f.envelope || f.roll || f.scan || crate::wave::drawn_as_record(f, m) {
         // the record's 3600 points: fewer thin out the picture of a fast signal (at 8 samples a period, two points a
-        // column lit a fifth fewer pixels than 3600, and those a sixth fewer than a nearly continuous curve)
-        let rec = crate::wave::to_record(f, m, FAST_POINTS, window, t_first);
+        // column lit a fifth fewer pixels than 3600, and those a sixth fewer than a nearly continuous curve); none of a
+        // frame triggered on the other slope (#581): nothing drawn, as on the workers (`wave::draw_record`)
+        let Some(rec) = crate::wave::to_record_drawn(f, m, FAST_POINTS, window, t_first) else {
+            let spans = std::array::from_fn(|_| None);
+            let plan = FastPlan::Raw { ti: f.pre as f64, class: None, off: 0.0, spans, drawn: false };
+            return FastFrame { plan, triggered: false, fold: [None; NCH], per_column: Some(0) };
+        };
         // the statistics on the screen record, as the measurements of a sparse record; none of a frame drawn as its
         // record, as on the workers (`framestats::fold_frame`): its measurements come from the record path
         let counts = !crate::wave::drawn_as_record(f, m);
@@ -1973,6 +1982,24 @@ mod polls_tests {
 #[cfg(test)]
 mod rate_tests {
     use super::*;
+
+    // Break it catches (#1185): with every channel and the logic analyser off the screen skips its acquisition step,
+    // and the status of the last frame (TRIG'D) stood in RUN for good; it waits, and STOP still says STOP
+    #[test]
+    fn with_nothing_on_the_status_waits_in_run() {
+        let mut ui = Ui::new(Source::Hw { shared: Default::default(), seen: 0 });
+        (ui.m.run, ui.m.trig_mode, ui.m.status) = (RunState::Run, TrigMode::Normal, TrigStatus::Triggered);
+        ui.step(0.02);
+        assert_eq!(ui.m.status, TrigStatus::Triggered, "a channel on: the status stands until the wait is over");
+        for c in 0..NCH {
+            ui.m.ch[c].on = false;
+        }
+        ui.step(0.02);
+        assert_eq!(ui.m.status, TrigStatus::Wait);
+        ui.m.run = RunState::Stop;
+        ui.step(0.02);
+        assert_eq!(ui.m.status, TrigStatus::Stop);
+    }
 
     #[test]
     fn force_on_non_hardware_sources_keeps_natural_interval() {

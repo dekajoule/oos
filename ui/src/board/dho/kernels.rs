@@ -571,7 +571,8 @@ mod tests {
     }
 
     // Timing guard (tools/perf-guard.sh): the board's lines kernel against the reference on a sparse screen record
-    // (3600 points over 970 columns, a noisy sine and a square edge now and then).
+    // (3600 points over 970 columns, a noisy sine and a square edge now and then). With one rounding a column (the hull)
+    // it took 0.34 of the reference's time on an M1 host, the pieces rounded one by one 0.63.
     #[test]
     #[ignore]
     fn perf_guard_line_spans() {
@@ -597,7 +598,7 @@ mod tests {
         std::hint::black_box((&a, &b));
         let r = new.as_secs_f64() / old.as_secs_f64();
         println!("line_spans {n} points: reference {old:?}, board {new:?} (ratio {r:.2})");
-        assert!(r <= 0.8, "the board's lines kernel must keep its gain: ratio {r:.2}");
+        assert!(r <= 0.5, "the board's lines kernel must keep its gain: ratio {r:.2}");
     }
 
     // Timing guard (tools/perf-guard.sh): the board's grid against the reference on the sparse views' grids, one

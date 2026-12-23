@@ -13,7 +13,7 @@
 //! `trace_points` rounds them and join the hull of their column. The caller takes this path only where no row is NaN
 //! (`Rows::plain`) and the columns of the points never decrease. The board's version works from a plan of the view
 //! (`oos_dsp::lines::Plan`, kept with the columns of the points): the fractions of the crossings are the same for every
-//! record of a view.
+//! record of a view, and a column on the screen is rounded once, as the hull of its pieces (`oos_dsp::lines::planned`).
 
 use crate::board::Board;
 use oos_dsp::lines::{Plan, Rows, Span};
@@ -137,6 +137,129 @@ mod tests {
             }
         }
         assert!(cases > 700, "{cases}");
+    }
+
+    /// The picture of `draw_trace` as the points give it: the spans of `trace_points` (the columns and rows worked out
+    /// with the expressions of `trace_columns`), each added pixel by pixel to the rows of the band. Returns the rows it
+    /// added to.
+    fn picture_of_points(band: &mut [u16], pw: usize, ph: usize, r_lo: usize, t: &Trace) -> std::ops::Range<usize> {
+        let ch = &t.m.ch[t.c];
+        let (wd, ht) = (pw as f32, ph as f32);
+        let (tdiv, vdelay, ppd_x) = (t.view.0 as f64, t.view.1 as f64, wd as f64 / crate::model::HDIV as f64);
+        let x_of =
+            |k: usize| -> f32 { (((t.rec_t0 + k as f64 * t.dt - vdelay) / tdiv) * ppd_x + wd as f64 / 2.0) as f32 };
+        let xs: Vec<f32> = (0..t.v.len()).map(x_of).collect();
+        let k_y = (ht / crate::model::VDIV) / ch.volts_per_div();
+        let y_of = |val: f32| ht / 2.0 - (val + ch.offset) * k_y;
+        let (b0, b1) = (r_lo as i32, (r_lo + band.len() / pw) as i32);
+        let (mut lo, mut hi) = (i32::MAX, i32::MIN);
+        trace_points(&xs, t, (0, pw as i32), ph as i32, y_of, |_| t.w, &mut |cx, r0, r1, w| {
+            let (a, b) = (r0.max(b0), r1.min(b1 - 1));
+            for r in a..=b {
+                let idx = ((r - b0) * pw as i32 + cx) as usize;
+                band[idx] = band[idx].saturating_add(w);
+                (lo, hi) = (lo.min(r), hi.max(r));
+            }
+        });
+        if lo > hi {
+            0..0
+        } else {
+            lo as usize..hi as usize + 1
+        }
+    }
+
+    // Break it catches: a picture of `draw_trace` that differs in one pixel from the one the points give (a column's
+    // span rounded otherwise by the board's kernel, a pixel added twice or to the wrong row of a band, a weight not
+    // saturating, rows reported that it did not add to), over sparse screen records of every kind: flat and noisy,
+    // edges, spikes, clipped beyond the picture, gaps, half rows, rows far off the screen; 1 to 3600 points, the
+    // record before, inside or across the screen, every channel with its offset and scale, weights up to the
+    // saturation of the counts, whole maps and bands of rows.
+    #[test]
+    fn draw_trace_puts_the_pixels_of_the_points() {
+        let mut rng = Rng(0x51_7cc1_b727_220a);
+        let mut cases = 0;
+        for (pw, ph) in [(1024usize, 456usize), (970, 448), (1024, 328), (1024, 96), (64, 40), (1024, 1)] {
+            for kind in 0..9 {
+                for _ in 0..6 {
+                    let mut m = Model { dots: crate::model::Dots::Off, ..Model::default() };
+                    let c = (rng.next() * 4.0) as usize % 4;
+                    m.ch[c].vscale = (rng.next() * crate::model::VSCALES.len() as f32) as usize;
+                    m.ch[c].vscale = m.ch[c].vscale.min(crate::model::VSCALES.len() - 1);
+                    m.ch[c].offset = (rng.next() - 0.5) * 8.0 * m.ch[c].volts_per_div();
+                    let vpd = m.ch[c].volts_per_div();
+                    let n = match kind % 3 {
+                        0 => 3600,
+                        1 => 1 + (rng.next() * 3600.0) as usize,
+                        _ => 2 + (rng.next() * 40.0) as usize,
+                    };
+                    // the record's window against the screen's: the same, shifted, shorter or longer
+                    let window = m.time_per_div() as f64 * 10.0;
+                    let span = window * [1.0, 1.0, 0.37, 2.5, 1.0][(rng.next() * 5.0) as usize % 5];
+                    let t0 = -span / 2.0 + window * (rng.next() as f64 - 0.5) * [0.0, 0.2, 1.3][kind % 3];
+                    let mut y = 0.0f32;
+                    let v: Vec<f32> = (0..n)
+                        .map(|k| {
+                            let r = rng.next();
+                            y = match kind {
+                                // flat with noise of a fraction of a row
+                                0 => 0.003 * (r - 0.5) * vpd,
+                                // a square with edges and noise
+                                1 => (if (k / 300) % 2 == 0 { 1.6 } else { -1.6 }) * vpd + 0.01 * (r - 0.5) * vpd,
+                                // spikes
+                                2 if r < 0.02 => 3.5 * vpd,
+                                2 => 0.0,
+                                // clipped: far beyond the picture's top and bottom
+                                3 => (r - 0.5) * 30.0 * vpd,
+                                // gaps
+                                4 if r < 0.03 => f32::NAN,
+                                4 => y * 0.8 + (r - 0.5) * vpd,
+                                // rows on halves
+                                5 => ((r * 64.0).floor() - 32.0) * vpd / (ph as f32 / 8.0) * 0.5,
+                                // rows far off the screen (beyond the hull's bound), now and then
+                                6 if r < 0.01 => 1e6 * vpd,
+                                // a sine over the screen
+                                _ => 3.0 * vpd * (k as f32 * 0.011).sin() + 0.02 * (r - 0.5) * vpd,
+                            };
+                            y
+                        })
+                        .collect();
+                    let w = [24u16, 1, 24 * 255, 40_000][(rng.next() * 4.0) as usize % 4];
+                    let t = Trace {
+                        c,
+                        m: &m,
+                        view: (m.time_per_div(), m.delay),
+                        rec_t0: t0,
+                        dt: span / n as f64,
+                        v: &v,
+                        w,
+                        z: None,
+                        pairs: false,
+                    };
+                    // a band of rows (or the whole map) over counts that are there already, some near saturation
+                    let r_lo = if rng.next() < 0.5 { 0 } else { (rng.next() * ph as f32) as usize % ph };
+                    let rows = if r_lo == 0 && rng.next() < 0.5 { ph } else { 1 + (rng.next() * 60.0) as usize };
+                    let rows = rows.min(ph - r_lo);
+                    let before: Vec<u16> = (0..pw * rows)
+                        .map(|_| match (rng.next() * 8.0) as usize {
+                            0 => 65_000,
+                            1 => (rng.next() * 100.0) as u16,
+                            _ => 0,
+                        })
+                        .collect();
+                    let (mut want, mut got) = (before.clone(), before);
+                    let want_rows = picture_of_points(&mut want, pw, ph, r_lo, &t);
+                    let got_rows = super::super::draw_trace(&mut got, pw, ph, r_lo, &t);
+                    let apart = want.iter().zip(&got).position(|(a, b)| a != b).map(|i| (i % pw, r_lo + i / pw));
+                    assert!(
+                        apart.is_none() && want_rows == got_rows,
+                        "{pw}x{ph} kind {kind} n {n} channel {c} band {r_lo}+{rows}: first pixel apart at {apart:?}, \
+                         rows {want_rows:?} vs {got_rows:?}"
+                    );
+                    cases += 1;
+                }
+            }
+        }
+        assert!(cases >= 300, "{cases}");
     }
 
     // Break it catches: `trace_columns` drawing through `trace_lines` where its rows can be NaN.

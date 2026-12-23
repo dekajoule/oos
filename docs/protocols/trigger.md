@@ -403,13 +403,54 @@ frame header code, dword 0 holds source [31:28], object [3:0], plot type [19:18]
 word 3 [13:0] = TX time count; word 4 = frame number in the batch; words 5..7 a time stamp (1.6 ns ticks assumed). No
 trigger position.
 
-The UI does not trust `pre` for the edge trigger: the fast path and `to_record` take the edge of the set
-direction nearest `pre` (up to half a screen) on the smoothed signal. On a slow, noisy signal the comparator now and
-then fires on the other slope (seen on the unit, #581), and hundreds of samples from the level crossing (#580). With
-no edge of the set direction within half a screen but one of the other direction, the fast path draws no picture of
-that frame in Normal and Single, where every frame was triggered (`drawpipe::Trigger::wrong`); at `pre` it would show
-the mirrored slope. In Auto only such an edge at `pre` counts, as a frame of the timeout has no edge of its own; a
-frame without any edge is drawn as before.
+The UI does not trust `pre` for the edge trigger: the fast path and `to_record` take the edge of the set direction
+nearest `pre` (up to half a screen) on the smoothed signal. On a slow, noisy signal the comparator now and then fires on
+the other slope (seen on the unit, #581), and hundreds of samples from the level crossing (#580). With no edge of the
+set direction within half a screen but one of the other direction, the fast path draws no picture of that frame in
+Normal and Single, where every frame was triggered (`drawpipe::Trigger::wrong`); at `pre` it would show the mirrored
+slope. In Auto only such an edge at `pre` counts, as a frame of the timeout has no edge of its own; a frame without any
+edge is drawn as before. Under an edge trigger on a channel, a frame read at the full rate as samples with DC trigger
+coupling is the exception (`wave::fired_point`): its `pre`
+lies next to the crossing the comparator fired on (below), so where its samples show that comparator firing next to
+`pre`, the frame is decided as in Normal. Firing means, as in 2.3: the samples, unsmoothed, cross the level in the set
+direction within 64 samples of `pre` (`wave::FIRED_AT`), after they were beyond the level -+ half the hysteresis
+(`wave::FIRED_BAND`) with no crossing of the level since (the comparator armed). A crossing of noise smaller than half
+the hysteresis did not fire it, nor does a crossing farther from `pre`. The window is what the unit showed: with 64
+samples (and any crossing, without the band) the frames fired on the other slope at 20 us/div were all left out (0 of 32
+screenshots with the mirrored trace against 30 of 32 before), with 4 samples and the full band none (27 of 32 against 28
+of 32 on main, 2026-12-22). Where within the window the comparator fires is not yet verified on hardware: the share of
+frames off the edge was measured at the resolution of a screen column (below), and the units of `pre`, the pre-sample
+compensation (section 4) and the sample delays of the channels (`cold-boot.md` 3.10) may each move it by samples. The
+half band is assumed: the comparators compare codes of their own level and band (2.3), whose match to the samples' volts
+is open (section 8, item 5). A crossing back within 64 samples also stands for the crossing of the other direction in
+the near window (a glitch narrower than the smoothing). Every other frame keeps the rule above: the other trigger types
+(pulse, video, bus and the rest; `Model::trig_coupling` is DC for them all) fire at the end of their own condition, not
+on a crossing of the level in a slope's direction, also on the raw window of a deep record, where only the near window
+counts for every type; with AC, LF or HF reject (2.5) the comparators decide on a filtered signal the samples do not
+hold; a frame of the live compression (k > 1) holds min/max pairs that straddle the level wherever the signal is within
+their spread of it; and the samples of a frame of the hardware average are the mean of several acquisitions, not the
+ones that armed and fired the comparator. A frame of the timeout lands anywhere on the signal and cannot be told apart where the signal itself fires the comparator within 64 samples of
+its `pre`; with the other slope alone within half a screen it is then left out too. That needs noise larger than half
+the hysteresis at the level: on the signal below, a firing crossing every 4 to 6 us during the about 25 us of each
+period near the level on the falling side, so about one frame of the timeout in 500 (129 samples in 1500, 25 us in 1000
+us; estimated, not measured), on a signal the hardware fires on anyway; what is lost is that one picture, which would
+show the other slope at `pre`, the mirrored trace this rule removes. Seen on a DHO924S before the change: a 1 kHz sine
+of 1 Vpp from the built-in generator on CH1 at 200 mV/div, edge rising at 0 V, DC, noise reject off, Auto, four channels
+(312.5 MSa/s, the full rate) at 100 us/div and faster showed a second, falling trace through the trigger point, often
+doubled about 7 us apart: glitches of +-50 to 70 mV every 4 to 6 us, more than the hysteresis of 0.3 div, fire the
+rising comparator on the falling slope, microseconds from where the sine crosses the level, and the next rising crossing
+(about 510 us away) lies beyond half the screen. Noise reject (0.7 div) or the 20 MHz bandwidth limit hide it; the stock
+firmware draws such frames too. The band and the DC-only rule of this form are tested on the host only
+(`drawpipe::tests::near`), on a unit not yet verified on hardware.
+
+A frame left out this way leaves the picture before it on the screen. That holds where a frame is drawn: the dense path
+of the workers and of the frame loop (`drawpipe::dense`, `fast_plan`), and where they draw a frame from its screen record
+instead (`wave::draw_record`, `wave::to_record_drawn`): the sparse path of fast time bases (it falls back to the record
+where it finds no edge), High res and Peak detect below the full rate on every time base, envelopes. Not covered: the
+records of the record path itself (`wave::to_record`), which keep such a frame at the trigger point it had before (its
+edge elsewhere, or `pre`): the newest record behind the measurements and STOP (`wave::hw_record`), the records the
+software Average folds in (`fold_average`, `drawpipe::average`) and a hardware segment played back. Leaving a record out
+there changes what the measurements and the average count, which is not part of this rule.
 
 With AC or LF-reject coupling (2.5) the comparators decide on the filtered signal, which the samples do not hold. The
 software level (the set level around the frame mean, `wave::sw_trig_level`) only comes close to it, so a crossing of it

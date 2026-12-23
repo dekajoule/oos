@@ -15,7 +15,9 @@
 //! it applies: the columns of the points are the same for every record of a view, so a `Plan` worked out once for a
 //! view keeps the point runs of each column and, for each crossing of an edge, the fractions `reference` works out
 //! again for every record (a division and four clamps). It applies where every crossing goes to the next column and
-//! the rows of the record are finite and within `BOUND`, and takes `reference` otherwise.
+//! the rows of the record are finite and within `BOUND`, and takes `reference` otherwise. Where the rows also lie
+//! within `HULL_BOUND` of the picture (a trace on the screen or near it), it rounds each column once (`hull`): the
+//! pieces of a column touch, so the union of their rounded rows is their rounded hull.
 
 use std::cell::RefCell;
 
@@ -68,6 +70,21 @@ struct Runs {
     start: Vec<u32>,
     col: Vec<i32>,
     cross: Vec<Cross>,
+    /// the most points of a run, where every crossing has the form `hull` needs (`hull_fits`) and the points are fewer
+    /// than `HULL_POINTS`, else 0
+    hull: usize,
+    /// for `hull`, of every run but the last: its first and its last point, and the crossing after it
+    steps: Vec<Step>,
+}
+
+/// A run with a leaving piece as `hull` reads it: its points `s..=last`, the crossing's fractions `tb0` (the column's
+/// right edge) and `tb1` (the end of the entering piece in the next column).
+#[derive(Clone, Copy, Debug)]
+struct Step {
+    s: u32,
+    last: u32,
+    tb0: f32,
+    tb1: f32,
 }
 
 /// What `reference` and `planned` need to know of a view: the columns of its points (`xs`, never decreasing, and their
@@ -104,7 +121,7 @@ fn runs(xs: &[f32], cols: &[i32]) -> Option<Runs> {
     if xs.is_empty() || !xs.iter().all(|x| x.is_finite()) {
         return None;
     }
-    let mut r = Runs { start: vec![0], col: vec![cols[0]], cross: Vec::new() };
+    let mut r = Runs { start: vec![0], col: vec![cols[0]], cross: Vec::new(), hull: 0, steps: Vec::new() };
     for k in 1..xs.len() {
         let (cx0, cx1) = (cols[k - 1], cols[k]);
         if cx0 == cx1 {
@@ -122,7 +139,22 @@ fn runs(xs: &[f32], cols: &[i32]) -> Option<Runs> {
         r.col.push(cx1);
     }
     r.start.push(xs.len() as u32);
+    if xs.len() < HULL_POINTS && r.cross.iter().all(hull_fits) {
+        r.hull = r.start.windows(2).map(|p| (p[1] - p[0]) as usize).max().unwrap_or(0);
+        let each = r.start.windows(2).zip(&r.cross);
+        r.steps = each.map(|(p, c)| Step { s: p[0], last: p[1] - 1, tb0: c.tb0, tb1: c.tb1 }).collect();
+    }
     Some(r)
+}
+
+/// Whether `hull` may take a crossing: its piece in the column before starts at that column's last point (`ta0` is 0),
+/// ends where its piece in the next column starts (`tb0` and `ta1` the same number), and that one ends at the next
+/// point but for a few units of the last place (`tb1` at least `1 - 2^-20`). They hold for the crossings of columns
+/// below 2^23 (the floor of a column lies at or before it, `cx + 1` is the next column's floor, and the next point lies
+/// before `cx + 1`); the check keeps `hull` to them. `tb0` and `ta1` are compared as numbers as well, so that NaN (two
+/// points at one column with different floors, where `1 / (x1 - x0)` is infinite) never passes.
+fn hull_fits(c: &Cross) -> bool {
+    c.ta0 == 0.0 && c.tb0 == c.ta1 && c.tb0.to_bits() == c.ta1.to_bits() && c.tb1 >= 1.0 - 1.0 / (1u32 << 20) as f32
 }
 
 /// The rows of a piece of a line from row `ya` to row `yb` in the picture of `top + 1` rows, rounded: `(first, last)`,
@@ -245,6 +277,18 @@ pub fn planned(plan: &Plan, v: &[f32], rows: Rows, cols: (i32, i32), hi: i32, ou
         let mut y = y.borrow_mut();
         y.clear();
         y.extend(v.iter().map(|&x| rows.row(x)));
+        // the rows close to the picture: each column's hull (`hull`)
+        if runs.hull > 0 && y.iter().fold(true, |ok, &r| ok & (r.abs() <= HULL_BOUND)) {
+            // the points of the plan are fewer than `HULL_POINTS`: the rest is never read
+            y.resize(HULL_POINTS, 0.0);
+            let fixed: &[f32; HULL_POINTS] = y[..].try_into().expect("HULL_POINTS rows");
+            match runs.hull {
+                1..=4 => hull::<4>(runs, fixed, cols, hi, out),
+                5..=8 => hull::<8>(runs, fixed, cols, hi, out),
+                _ => spans(runs, &y, cols, hi, out),
+            }
+            return true;
+        }
         // not finite (a gap, or a row beyond the f32 range) or large: the reference's arithmetic decides
         if !y.iter().fold(true, |ok, &r| ok & (r.abs() <= BOUND)) {
             return false;
@@ -292,6 +336,105 @@ fn spans(runs: &Runs, y: &[f32], (c_lo, c_hi): (i32, i32), hi: i32, out: &mut Ve
             out.push((cx, span.0, span.1));
         }
     }
+}
+
+/// The largest absolute row `hull` takes: two rows that should be one point after a crossing's arithmetic (the end of
+/// the entering piece and the run's first point, `y0 + (y1 - y0) * tb1` with `tb1` at least `1 - 2^-20`, against `y1`)
+/// then lie less than a row apart: at most 2^17 * 2^-20 for `tb1` and a few units of the last place of 2^17 (2^-6 each)
+/// for the three roundings, below 0.25.
+pub const HULL_BOUND: f32 = 65536.0;
+
+/// The points `hull` takes fewer of (a power of two).
+const HULL_POINTS: usize = 4096;
+
+/// `spans` with one rounding a column: the span of a column is the hull of the values of its pieces, rounded and clipped
+/// once, without a branch on the data, the run read as `K` points (its last one repeated, `K` at least the longest run).
+///
+/// Why it is `spans`: a column's pieces are the entering piece (from the crossing's value at the column's left edge to
+/// its value at `tb1`, the run's first point but for the rounding), the run (its extremes, when it has two points or
+/// more) and the leaving piece (from the run's last point, `ta0` being 0, to the value at the right edge). Each one
+/// touches the next within less than a row (`HULL_BOUND`), so their rounded rows form one interval without a gap;
+/// rounding keeps the order (the hull of the rounded pieces is the rounded hull), and the part of one interval inside
+/// the picture is the union of the parts of its pieces inside it (`piece` drops a piece outside, the hull clips it).
+/// The run's points join a column without a leaving piece only from two points on (the last column of the plan): a
+/// lone point there is not a piece of the reference, and `tb1` may round to the row next to it.
+fn hull<const K: usize>(runs: &Runs, y: &[f32; HULL_POINTS], (c_lo, c_hi): (i32, i32), hi: i32, out: &mut Vec<Span>) {
+    // every index is below `HULL_POINTS` (the plan has fewer points): the mask keeps the compiler's bounds checks out
+    let at = |k: u32| y[k as usize & (HULL_POINTS - 1)];
+    let top = hi - 1;
+    let nr = runs.col.len();
+    let c0 = i64::from(runs.col[0]);
+    // the runs of the columns c_lo - 1 (its leaving piece enters c_lo) .. c_hi; the columns of runs follow each other
+    let first = (i64::from(c_lo) - 1 - c0).clamp(0, nr as i64) as usize;
+    let end = (i64::from(c_hi) - c0).clamp(0, nr as i64) as usize;
+    if first >= end {
+        return;
+    }
+    // every column's span is written, and the count moves on for those with rows: no branch on the data
+    let base = out.len();
+    out.resize(base + (end - first), (0, 0, 0));
+    let spans = &mut out[base..];
+    let mut k = 0;
+    let mut put = |cx: i32, lo: f32, hi_: f32| {
+        let (a, b) = ((lo.round() as i32).max(0), (hi_.round() as i32).min(top));
+        spans[k] = (cx, a, b);
+        k += (cx >= c_lo && a <= b) as usize;
+    };
+    // the values of the piece entering the column: lowest, highest
+    let (mut in_lo, mut in_hi) = (f32::INFINITY, f32::NEG_INFINITY);
+    // the runs with a leaving piece: all but the plan's last
+    let mid = end.min(nr - 1);
+    for (st, &cx) in runs.steps[first..mid].iter().zip(&runs.col[first..mid]) {
+        // the run's points, its last repeated up to K
+        let (lo, hi_) = extremes::<K>(std::array::from_fn(|j| at(st.s + (j as u32).min(st.last - st.s))));
+        let (y0, d) = (at(st.last), at(st.last + 1) - at(st.last));
+        let (edge, end) = (y0 + d * st.tb0, y0 + d * st.tb1);
+        put(cx, lower(lower(lo, in_lo), edge), upper(upper(hi_, in_hi), edge));
+        (in_lo, in_hi) = (lower(edge, end), upper(edge, end));
+    }
+    if end == nr {
+        // the plan's last column: the entering piece, and its run from two points on
+        let run = &y[runs.start[nr - 1] as usize..runs.start[nr] as usize];
+        if run.len() >= 2 {
+            (in_lo, in_hi) = run.iter().fold((in_lo, in_hi), |(l, h), &p| (lower(l, p), upper(h, p)));
+        }
+        put(runs.col[nr - 1], in_lo, in_hi);
+    }
+    out.truncate(base + k);
+}
+
+/// The lower of two rows that are numbers (a compare and a select: `f32::min` also makes a NaN quiet).
+#[inline(always)]
+fn lower(a: f32, b: f32) -> f32 {
+    if b < a {
+        b
+    } else {
+        a
+    }
+}
+
+/// The higher of two rows that are numbers (see `lower`).
+#[inline(always)]
+fn upper(a: f32, b: f32) -> f32 {
+    if b > a {
+        b
+    } else {
+        a
+    }
+}
+
+/// The lowest and the highest of `p`, rows that are numbers, as a tree of pairs (no chain through every value).
+#[inline(always)]
+fn extremes<const K: usize>(p: [f32; K]) -> (f32, f32) {
+    let (mut lo, mut hi) = (p, p);
+    let mut w = K;
+    while w > 1 {
+        w /= 2;
+        for j in 0..w {
+            (lo[j], hi[j]) = (lower(lo[j], lo[j + w]), upper(hi[j], hi[j + w]));
+        }
+    }
+    (lo[0], hi[0])
 }
 
 #[cfg(test)]

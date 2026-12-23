@@ -58,7 +58,9 @@ line says `self-cal: calibration tables read again from <folder>`.
 
 On success the results are published as a new calibration set in `/oos/cal` (7.3) and take effect at the next set-up.
 `oos-fpgad selfcal entry|probe|zero|vertical|all` does the same from the command line. `--save` publishes to
-`/oos/cal` only.
+`/oos/cal` only. `entry` and `vertical` set the channel up with the bandwidth of the pass of `--var` (2.1); `--bw`
+measures under another bandwidth value (`afe-settings.md` 5.1), for comparisons only (refused with `--save` and by the
+other commands, which keep the default OFF).
 
 ### 1.2 Items and order
 
@@ -99,10 +101,19 @@ then rebuild the 801-row scale table of one bandwidth block group.
 | 0 | 2 | (0, 0, 5) "S20M" | 0 |
 | 1 | 5 | (0, 0, 31) "155M" | 1 |
 | 2 | 6 | (0, 0, 63) "315M" | 2 |
-| 3 | 0xa | (3, 3, 7) "350M" | 3 |
+| 3 | 1 | (3, 3, 63) "OFF" | 3 |
 
-Note: group 3 is measured with the (3, 3, 7) filter, but the 350M setting maps to group 0 and OFF / >= 400 MHz map to group 3
-(`afe-settings.md` 5.2).
+Each pass measures its group under a bandwidth setting that reads the group at run time (`afe-settings.md` 5.2), so the
+zero codes are those of the filter they are used with; group 3 is read with OFF (the default), 8M and 400 MHz..1.2 GHz,
+and measured with OFF. Earlier versions measured the fourth pass with the value 0xa, (3, 3, 7) "350M", which the run time
+maps to group 0, while OFF reads group 3 (issue #1225: after a Vertical run a DHO804 with the bandwidth limit off showed
+its zero 0.2..0.4 div lower from 100 mV/div up than below; with the factory file it did not). That the filter is the
+cause on that unit is assumed, not yet verified on hardware. A `cal_vertical.hex` without group 3 (12 blocks, or one
+group of 64-byte records) keeps its layout (2.6): OFF then still reads the group it falls back to (`afe-settings.md`
+1.3), measured under that group's filter. On the developer's DHO924S a
+group 3 measured under the 350M filter has zero codes within about 10 DAC codes of the other groups (its calibration
+file), so the filter moves the zero there by much less. Host test: `hal::dho::selfcal` test
+`every_block_group_is_measured_with_the_filter_it_is_read_with`.
 
 ### 2.2 Per configuration
 
@@ -187,6 +198,12 @@ Results: the 20 ints per channel of `cal_afe_zero.hex` (`afe-settings.md` 1.3/3.
 
 ### 3.1 Sequence
 
+0. Read the chip's own buffer trim word: efuse word 0x63, the word the AFE init writes to r33 (`afe-spi.md`, init
+   steps 3 and 4: `0x33 <- e63`), with the read sequence of the init, then r2a and r2b written back to their words
+   from before the read (`read_efuse`). Nothing else holds the word: the chip answers a read of r33 with a status
+   pattern only, and the AFE shadows of a running OOS are built at the hand-over without r2f..r34 (oos-ui's self-cal
+   and `oos-fpgad selfcal` both start from `seq::State::handover`), so the same read works after a cold start by OOS,
+   a stock start or a kexec. The read on a configured AFE instead of in the init is not yet verified on hardware.
 1. ADC mode of the channel; `dac_enable(ch, 0)` (r27 bits 15/7 = 0, offset DAC off);
    **gear GPIO low** (the only place gear 0 is used); `cz_buf(ch, 8, 8)` (r33[7:0] = 0x88 = its init value, W(33)).
 2. Three configurations: nominal 1 mV/div (IG 0, VGA 0, ATT 2, SGA 0, SGAR 0, MUX 3, MUXR 1), 41.3 mV/div (IG 0, VGA 1,
@@ -197,6 +214,10 @@ Results: the 20 ints per channel of `cal_afe_zero.hex` (`afe-settings.md` 1.3/3.
    - else stop with an error.
    Wait 1 s.
 3. Gear GPIO high, `dac_enable(ch, 1)`. There is no measurement-based failure.
+4. Write r33 back as a whole word: the word of step 0. This also happens when the item stops early (cancel, unexpected input mode). Without it the
+   chip stays at 0x88 and every zero code the vertical passes measure afterwards fits that session only: a start
+   after the run rebuilds r33 from the efuse and shows the zero about +0.19 div away (issue #1225, measured on a
+   DHO804; not yet verified on the DHO924S).
 
 Which result slot a step fills depends on the type and, for type 0, on the VGA gain (r29[9:8]: 0 -> 25, 1 -> 2.5 in mode
 0x4000):
@@ -253,11 +274,13 @@ Primitive details (names of `hal::dho::afe::Afe`):
 | `comp_trim` | r07[6:0] = v, W(07) |
 | `vga_output(ch, sel)` | mode 0x4000: r29[3:0] = sel ? 0 : 1, W(29) |
 | `cz_buf(ch, a, b)` | r33[7:0] = a \| b << 4, W(33) |
+| `buf_word(ch, w)` | r33 = w (the whole word), W(33): the restore of 3.1 step 4 |
+| `read_efuse(ch, addr)` | the efuse read of `afe-spi.md` init step 3 for one word, then W(2a), W(2b) with their words from before: 3.1 step 0 |
 
 Side effects of the sequence: r23 bit 13 stays set, r26[15:11] ends as 0b00010 (init 0x3200 has bit 13 set), r29[3:0] ends at
 0/1 (init 2), r2a keeps 0x160 + the last input select, r07[6:0] keeps the comparator trim. Whether these matter in normal
 operation is not known. OOS runs the zero calibration on a copy of the AFE shadows and does not restore these bits
-explicitly.
+explicitly (r33 is the exception: step 4 of 3.1 writes it back).
 
 ## 4. ADC gain & offset - summary
 
@@ -438,7 +461,7 @@ file comes first, then `/rigol/data`, then `/rigol/data/default`, both read only
 4. `selfcal::afe_zero(hw, afe, old) -> [i32; 20]`: section 3 (three configurations, searches, slot table). Slots a
    configuration does not reach keep their value.
 5. `selfcal::vertical_entry` + `rebuild_scales`: section 2 on a **scratch copy** of the table, with ADC mode "channel only",
-   four passes with the band values 2/5/6/0xa via the normal set-up, the tuple list of 2.2, and the formulas of 2.2.
+   four passes with the band values 2/5/6/1 via the normal set-up, the tuple list of 2.2, and the formulas of 2.2.
    Abortable between configurations; on abort or failure nothing is kept.
 6. `selfcal::adc_cores`: sections 14 and 15.
 7. The new tables take effect at the next set-up: the UI reloads the calibration after a successful run.
