@@ -34,7 +34,8 @@ BNC. Without it, reflections on the cable look like overshoot.
 1. Square wave on CH1, filter Full, time base so a few periods show, depth 1 M or more.
 2. Analysers > Bandwidth: Source CH1, View On. Signal freq **Auto**: the fundamental is below 625 MHz.
    Bins/period: choose so that "picture step" is at most a tenth of the expected rise time (10 MHz square wave,
-   2000 bins: 50 ps).
+   2000 bins: 50 ps). A slow pulse rate needs many bins: 71 kHz with 50000 bins (the most) is 0.28 ns a bin, with
+   5000 bins 2.8 ns, too coarse for a 1 ns edge. The record needs more points than bins (1 M points or more for 50000).
 3. Read: -3 dB, rise 10-90 %, overshoot. The edge picture must be clean. If it is smeared, the period was not found
    exactly or the generator jitters against the ADC clock.
 4. Repeat for 10 mV / 100 mV / 1 V/div and for CH2..CH4.
