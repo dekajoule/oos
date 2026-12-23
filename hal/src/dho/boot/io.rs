@@ -109,6 +109,22 @@ pub fn fpga_wait_s() -> f64 {
 /// repeat as well.
 pub const FPGA_BOOT_RETRIES: u32 = 2;
 
+/// The start-up screen's line (`oos_hal::bootstatus`) for the stage "FPGA image" when the BOOT command is repeated
+/// (attempt 1, 2, ...): state and detail. The stage keeps running, not a warning: the screen keeps a warning to the
+/// end, and a repeat that is answered is a start that worked. One that is not answered either ends in the cold boot's
+/// version check, which fails the stage.
+pub fn repeat_status(attempt: u32) -> (&'static str, String) {
+    ("run", format!("the BOOT command got no answer, sent again ({} of {})", attempt, FPGA_BOOT_RETRIES))
+}
+
+/// The detail of the stage's `ok` once the image runs, after `repeats` repeats of the BOOT command: empty without one.
+pub fn repeated_ok_detail(repeats: u32) -> String {
+    match repeats {
+        0 => String::new(),
+        n => format!("BOOT answered on repeat {} of {}", n, FPGA_BOOT_RETRIES),
+    }
+}
+
 /// What `up_with_boot_retries` needs from the board.
 pub trait Link<B: Bus> {
     /// Loads the PCIe host driver and xdma and maps BAR1.
@@ -403,6 +419,65 @@ mod tests {
         let first = link.bar();
         let e = up_with_boot_retries(first, MAIN, FPGA_BOOT_RETRIES, &mut link).err().expect("an error");
         assert!(e.contains("PCIe") && e.contains("no link"), "{}", e);
+    }
+
+    /// The start-up screen after a start whose first BOOT was lost and whose repeats lose `lost` more: the lines
+    /// `oos-fpgad cold-boot --power-on` writes for the stage "FPGA image" (its repeats from `repeat_status`, then the
+    /// stage's `ok` when 0x4000 shows the image, else the `fail` of the cold boot's version check), as the screen
+    /// reads them.
+    fn screen_after(lost: u32) -> crate::bootstatus::View {
+        use crate::bootstatus::line;
+        let log: Log = Default::default();
+        let mut link = FakeLink::new(&log, lost);
+        let mut text = line(4.0, "run", "FPGA image", "loading the image from flash")
+            + &line(7.0, "run", "FPGA image", "PCIe link");
+        let first = link.bar();
+        let mut bar = up_with_boot_retries(first, MAIN, FPGA_BOOT_RETRIES, &mut link).unwrap();
+        let repeats: Vec<u32> = events(&log).iter().filter_map(|e| e.strip_prefix("repeat ")?.parse().ok()).collect();
+        for &n in &repeats {
+            let (state, detail) = super::repeat_status(n);
+            text += &line(7.0 + 4.0 * n as f64, state, "FPGA image", &detail);
+        }
+        let t = 8.0 + 4.0 * repeats.len() as f64;
+        if bar.rd(0x4000) == MAIN {
+            text += &line(t, "ok", "FPGA image", &super::repeated_ok_detail(repeats.len() as u32));
+            text += &(line(t, "run", "Sample clock (PLL lock)", "") + &line(t + 1.0, "end", "", ""));
+        } else {
+            text += &line(t, "fail", "FPGA image", "0x4000 shows another image");
+            text += &line(t, "abort", "", "see /tmp/oos-cold.log");
+        }
+        crate::bootstatus::parse(&text)
+    }
+
+    // Break it catches: the line of a repeated BOOT staying on the start-up screen as a warning after the repeat was
+    // answered and the image runs (#1231).
+    #[test]
+    fn an_answered_repeat_leaves_no_warning_on_the_start_up_screen() {
+        let v = screen_after(0);
+        let fpga = &v.stages[0];
+        assert_eq!((fpga.label.as_str(), fpga.state), ("FPGA image", crate::bootstatus::State::Ok));
+        assert_eq!(fpga.detail, "BOOT answered on repeat 1 of 2");
+        assert_eq!((v.warnings().count(), v.failed().map(|s| s.label.clone())), (0, None));
+        assert_eq!(v.finished, Some(Ok(())));
+        // a second repeat that is answered: the same
+        let v2 = screen_after(1);
+        assert_eq!((v2.stages[0].state, v2.warnings().count()), (crate::bootstatus::State::Ok, 0));
+        assert_eq!(v2.stages[0].detail, "BOOT answered on repeat 2 of 2");
+    }
+
+    // Break it catches: a start whose repeats got no answer either shown as a start that worked.
+    #[test]
+    fn unanswered_repeats_still_fail_the_stage() {
+        let v = screen_after(99);
+        assert_eq!(v.failed().map(|s| s.label.as_str()), Some("FPGA image"));
+        assert_eq!(v.stages[0].state, crate::bootstatus::State::Fail);
+        assert!(matches!(v.finished, Some(Err(_))));
+    }
+
+    // Break it catches: a start without a repeat getting the repeat's note on its ok line.
+    #[test]
+    fn a_start_without_a_repeat_has_no_note() {
+        assert_eq!(super::repeated_ok_detail(0), "");
     }
 
     #[test]

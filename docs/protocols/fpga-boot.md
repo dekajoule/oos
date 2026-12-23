@@ -184,8 +184,10 @@ main image never loads.
   driver (the BAR is unmapped first, and BOOT is not sent while a module stays loaded: reconfiguring the FPGA behind a
   bound endpoint can lock the CPU up), sends BOOT again, waits as after the first one, loads the drivers and checks
   again. At most twice, because a factory image that loads more slowly than this unit's would swallow the first repeat as
-  well; then the cold boot reports the version it reads, as before. A repeat shows as a warning on the start-up screen
-  and in `/tmp/oos-cold.log`. The start that works the first time is unchanged.
+  well; then the cold boot reports the version it reads, as before. While a repeat runs, the start-up screen shows it
+  on the running line "FPGA image"; when the image then runs, the line ends as passed with the note "BOOT answered on
+  repeat 1 of 2" (or 2 of 2), and when no repeat is answered, the version check fails it. `/tmp/oos-cold.log` keeps every repeat. The
+  start that works the first time is unchanged.
 - **Verified on the unit** (four cold starts with the fixed code, 2026-11-08, each the same): the first BOOT was lost
   again; at 0x4000 = 0xe1060816 OOS unloaded both modules, sent BOOT again, the Zynq console printed `Recv Command
   Boot!!!` 3.6 s (3.57 to 3.61 s) after the factory image's hand-over and ran the second FSBL pass, PCIe came up a

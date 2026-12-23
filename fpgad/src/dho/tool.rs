@@ -441,7 +441,7 @@ fn tool_power_on(
     if booted.is_none() {
         say("run", "FPGA image", "loading the image from flash");
     }
-    // after a repeated BOOT command the stage keeps the warning's text, not "PCIe link"
+    // after a repeated BOOT command the stage keeps the repeat's text, not "PCIe link"
     let repeats = std::cell::Cell::new(0u32);
     let up = || {
         if repeats.get() == 0 {
@@ -449,23 +449,22 @@ fn tool_power_on(
         }
         pcie_up()
     };
+    // the stage runs on while BOOT is repeated: a warning would stay on the screen after a repeat that worked (#1231)
     let noted = |n: u32| {
         repeats.set(n);
-        say(
-            "warn",
-            "FPGA image",
-            &format!(
-                "the BOOT command got no answer, sent again ({} of {})",
-                n,
-                oos_hal::dho::boot::io::FPGA_BOOT_RETRIES
-            ),
-        );
+        let (state, detail) = oos_hal::dho::boot::io::repeat_status(n);
+        say(state, "FPGA image", &detail);
     };
     let mut step = |n: u32| {
         let g = oos_hal::dho::boot::stage(n);
         if *cur != Some(g) {
             if let Some(c) = *cur {
-                say("ok", c, "");
+                let detail = if c == oos_hal::dho::boot::stage(1) {
+                    oos_hal::dho::boot::io::repeated_ok_detail(repeats.get())
+                } else {
+                    String::new()
+                };
+                say("ok", c, &detail);
             }
             say("run", g, "");
             *cur = Some(g);
