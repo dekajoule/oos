@@ -661,7 +661,7 @@ pub mod whole {
     const LANES_MAX: usize = 8;
 
     /// What `spans` drew: columns `c0..c1`, rows `rmin..=rmax`, and the pixels.
-    type Used = (usize, usize, usize, usize, usize);
+    type Used = oos_dsp::columns::Drawn;
 
     /// `deposit_codes` of every channel `lanes` holds (by index, into `maps` of the same index) in one walk over the
     /// read-out: per column the extremes of every word of its groups at once (the kernel `lane_extremes`), so the groups
@@ -813,31 +813,10 @@ pub mod whole {
     }
 
     /// The spans `sp` (`spans`: global columns `c0..c1`, rows `rmin..=rmax`, `pixels` of them) added at `wgt` to `map`,
-    /// the band of `w` columns from global column `lo_col` on.
+    /// the band of `w` columns from global column `lo_col` on: the board's kernel `add_spans` (ADR 0083; the reference
+    /// `oos_dsp::columns::add_spans` adds them column by column, or sweeps the rows when the spans are long).
     fn add_spans(map: &mut [u16], lo_col: usize, w: usize, sp: &Spans, used: Used, wgt: u16) {
-        let (c0, c1, rmin, rmax, pixels) = used;
-        let (lo, hi) = (&sp.lo[..], &sp.hi[..]);
-        let (b0, b1) = (c0 - lo_col, c1 - lo_col);
-        if pixels > sweep_cost(rmax - rmin + 1, c1 - c0) {
-            for r in rmin..=rmax {
-                let row = &mut map[r * w + b0..r * w + b1];
-                let r = r as i16;
-                for ((px, &a), &b) in row.iter_mut().zip(&lo[c0..c1]).zip(&hi[c0..c1]) {
-                    // wgt where a <= r <= b, else 0: no branch per pixel
-                    let inside = ((a <= r) & (r <= b)) as u16;
-                    *px = px.saturating_add(wgt & 0u16.wrapping_sub(inside));
-                }
-            }
-        } else {
-            for c in c0..c1 {
-                let (a, b) = (lo[c], hi[c]);
-                let mut i = a.max(0) as usize * w + c - lo_col;
-                for _ in a..=b {
-                    map[i] = map[i].saturating_add(wgt);
-                    i += w;
-                }
-            }
-        }
+        (kernels().add_spans)(map, w, lo_col, (&sp.lo, &sp.hi), used, wgt);
     }
 
     /// Per global column the rows of `deposit` (`lo`..=`hi`, empty when lo > hi), kept per thread so a frame allocates
@@ -854,12 +833,6 @@ pub mod whole {
         static LANES: std::cell::RefCell<Vec<Spans>> = const { std::cell::RefCell::new(Vec::new()) };
         /// the first sample of each column of `deposit_channels`
         static EDGES: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-    }
-
-    /// Scattered pixel writes the row sweep of `rows` x `cols` pixels is worth: about one scattered read-modify-write per
-    /// eight pixels of the sweep (eight u16 lanes per vector step, a compare and an add each). Only the speed depends on it.
-    fn sweep_cost(rows: usize, cols: usize) -> usize {
-        rows * cols / 8
     }
 
     /// The spans of `deposit` in the global columns `cols` into `sp`: columns `c0..c1`, the rows used (`rmin..=rmax`)
@@ -1588,7 +1561,7 @@ pub mod whole {
                                 assert!(a == b, "n {} xps {} ti {} y {} {} wgt {}", n, xps, ti, ypv, y0, wgt);
                                 let mut sp = Spans::default();
                                 if let Some((c0, c1, r0, r1, px)) = spans(&v[..], &m, 0..w, h, &mut sp) {
-                                    sweeps += (px > sweep_cost(r1 - r0 + 1, c1 - c0)) as usize;
+                                    sweeps += oos_dsp::columns::sweep_pays(r1 - r0 + 1, c1 - c0, px) as usize;
                                 }
                                 cases += 1;
                             }
