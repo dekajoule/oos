@@ -385,7 +385,8 @@ Host-tested with cuts at every write (`tools/tests/test_data_first_format.py`, w
 the filesystem has one (the feature `has_journal` only, which every ext3 or ext4 driver and every e2fsck read): a cut
 while oos-ui replaces a file then leaves a transaction that the check below replays, instead of a half-done change.
 Without a journal such a cut can leave a file's inode written but not its directory entry, which `e2fsck -p` refuses to
-repair by itself, so the partition stays unmounted until a person runs `e2fsck -fy` (seen on a DHO924S, 2026-12-10). A
+repair by itself (seen on a DHO924S, 2026-12-10); the start then repairs it as in "Repair after a cut" below, and the
+file is found in `lost+found`. A
 partition gets its journal after the ordinary check and mount when it has none and either holds no owner data (no start
 has finished on it, so no `/oos/setups`, and no file on it outside `lost+found`: a first format, or one a cut stopped
 before its journal) or the owner asked for it with `data.journal = on` in `/oos/system.conf` (ADR 0010: off by default
@@ -411,7 +412,8 @@ Each ordinary boot forces a full check of the data partition with `e2fsck -fp`. 
 even if preen marked the filesystem clean before read-only verification failed on an earlier boot, and replays a
 journal the last power-off left. Status 0 permits a writable mount at `/oos`. Status 1 can mean preen only marked the
 filesystem clean after an unclean shutdown.
-After status 1, a separate forced read-only check (`e2fsck -fn`) must return 0 before mounting. Any other preen
+After status 1, a separate forced read-only check (`e2fsck -fn`) must return 0 before mounting. Status 4 is repaired
+only for the leftovers of a cut ("Repair after a cut" below). Any other preen
 status, including a request to reboot, or any verification failure leaves the partition unmounted. If mounting fails,
 boot continues with persistent OOS storage unavailable and reports a **Data storage** warning on the start-up screen
 and in **System > About**. The mount log, including any failed check and its status, is in `/tmp/oos-data.log`.
@@ -439,6 +441,34 @@ After repairing the clone, boot it and confirm a successful mount in the log.
 
 The mount decision is host-tested with synthetic results. Writable mounting and check time after both an orderly
 shutdown and an unclean shutdown still need verification on hardware.
+
+**Repair after a cut.** A power cut while the kernel still holds writes of an ext2 partition (no journal) can leave a
+file whose inode was written but not its directory entry: an unattached inode, with the block and inode bitmap bits
+and free counts of the same cut. `e2fsck -p` repairs the bitmaps and counts but stops at the inode (status 4), and
+until this repair the partition then stayed unmounted, so OOS ran without its settings, SSH keys and calibration
+(seen on a DHO924S after a mains cut in the stop after an install, reported 2026-12-17; the area had no journal). After status
+4, `oos-mount-data` runs the read-only check `e2fsck -fn` and repairs by itself only when that returns 4 and reports
+nothing but these problems, each line in the exact form e2fsprogs 1.47 prints, each with its question declined
+(ADR 0126):
+
+- `Unattached inode N` with `Connect to /lost+found? no`, and `Unattached zero-length inode N.  Clear? no`
+- `Block bitmap differences:` and `Inode bitmap differences:` with `Fix? no`
+- `Free blocks count wrong` and `Free inodes count wrong`, for a group or the whole filesystem, with `Fix? no`
+
+beside the version line, the five pass headings, empty lines and the summary. Any other line (a directory, an entry, a
+data block outside the area, blocks two files claim, the superblock or the journal, a count of directories, an extra
+pass) or another status leaves the partition unmounted, as before. A repair is `e2fsck -fy`, which must return 0 or
+1, then `e2fsck -fn`, which must return 0; otherwise the partition stays unmounted. `e2fsck -fy` connects each file
+to `/oos/lost+found` as `#<inode>`, with its data untouched, and corrects the bitmaps and counts; problems `e2fsck -p`
+repairs itself before it stops (an entry of a deleted inode, a link count) it repaired before this rule as well. The
+output of both checks and the repair is in `/tmp/oos-data.log`; the first two are also appended to
+`/oos/oos-data-repair.log`, and the start-up screen warns **Data storage: Repaired after a power cut**. No copy of the
+partition is made before the repair: the only spare place is RAM, which the next power-off clears, and the repair
+writes no byte of a file's data or of another directory than `lost+found`, so the copy would keep nothing the repair
+loses; the logged read-only check records the state it found. Host-tested with e2fsprogs 1.47.2 under BusyBox and
+GNU tools: the state of the unit made with `debugfs`, repaired and mounted with every file kept, and three kinds of
+damage beside it refused; the classification of each output line with scripted e2fsck output
+(`tools/tests/test_data_repair.py`). Not yet verified on hardware.
 
 The start-up screen goes away 2 s after a clean start (5 s with warnings); a failed start stays until a tap and names
 the stage; System > About shows the last result. After 60 s without a new status line a tap leaves the screen (hung
@@ -601,8 +631,8 @@ shows it.
 
 While the drain runs, `/oos/oos-close.report` holds `begun`; a clean drain removes it. A drain that gave up replaces it
 with the owners that did not finish (`not finished: WLAN save, self-cal`, or `USB stick (no answer from oos-usb)`) and
-creates `/tmp/oos-data.unclean`. `oos-data-close close` creates `/tmp/oos-closing` itself as well (the kexec start and
-init's shutdown), and a stick it can only detach, or one oos-usb answered `detached` for, adds `stick: not unmounted,
+creates `/tmp/oos-data.unclean`. `oos-data-close close` creates `/tmp/oos-closing` itself as well (the kexec start, the end
+of an install start and init's shutdown), and a stick it can only detach, or one oos-usb answered `detached` for, adds `stick: not unmounted,
 detached` to the report and creates the same mark. After an unclean close `oos-data-close reopen` refuses: when the
 power does not go, `/oos` stays as it is until the next start, oos-ui keeps refusing writes and keeps its startup setup
 in RAM, and a failed kexec start does not remount `/oos` read-write either ([update.md](update.md)). A clean reopen
