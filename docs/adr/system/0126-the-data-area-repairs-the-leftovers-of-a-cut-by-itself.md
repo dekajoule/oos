@@ -1,4 +1,4 @@
-# ADR 0125: The data area repairs the leftovers of a cut by itself, and nothing else
+# ADR 0126: The data area repairs the leftovers of a cut by itself, and nothing else
 
 - Status: proposed
 - Date: 2026-12-22

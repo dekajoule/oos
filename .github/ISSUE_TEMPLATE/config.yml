@@ -1,6 +1,12 @@
 blank_issues_enabled: false
 contact_links:
-  - name: A question about using OOS
+  - name: A question
+    url: https://github.com/dekajoule/oos/discussions/categories/q-a
+    about: Ask in the discussions (Q&A). The forum thread is welcome too.
+  - name: An idea to talk over first, or a vote
+    url: https://github.com/dekajoule/oos/discussions/categories/ideas
+    about: Ideas and votes (a thumbs up) live in the discussions; what is agreed becomes an issue.
+  - name: Talk about OOS in the forum
     url: https://www.eevblog.com/forum/testgear/oos-an-open-operating-system-for-the-rigol-scopes/
     about: The thread in the EEVblog forum is the place for questions and for talking about OOS.
   - name: The guide

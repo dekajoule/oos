@@ -173,21 +173,21 @@ measurements above do not establish parity or blind time.
 
 ### PR series and per-step exit evidence
 
-Status on main at 10 December 2026: **merged** means the named slice landed, **open** means work remains in the
+Status on main at 22 December 2026: **merged** means the named slice landed, **open** means work remains in the
 step, and **not started** means no implementation slice is identified here. PR numbers identify merged slices, not
 proof that the full exit evidence is complete. Step 3d was added to the series after the original proposal.
 
 | Step | Status | Merged PRs and remaining work |
 |---|---|---|
-| 0 | open | #1036 and #1052 landed picture counters; #1058 has `tools/device-bench.py` record them with the link payload and both blind-time estimates (host only, no unit run yet); complete full-path tails and conservation evidence remains open. |
-| 1 | open | #985 pins a link budget, #1022 landed fill cadence and #1108 ends a slow fill when no further record can complete in its wait; #1112 (`acq.read_lead`) and #1120 (`acq.frame0 = steady`) are merged opt-in, off by default and not verified on a unit; full source-service evidence remains open. |
-| 2 | open | #855 landed the CH1 newest-record batch route; #1064 and #1113 moved the sparse grid and the sparse line geometry onto board kernels, and #1218 has the line kernel round a column once, as the hull of its pieces (`oos_dsp::lines::planned`); sparse service evidence remains open. |
-| 3 | open | #912, #921, #924–#927, #932, #952, #959, #961, #1022 and #1088 landed grant, hold and cadence slices, #1088 the lock per view by its rate; whole-path exit evidence remains open. |
-| 4 | open | #963 and #965 landed the near rule and multichannel code walk; shared refinement and remaining consumers are open. |
-| 5 | open | #1027 and #1045 landed dirty-row folding; screen clear and difference planes remain open. |
-| 6 | open | #970 and #973 landed band geometry and batch drawing, #1129 the Dots in them, #1144 a frame only into the bands it reaches; remaining routes and bounds are open. |
+| 0 | open | #1036 and #1052 landed picture counters; #1058 has `tools/device-bench.py` record them with the link payload and both blind-time estimates; #1057 gives `tools/flicker-meter.py` a pass or fail verdict for the steadiness gate; #1127 (`acq.cadence_log`, off by default) logs the held fills and reads once a second; complete full-path tails and conservation evidence remains open. |
+| 1 | open | #985 pins a link budget, #1022 landed fill cadence and #1108 ends a slow fill when no further record can complete in its wait; #1142 reads aimed batches back to back and #1159 turns that on by default (`acq.flow`, ADR 0122; 4 ch 10 us/div 884 to 895 records a second on the DHO924S); #1125 checks frames 0 and 1 of a batch of up to 128 frames once the settings stand, by default (ADR 0118); #1112 (`acq.read_lead`) stays opt-in, off by default and not verified on a unit; full source-service evidence remains open. |
+| 2 | open | #855 landed the CH1 newest-record batch route; #1064 and #1113 moved the sparse grid and the sparse line geometry onto board kernels, #1219 has the line kernel round a column once, as the hull of its pieces (`oos_dsp::lines::planned`), and #1221 keeps NaN fractions out of that hull; sparse service evidence remains open. |
+| 3 | open | #912, #921, #924–#927, #932, #952, #959, #961, #1022 and #1088 landed grant, hold and cadence slices, #1088 the lock per view by its rate; #1191 has the merge wait only for a set of the current view (3c), #1217 runs a second trial where a trial keeps the lock on its rate with its free window on time, and keeps the lock only where that one keeps it too (a free window with late pictures still decides at once; 3d); whole-path exit evidence remains open. |
+| 4 | open | #963 and #965 landed the near rule and multichannel code walk; #1213 has a decoded frame's channels share their column boundaries (host numbers only); #1166 adds the portable reference for Peak column spans from native codes, not yet called; shared refinement and remaining consumers are open. |
+| 5 | open | #1027 and #1045 landed dirty-row folding; #1178 has the fast path collect Dots as saturating pixels instead of wrapping differences; screen clear and the remaining difference-plane bounds remain open. |
+| 6 | open | #970 and #973 landed band geometry and batch drawing, #1129 the Dots in them, #1144 a frame only into the bands it reaches; #1148 bounds the unit-count Lines band by a grant and #1189 pins the plan's grant bound in a test; remaining routes and bounds are open. |
 | 7 | open | #971 landed Dots on the codes route, #1129 put them into the batch bands; worst-case bounds remain open. |
-| 8 | open | #981 landed per-frame measurements on the codes route; shared-pass statistics remain open. |
+| 8 | open | #981 landed per-frame measurements on the codes route; #1209 takes a measured window's moments from its codes in one pass; shared-pass statistics remain open. |
 | 9 | open | #980 landed dense zoom on the codes route, #1129 its Dots in the zoom bands; sparse zoom and remaining gates are open. |
 | 10 | open | #962 landed software Average from read-out words; remaining semantics and removal of replaced decode need proof. |
 

@@ -27,6 +27,7 @@ while [ $# -gt 0 ]; do
 	--method) method=$2; shift ;;
 	--input) shift ;;
 	-f) case $2 in context=*) context=${2#context=} ;; esac; shift ;;
+	-F) shift ;;
 	*) path=$1 ;;
 	esac
 	shift
@@ -617,6 +618,43 @@ class PullRequests(unittest.TestCase):
         self.assertEqual(calls.read_text().splitlines(), ["POST repos/owner/oos/issues/7/labels"], "nothing taken away")
         self.pull(["hal/src/dho/seq.rs"])
         self.assertNotIn("-unit-tested", self.labels(), "no label, nothing to take away")
+
+    def test_the_milestone_of_the_issues_it_closes(self):
+        # ADR 0125: a pull request without a milestone gets the one every issue it closes has
+        name = lambda path: self.dir / (path.replace("/", "_").replace("?", "_").replace("=", "_") + ".json")
+
+        def closes(*milestones, total=None):
+            name("graphql_datareposito").write_text(json.dumps({"data": {"repository": {"pullRequest": {
+                "closingIssuesReferences": {"totalCount": len(milestones) if total is None else total,
+                                            "nodes": [{"milestone": None if m is None else {"number": m}}
+                                                      for m in milestones]}}}}}))
+
+        self.pull(["docs/x.md"], title="Docs: something")
+        self.assertEqual(self.labels(), {"area/docs", "type/docs"}, "it closes no issue")
+        closes(5)
+        self.assertIn("milestone=5", self.labels())
+        closes(6, 6)
+        self.assertIn("milestone=6", self.labels())
+        closes(5, 6)
+        self.assertFalse({"milestone=5", "milestone=6"} & self.labels(), "two milestones: none")
+        closes(5, None)
+        self.assertNotIn("milestone=5", self.labels(), "an issue without one: none")
+        closes(None)
+        self.assertEqual(self.labels(), {"area/docs", "type/docs"})
+        closes(5, total=101)
+        self.assertNotIn("milestone=5", self.labels(), "more issues than one page: not every one was seen")
+        # without --dry it is set through the API
+        closes(5)
+        out = self.run_tool("pr-labels.sh", dry=False)
+        self.assertIn("milestone 5", out)
+        self.assertIn("PATCH repos/owner/oos/issues/7", (self.dir / "calls").read_text().splitlines())
+        # a pull request that has one keeps it, and nothing is asked
+        (self.dir / "calls").unlink()
+        pr = json.loads(name("repos/owner/oos/pulls/7").read_text())
+        pr["milestone"] = {"number": 6}
+        name("repos/owner/oos/pulls/7").write_text(json.dumps(pr))
+        self.run_tool("pr-labels.sh", dry=False)
+        self.assertNotIn("PATCH", (self.dir / "calls").read_text())
 
 
 if __name__ == "__main__":

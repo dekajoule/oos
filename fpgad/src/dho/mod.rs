@@ -31,10 +31,12 @@
 //!                                          --secs seconds, chunks (216 bytes: header + 100 words) to --out;
 //!                                          --scan: scan bit instead of roll, logs 0x1204 / 0x40d0, restarts after done
 //!   oos-fpgad selfcal entry|zero|vertical|all [--adc] --ch N [--var 0..3] [--tuple ig,vga,att,sga,sgar,mux,muxr] [--limit n]
-//!                                          [--execute] [--save]
+//!                                          [--bw value] [--execute] [--save]
 //!                                          self-calibration (docs/protocols/self-cal.md), inputs open: `entry` measures one
 //!                                          gain configuration and compares it with the table, `zero` the AFE zero trims,
-//!                                          `vertical` one bandwidth block; --save publishes a new set in /oos/cal only
+//!                                          `vertical` one bandwidth block, under the bandwidth of the block's pass
+//!                                          (--bw: another value, afe-settings.md 5.1, not with --save);
+//!                                          --save publishes a new set in /oos/cal only
 //!                                          (never /rigol; self-cal.md 7.3; OOS_CAL_PUBLISH_PAUSE=<step> waits 120 s there)
 //!   oos-fpgad afg sine|square|ramp|pulse|noise|dc --freq 1000 --ampl 1 [--offset 0] [--duty 50] [--symmetry 50]
 //!                 [--edge s] [--mod am|fm|pm --mod-rate Hz --depth % --dev Hz|deg --mod-shape sine|square|triangle|up|down]

@@ -58,7 +58,9 @@ line says `self-cal: calibration tables read again from <folder>`.
 
 On success the results are published as a new calibration set in `/oos/cal` (7.3) and take effect at the next set-up.
 `oos-fpgad selfcal entry|probe|zero|vertical|all` does the same from the command line. `--save` publishes to
-`/oos/cal` only.
+`/oos/cal` only. `entry` and `vertical` set the channel up with the bandwidth of the pass of `--var` (2.1); `--bw`
+measures under another bandwidth value (`afe-settings.md` 5.1), for comparisons only (refused with `--save` and by the
+other commands, which keep the default OFF).
 
 ### 1.2 Items and order
 
@@ -99,10 +101,19 @@ then rebuild the 801-row scale table of one bandwidth block group.
 | 0 | 2 | (0, 0, 5) "S20M" | 0 |
 | 1 | 5 | (0, 0, 31) "155M" | 1 |
 | 2 | 6 | (0, 0, 63) "315M" | 2 |
-| 3 | 0xa | (3, 3, 7) "350M" | 3 |
+| 3 | 1 | (3, 3, 63) "OFF" | 3 |
 
-Note: group 3 is measured with the (3, 3, 7) filter, but the 350M setting maps to group 0 and OFF / >= 400 MHz map to group 3
-(`afe-settings.md` 5.2).
+Each pass measures its group under a bandwidth setting that reads the group at run time (`afe-settings.md` 5.2), so the
+zero codes are those of the filter they are used with; group 3 is read with OFF (the default), 8M and 400 MHz..1.2 GHz,
+and measured with OFF. Earlier versions measured the fourth pass with the value 0xa, (3, 3, 7) "350M", which the run time
+maps to group 0, while OFF reads group 3 (issue #1225: after a Vertical run a DHO804 with the bandwidth limit off showed
+its zero 0.2..0.4 div lower from 100 mV/div up than below; with the factory file it did not). That the filter is the
+cause on that unit is assumed, not yet verified on hardware. A `cal_vertical.hex` without group 3 (12 blocks, or one
+group of 64-byte records) keeps its layout (2.6): OFF then still reads the group it falls back to (`afe-settings.md`
+1.3), measured under that group's filter. On the developer's DHO924S a
+group 3 measured under the 350M filter has zero codes within about 10 DAC codes of the other groups (its calibration
+file), so the filter moves the zero there by much less. Host test: `hal::dho::selfcal` test
+`every_block_group_is_measured_with_the_filter_it_is_read_with`.
 
 ### 2.2 Per configuration
 
@@ -450,7 +461,7 @@ file comes first, then `/rigol/data`, then `/rigol/data/default`, both read only
 4. `selfcal::afe_zero(hw, afe, old) -> [i32; 20]`: section 3 (three configurations, searches, slot table). Slots a
    configuration does not reach keep their value.
 5. `selfcal::vertical_entry` + `rebuild_scales`: section 2 on a **scratch copy** of the table, with ADC mode "channel only",
-   four passes with the band values 2/5/6/0xa via the normal set-up, the tuple list of 2.2, and the formulas of 2.2.
+   four passes with the band values 2/5/6/1 via the normal set-up, the tuple list of 2.2, and the formulas of 2.2.
    Abortable between configurations; on abort or failure nothing is kept.
 6. `selfcal::adc_cores`: sections 14 and 15.
 7. The new tables take effect at the next set-up: the UI reloads the calibration after a successful run.

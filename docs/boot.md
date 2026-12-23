@@ -449,7 +449,7 @@ until this repair the partition then stayed unmounted, so OOS ran without its se
 (seen on a DHO924S after a mains cut in the stop after an install, reported 2026-12-17; the area had no journal). After status
 4, `oos-mount-data` runs the read-only check `e2fsck -fn` and repairs by itself only when that returns 4 and reports
 nothing but these problems, each line in the exact form e2fsprogs 1.47 prints, each with its question declined
-(ADR 0125):
+(ADR 0126):
 
 - `Unattached inode N` with `Connect to /lost+found? no`, and `Unattached zero-length inode N.  Clear? no`
 - `Block bitmap differences:` and `Inode bitmap differences:` with `Fix? no`

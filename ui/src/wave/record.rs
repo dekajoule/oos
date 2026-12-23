@@ -81,6 +81,37 @@ pub fn trig_point_stands(m: &Model, f: &Frame) -> bool {
         || trig_near_only(m, f) && m.trig_mode != TrigMode::Auto
 }
 
+/// The trigger point of frame `f` where its samples can show that the hardware fired there (`other_slope`): under an
+/// edge trigger on a channel, a frame of samples read at the full rate (`Frame::full_rate`, not the live compression's
+/// min/max pairs) with DC trigger coupling, not averaged by the hardware. Its trigger point lies within `FIRED_AT`
+/// samples of the crossing the comparator fired on (trigger.md 7); the other trigger types (pulse, video, bus, ...)
+/// fire at the end of their own condition, not on a crossing of the level in a slope's direction (`trig_coupling` is
+/// DC for them all), with AC, LF or HF reject the comparators decide on a filtered signal (trigger.md 2.5) that the
+/// samples do not hold, min/max pairs straddle the level wherever the signal is within their spread of it, and the
+/// samples of a hardware average (`Frame::hw_avg`) are the mean of several acquisitions, not the ones that armed and
+/// fired the comparator.
+pub fn fired_point(m: &Model, f: &Frame) -> Option<usize> {
+    let edge = m.trig_type == TrigType::Edge && m.trig_line().is_none();
+    (edge && f.full_rate && !f.envelope && !f.hw_avg && m.trig_coupling() == TrigCoup::Dc).then_some(f.pre)
+}
+
+/// A frame the hardware fired on the other slope (`other_slope`, `edge_near`): no drawing path draws it, the picture
+/// before it stays (`drawpipe::dense`, `draw_record`, `to_record_drawn`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Wrong;
+
+/// Samples from the trigger point of a full-rate frame within which its samples cross the level where the comparator
+/// fired (`other_slope`), `NEAR_PAD`: with this window the frames fired on the other slope were all recognised on the
+/// unit (four channels, 312.5 MSa/s), with 4 samples none (trigger.md 7). Where within it the comparator fires is not
+/// yet verified on hardware: at column resolution about 0 % of the full-rate frames lie off the edge.
+pub const FIRED_AT: f64 = oos_dsp::edges::near::NEAR_PAD as f64;
+
+/// The share of the trigger hysteresis by which the samples must have left the level before the crossing at the trigger
+/// point for it to count as one that fired the comparator (`other_slope`): the comparators compare codes of their own
+/// level and band (trigger.md 2.3), whose match to the samples' volts is not settled (trigger.md 8), so half the band
+/// is the margin. A crossing of noise smaller than that never counts. Assumed.
+pub const FIRED_BAND: f32 = 0.5;
+
 /// The software trigger of `to_record`: the event nearest the hardware trigger point as a fractional sample index
 /// of `f`, None without one (or in roll and scan).
 pub fn trigger_point(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
@@ -97,6 +128,19 @@ pub fn trigger_point_in(
     window: f64,
     t_first: f64,
 ) -> Option<f64> {
+    trigger_of(f, s, m, n, window, t_first).0
+}
+
+/// `trigger_point_in`, and whether `edge_near` found the frame fired on the other slope (`Wrong`): the trigger point
+/// stays as it was without that verdict, which only the drawing paths act on (`record_ti`).
+fn trigger_of(
+    f: &Frame,
+    s: &(impl Samples + ?Sized),
+    m: &Model,
+    n: usize,
+    window: f64,
+    t_first: f64,
+) -> (Option<f64>, bool) {
     // the software trigger looks only around the hardware trigger point: searching whole 100 k-point frames for
     // every record cost most of the frame time; the video trigger counts fields and keeps the whole frame
     let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
@@ -124,7 +168,9 @@ pub fn trigger_point_in(
         && !f.scan
         && f.fixed_ti.is_none()
         && s.len(m.trig_src) > 1;
-    let smooth = plain.then(|| edge_near_in(f, s, m, n, window, t_first)).flatten();
+    let edge = plain.then(|| edge_near_in(f, s, m, n, window, t_first));
+    let wrong = edge == Some(Err(Wrong));
+    let smooth = edge.and_then(|r| r.ok().flatten());
     let found = if let Some(t) = f.fixed_ti {
         // read again in STOP: the trigger of the record as it was shown
         Some(t)
@@ -161,7 +207,7 @@ pub fn trigger_point_in(
         let inp = oos_dsp::trigger::Input { ch: refs, dt: f.dt, hyst };
         let usable = m.trig_channels().iter().enumerate().all(|(c, &u)| !u || !refs[c].is_empty());
         if !usable {
-            return None;
+            return (None, wrong);
         }
         // nearest the hardware trigger among the events that leave the screen window inside the frame: the frame holds
         // little more than the window, and a noisy slow edge can cross the level far from `pre`
@@ -186,7 +232,7 @@ pub fn trigger_point_in(
                 .or_else(|| (!all.is_empty() || !wide.is_empty()).then_some(f.pre as f64))
         })
     };
-    found
+    (found, wrong)
 }
 
 /// The plain edge trigger on a channel, for `trigger_point` and the sparse path: the edge of the set direction nearest
@@ -197,11 +243,19 @@ pub fn trigger_point_in(
 /// without an edge there the hardware point stands (trigger.md 7), for a full-rate frame in Auto not: it may be a frame
 /// of the timeout.
 pub fn edge_near(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
-    edge_near_in(f, f, m, n, window, t_first)
+    edge_near_in(f, f, m, n, window, t_first).ok().flatten()
 }
 
-/// `edge_near` of the frame `f` with the samples `s` of its channels (`trigger_point_in`).
-fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, window: f64, t_first: f64) -> Option<f64> {
+/// `edge_near` of the frame `f` with the samples `s` of its channels (`trigger_point_in`), a frame the hardware fired
+/// on the other slope (`other_slope`) told apart as `Err(Wrong)`.
+fn edge_near_in(
+    f: &Frame,
+    s: &(impl Samples + ?Sized),
+    m: &Model,
+    n: usize,
+    window: f64,
+    t_first: f64,
+) -> Result<Option<f64>, Wrong> {
     let len = (0..NCH).map(|c| s.len(c)).max().unwrap_or(0);
     let screen = (window / f.dt).ceil() as usize;
     let hyst = m.trig_hyst_div() * m.ch[m.trig_src].volts_per_div();
@@ -223,41 +277,66 @@ fn edge_near_in(f: &Frame, s: &(impl Samples + ?Sized), m: &Model, n: usize, win
     // the only crossing nearby is of the other slope: the hardware fired on it, the trace would draw mirrored; the fast
     // path rejects the frame the same way (`drawpipe::refine_edge`)
     let near = |t: f64| (t - f.pre as f64).abs() <= (col + 16) as f64;
-    if other_slope(m, (rising, either), near_only, (seek, narrow), (found, any), near, &mut refine) {
-        return None;
+    let modes = (near_only, fired_point(m, f));
+    if other_slope(m, (rising, either), modes, (seek, narrow), (found, any), near, &mut refine) {
+        return Err(Wrong);
     }
-    found.or(trig_point_stands(m, f).then_some(f.pre as f64))
+    Ok(found.or(trig_point_stands(m, f).then_some(f.pre as f64)))
 }
 
 /// Whether the hardware fired on the other slope: no edge of the set direction (`e` None) where the search looked, but
 /// one of the other direction. In Normal and Single every frame was triggered, so one within half a screen is the one
 /// it fired on (on a slow slope the comparator fires hundreds of samples from the level crossing, #580); in Auto only
-/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own. `seek` is the wide search,
-/// `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine` runs a search. Shared by
-/// `edge_near` and `drawpipe::refine_edge`.
+/// one at the trigger point (`near`), as a frame of the timeout has no edge of its own, unless the samples at the
+/// trigger point (`fired`: `fired_point`, a full-rate frame of samples with DC trigger coupling) show the comparator
+/// of the set direction firing there: the hardware fired, so it is decided as in Normal (noise above the hysteresis on
+/// a slow slope, trigger.md 7).
+/// `seek` is the wide search, `narrow` its near window, `(e, any)` the result of the one `near_only` chose; `refine`
+/// runs a search. Shared by `edge_near` and `drawpipe::refine_edge`.
 pub fn other_slope(
     m: &Model,
     (rising, either): (bool, bool),
-    near_only: bool,
+    (near_only, fired_at): (bool, Option<usize>),
     (seek, narrow): (EdgeSeek, EdgeSeek),
     (e, any): (Option<f64>, Option<oos_dsp::edges::Edge>),
     near: impl Fn(f64) -> bool,
     refine: &mut impl FnMut(EdgeSeek) -> (Option<f64>, Option<oos_dsp::edges::Edge>),
 ) -> bool {
-    let triggered_frame = m.trig_mode != TrigMode::Auto;
-    let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>)| {
-        e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (triggered_frame || near(n.t)))
+    let normal = m.trig_mode != TrigMode::Auto;
+    let other = |(e, any): (Option<f64>, Option<oos_dsp::edges::Edge>), fired: bool| {
+        e.is_none() && !either && any.is_some_and(|n| n.rising != rising && (fired || near(n.t)))
     };
+    if !near_only {
+        return other((e, any), normal);
+    }
+    if e.is_some() || either {
+        return false;
+    }
     // the near search saw the near window only, where the comparators of a slow slope need not arm: a crossing of the
     // other direction there (without hysteresis) is decided as on the wide search, over half a screen
-    if near_only {
-        e.is_none()
-            && !either
-            && refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some()
-            && other(refine(seek))
-    } else {
-        other((e, any))
+    let seen = refine(EdgeSeek { hyst: 0.0, rising: !rising, ..narrow }).0.is_some();
+    // Auto: the trigger point of a full-rate frame lies next to the crossing its comparator fired on (trigger.md 7). A
+    // first, cheap sign of that: the samples, unsmoothed, cross the level in the set direction within `FIRED_AT`
+    // samples of it; then a crossing back within `NEAR_PAD` samples stands for `seen` (a spike of noise the smoothing
+    // hides). Searches of a few dozen samples, and only on a frame without an edge near the trigger point
+    let raw = EdgeSeek { hyst: 0.0, l: 1, span: narrow.span.min(oos_dsp::edges::near::NEAR_PAD), ..narrow };
+    let at = |p: usize, t: Option<f64>| t.is_some_and(|t| (t - p as f64).abs() <= FIRED_AT);
+    let crossing = fired_at.filter(|&p| !normal && at(p, refine(EdgeSeek { rising, ..raw }).0));
+    let back = crossing.is_some() && !seen && refine(EdgeSeek { rising: !rising, ..raw }).0.is_some();
+    if !(seen || back) {
+        return false;
     }
+    let wide = refine(seek);
+    if other(wide, normal) {
+        return true;
+    }
+    // only where the wide search shows the other slope alone: the crossing fired the comparator if the samples armed
+    // it before (beyond the level -+ `FIRED_BAND` of the hysteresis, with no crossing of the level since), as the
+    // hardware's comparator, unsmoothed (`l` 1), up to half a screen back (near first, `edge_smooth_near`). A crossing
+    // of noise smaller than that never fired it; a frame of the timeout shows this only where the signal itself fires
+    // the comparator next to its trigger point, and is left out as well (trigger.md 7)
+    let band = EdgeSeek { l: 1, hyst: seek.hyst * FIRED_BAND, ..seek };
+    crossing.is_some_and(|p| other(wide, true) && at(p, refine(band).0))
 }
 
 /// Whether the samples of frame `f` are minimum and maximum in turn: taken in Peak detect below the full rate (at the
@@ -351,13 +430,22 @@ pub fn places<R>(t_first: f64, dt: f64, sample_dt: f64, n: usize, f: impl FnOnce
 /// Turns the latest frame into a screen record: software trigger (oos-dsp) closest to the hardware trigger point,
 /// then the screen window (`n` points over `window` s from `t_first` relative to the trigger) by linear interpolation.
 pub fn to_record(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64) -> crate::wave::Record {
-    let (ti, found) = record_ti(f, m, n, window, t_first);
+    let (ti, found, _) = record_ti(f, m, n, window, t_first);
     resample(f, m, n, window, t_first, ti, Taken::now(f, m, found))
 }
 
-/// The trigger point of `to_record` as a fractional sample index of `f`, and whether the software trigger found one.
-fn record_ti(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> (f64, bool) {
-    let found = trigger_point(f, m, n, window, t_first);
+/// `to_record` of a frame to draw: none of a frame the hardware fired on the other slope (`Wrong`), which the frame
+/// loop leaves out as the workers do (`fast_plan`, `draw_record`, `drawpipe::dense`). The records of the measurements,
+/// the average and STOP keep `to_record`.
+pub fn to_record_drawn(f: &Arc<Frame>, m: &Model, n: usize, window: f64, t_first: f64) -> Option<crate::wave::Record> {
+    let (ti, found, wrong) = record_ti(f, m, n, window, t_first);
+    (!wrong).then(|| resample(f, m, n, window, t_first, ti, Taken::now(f, m, found)))
+}
+
+/// The trigger point of `to_record` as a fractional sample index of `f`, whether the software trigger found one, and
+/// whether the frame was fired on the other slope (`Wrong`; its trigger point is the one it had before that verdict).
+fn record_ti(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> (f64, bool, bool) {
+    let (found, wrong) = trigger_of(f, f, m, n, window, t_first);
     // roll: right-aligned like a chart recorder, the start of the stream may be left of the buffer (blank)
     let ti = if f.roll {
         let len = f.ch.iter().map(|v| v.len()).max().unwrap_or(0) as f64;
@@ -368,7 +456,7 @@ fn record_ti(f: &Frame, m: &Model, n: usize, window: f64, t_first: f64) -> (f64,
     } else {
         found.unwrap_or(f.pre as f64)
     };
-    (ti, found.is_some())
+    (ti, found.is_some(), wrong)
 }
 
 thread_local! {
@@ -380,12 +468,16 @@ thread_local! {
 /// `Phosphor::draw_ex` of each channel that is on), as the fast path draws a frame it does not draw from its samples
 /// (`drawn_as_record`): the same points and pixels, without a copy of the frame and a record around them (the points
 /// go into buffers kept per thread). Returns whether the software trigger found the frame's trigger; `drew[c]` gets
-/// the rows of channel `c`'s map it drew.
+/// the rows of channel `c`'s map it drew. A frame fired on the other slope (`Wrong`) is not drawn, as on the dense
+/// path (`drawpipe::dense`): the sparse path and High res leave it out too.
 pub fn draw_record(ph: &mut super::Phosphor, m: &Model, f: &Frame, wgt: u16, drew: &mut [Range<usize>; NCH]) -> bool {
     let n = crate::sparse::POINTS;
     let window = m.time_per_div() as f64 * HDIV as f64;
     let t_first = m.delay as f64 - window / 2.0;
-    let (ti, found) = record_ti(f, m, n, window, t_first);
+    let (ti, found, wrong) = record_ti(f, m, n, window, t_first);
+    if wrong {
+        return false;
+    }
     POINTS.with(|p| {
         let p = &mut *p.borrow_mut();
         let pairs = points_into(f, m, (n, window, t_first), ti, Taken::now(f, m, found), p);

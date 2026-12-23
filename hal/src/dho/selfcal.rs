@@ -41,9 +41,12 @@ pub trait CalHw {
     fn use_cal_adc(&mut self, _c: crate::dho::adc::CalAdc) {}
 }
 
-/// Bandwidth codes of the four vertical passes (filters S20M, 155 M, 315 M, (3, 3, 7)) -> block groups 0..3.
+/// Bandwidth codes of the four vertical passes (filters S20M, 155 M, 315 M, OFF) -> block groups 0..3. Each pass
+/// measures its group with a setting the run-time reads that group for (`afe::block_group`), so the zero codes fit the
+/// filter they are used with. Group 3 is the group of OFF (self-cal.md 2.1; issue #1225: it was measured with the 350M
+/// filter, which the run-time maps to group 0).
 pub const PASS_BW: [u32; 4] =
-    [crate::dho::afe::bw::S20M, crate::dho::afe::bw::M155, crate::dho::afe::bw::M315, crate::dho::afe::bw::M350];
+    [crate::dho::afe::bw::S20M, crate::dho::afe::bw::M155, crate::dho::afe::bw::M315, crate::dho::afe::bw::OFF];
 
 /// Results of a self-calibration run (kept in memory until saved).
 #[derive(Default)]
@@ -1084,7 +1087,12 @@ mod tests {
         /// `cancelled` answers true from this call on (0: never)
         cancel_from: usize,
         polls: usize,
+        /// the zero code under the filter triple the last `configure` applied (None: `zero` for every filter)
+        zero_of: Option<ZeroOf>,
     }
+
+    /// The zero code of a filter triple (a, b, c) in a model.
+    type ZeroOf = fn((u32, u32, u32)) -> f64;
 
     impl Model {
         fn new(slope: f64, zero: f64) -> Model {
@@ -1096,7 +1104,7 @@ mod tests {
             let mut regs = [0; 0x40];
             regs[0x33] = efuse[(crate::dho::afe::EFUSE_BUF as usize + 1) & 7];
             let (buf, cancel_from, polls) = (Vec::new(), 0, 0);
-            Model { regs, last: 0, thr, slope, zero, writes: 0, buf, efuse, cancel_from, polls }
+            Model { regs, last: 0, thr, slope, zero, writes: 0, buf, efuse, cancel_from, polls, zero_of: None }
         }
         /// The word the chip had at power-on in r33 (init step 4: `0x33 <- e63`).
         fn power_on_buf(&self) -> u16 {
@@ -1159,7 +1167,10 @@ mod tests {
             self.polls += 1;
             self.cancel_from != 0 && self.polls >= self.cancel_from
         }
-        fn configure(&mut self, ch: usize, _bw: u32) -> Result<Afe, String> {
+        fn configure(&mut self, ch: usize, bw: u32) -> Result<Afe, String> {
+            if let Some(f) = self.zero_of {
+                self.zero = f(crate::dho::afe::filter(bw, 0));
+            }
             Ok(Afe::new(ch))
         }
     }
@@ -1315,6 +1326,32 @@ mod tests {
         for (var, ch, b) in &r.blocks {
             let fresh = b.iter().filter(|x| (x.zero - 31000).abs() <= 1).count();
             assert!(*ch == 1 && fresh > 500, "block {}: {} rows measured", var, fresh);
+        }
+    }
+
+    // Issue #1225 (a DHO804): with the bandwidth limit OFF the zero of every channel stepped by -0.13..-0.41 div at
+    // the attenuator boundary after a Vertical self-cal, not with the factory file. Breaks it catches: a pass that
+    // measures its block group under another filter than the settings that read the group (pass 4 under the 350M
+    // filter, which the run-time maps to group 0, while OFF reads group 3); passes in another order than the groups.
+    #[test]
+    fn every_block_group_is_measured_with_the_filter_it_is_read_with() {
+        use crate::dho::afe::{block_group, bw, filter};
+        for (var, &v) in PASS_BW.iter().enumerate() {
+            assert_eq!(block_group(v, 0), var, "pass {} (bandwidth {:#x})", var + 1, v);
+        }
+        // every filter triple has its own zero code
+        let zero_of: ZeroOf = |(a, b, c)| 31000.0 + c as f64 + 100.0 * a as f64 + 1000.0 * b as f64;
+        let cal = crate::dho::madeup::afe_cal([0, 1, 2, 3]);
+        let mut m = Model::new(25.0, 31000.0);
+        m.zero_of = Some(zero_of);
+        let r = run_all(&mut m, &cal, &[2], false, &mut |_, _, _| {}).unwrap();
+        // the settings the four groups are read with (afe-settings.md 5.2), OFF the default
+        for v in [bw::S20M, bw::M155, bw::M315, bw::OFF] {
+            let var = block_group(v, 0);
+            let want = zero_of(filter(v, 0));
+            let (_, _, b) = r.blocks.iter().find(|(g, ch, _)| *g == var && *ch == 2).expect("a block of every group");
+            let fitting = b.iter().filter(|x| (x.zero as f64 - want).abs() <= 1.0).count();
+            assert!(fitting > 500, "group {var} read with bandwidth {v:#x}: {fitting} rows with its zero {want}");
         }
     }
 

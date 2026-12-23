@@ -1,4 +1,10 @@
+**Issue:** `Closes #` / `Refs #` / `Issue: none` and why (a small fix, documentation, CI, a dependency update;
+ADR 0125).
+
 **What changes, and why:**
+
+**Touches:** UI, DSP, SCPI, hardware path (the ones that apply). For a measurement or a decoder: the real signal it
+was checked against. For a change on the screen: a picture before and after.
 
 **Checks:** which layers of `tools/check.sh` ran, and where it was tested: on a unit (which model), only on the host,
 or not at all.

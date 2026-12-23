@@ -10,6 +10,8 @@
 #                   a person (type/fix, type/feat).
 #   agent           opened by a bot: Dependabot, or the development agent (tools/as-agent.sh)
 #   risk/hardware   changes what is only proven on a scope (the paths of tools/pr-gate.sh)
+#   milestone       not a label: a pull request without one gets the milestone of the issues it closes
+#                   (`Closes #N`), when every one of them has the same (ADR 0125); --dry prints it as milestone=N
 #
 #   tools/pr-labels.sh NUMBER        one pull request
 #   tools/pr-labels.sh --all         every open one
@@ -69,6 +71,23 @@ one() {
 			gh api --method DELETE "repos/$repo/issues/$n/labels/unit-tested" >/dev/null
 			echo "#$n: unit-tested taken away: a commit came after it (ADR 0069)"
 		fi
+	fi
+	# the milestone of the issues it closes (ADR 0125): only when it has none and every one of them has the same; more
+	# than the 100 one page holds: none, as not every one was seen
+	milestone=
+	if [ "$(printf '%s' "$pr" | jq -r '.milestone // empty')" = "" ]; then
+		milestone=$(gh api graphql -F owner="${repo%/*}" -F name="${repo#*/}" -F n="$n" -f query='
+			query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, name: $name) {
+				pullRequest(number: $n) { closingIssuesReferences(first: 100) { totalCount nodes { milestone { number } } } } } }' \
+			--jq '.data.repository.pullRequest.closingIssuesReferences // {}
+				| select((.totalCount // 0) <= (.nodes // [] | length)) | .nodes // [] | map(.milestone.number) | unique
+				| if length == 1 and .[0] != null then .[0] else empty end')
+	fi
+	if [ -n "$milestone" ] && [ $dry = 1 ]; then
+		labels="$labels milestone=$milestone"
+	elif [ -n "$milestone" ]; then
+		gh api --method PATCH "repos/$repo/issues/$n" -F milestone="$milestone" >/dev/null
+		echo "#$n: milestone $milestone (from the issues it closes)"
 	fi
 	# shellcheck disable=SC2086
 	set -- $labels
