@@ -470,7 +470,7 @@ impl Ui {
     pub(super) fn bw_samples(&self, id: WaveId) -> Option<(&[f32], f64)> {
         match id {
             WaveId::Ref(i) => self.refs.get(i)?.as_ref().map(|r| (r.v.as_slice(), r.dt)),
-            WaveId::Ch(c) => Some(self.bw_wave(self.last[0].as_ref()?, c)),
+            WaveId::Ch(c) => Some(self.bw_wave(self.bw_channel_record()?, c)),
         }
     }
 }
