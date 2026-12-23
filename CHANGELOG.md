@@ -2,7 +2,7 @@
 
 ## 0.3.0
 
-Released on YYYY-MM-DD. Waveforms a second, a steadier picture, safer updates and tighter network defaults. Live display
+Released on 2026-12-23. Waveforms a second, a steadier picture, safer updates and tighter network defaults. Live display
 compression is on by default at slow time bases (from 5 us/div with one channel): the scope reads min/max pairs of the
 part of a record the screen shows instead of every sample, and the views it locks to the screen read their batches back
 to back; the entries below give what each step measured. On one DHO924S, measured with RAM builds in quiet windows, 4
@@ -475,6 +475,17 @@ Changed:
   asks for it. Seen on DHO924S units; not yet tried on a DHO800
   ([Updates and Going Back](wiki/Updates-and-Going-Back.md),
   [ADR 0123](docs/adr/system/0123-an-update-restarts-by-itself-after-its-kexec-install.md)) (unit).
+- Acquisition: a view keeps the lock to the screen's steps on its rate only where a second trial, two seconds after
+  the first, keeps it too. One short trial kept it now and then at 4 channels 1 us/div, and such a visit read 10 to
+  24 % fewer records a second than the others; a second trial makes that rarer
+  ([draw pipeline, step 3d](docs/draw-pipeline-plan.md#step-3d-the-locked-cadence)).
+- Display: High res is drawn in less time, with the same pixels: about 19 % more waveforms a second at 4 channels
+  1 us/div and 34 % at 4 channels 10 us/div, where late pictures went from about 5 % to none, measured with
+  `acq.compress`, `acq.prearm` and `perf.place` on ([draw pipeline](docs/fork/perf-plan.md)) (unit).
+- Display: the trace of the short time bases (5 ns to 200 ns/div), the zoom picture and High res is drawn in less
+  time, with the same pixels: about 25 to 30 % more waveforms a second at 4 channels 5 ns and 200 ns/div, 12 to 15 %
+  in High res, 13 % with the zoom and about 17 % at 1 channel 5 ns/div, measured with `acq.compress`, `acq.prearm`
+  and `perf.place` on ([draw pipeline, step 2](docs/draw-pipeline-plan.md)) (unit).
 
 Fixed:
 
@@ -843,6 +854,41 @@ Fixed:
   it reads or writes anything, and the message names the missing sectors first.
 - Update: when the way back from a kexec start that did not jump fails in one or more steps, the error lists each failed
   step with its place in the list and its own error, the first failure first, not only the names.
+- The **AFE zero** item of the self-calibration puts the buffer trim register back to the chip's own value (read
+  from the chip's factory trims at the item's start) at its end, also when it stops early. Before, the zero codes of
+  the vertical passes fitted that session only and the zero moved by about 0.19 div at the next start
+  ([First Steps](wiki/First-Steps.md#self-calibration)) (unit: tried on a DHO924S).
+- Display: in Auto sweep a noisy slow signal no longer shows a second, mirrored trace of the other slope through the
+  trigger point at fast time bases (noise larger than the trigger hysteresis fired the trigger on the wrong slope;
+  under an edge trigger with DC trigger coupling at the full sample rate, without hardware averaging, such a frame is
+  now left out as in Normal, also at the fastest time bases and in High res) ([trigger](docs/protocols/trigger.md)).
+- Start-up: when the FPGA image needs a repeated BOOT command and then runs, the start-up screen shows the step as
+  passed with the note "BOOT answered on repeat 1 of 2", no longer the warning "the BOOT command got no answer"; a
+  start whose repeats get no answer still fails at "FPGA image" ([Troubleshooting](wiki/Troubleshooting.md)).
+- Storage: a power cut that left a file of OOS's storage without its name no longer leaves the storage out of use
+  (settings and SSH keys gone until a repair by hand). The start repairs that state by itself, and only that: the file
+  goes to `/oos/lost+found`, the start-up screen warns "Repaired after a power cut", and any other damage is left alone
+  as before ([Troubleshooting](wiki/Troubleshooting.md),
+  [ADR 0126](docs/adr/system/0126-the-data-area-repairs-the-leftovers-of-a-cut-by-itself.md)).
+- Updates: when the scope waits to be switched off after an update (`update.warm_restart = off`, or a restart that
+  failed), it closes OOS's storage first and says so, so the switch-off it asks for cannot damage it
+  ([Updates and Going Back](wiki/Updates-and-Going-Back.md)).
+- With **Display > HDMI** set to Layout and the compact bottom bar, a monitor of another size than the panel shows the
+  bar at its own bottom edge and across its whole width, no longer where the panel has it
+  ([First Steps](wiki/First-Steps.md#display-settings)).
+- The **Vertical** item of the self-calibration measures the calibration that the bandwidth limit OFF uses with the
+  OFF filter. Before, it measured that part with the 350 MHz filter. After a Vertical run, a DHO804 with the limit
+  off showed its zero 0.2 to 0.4 div lower from 100 mV/div up than below; the filter is the assumed cause
+  ([First Steps](wiki/First-Steps.md#self-calibration)). A new self-calibration is needed for the change to take
+  effect. Tried on a DHO924S (steps at the 100 mV/div boundary of 0.005 div after the change, 0.021 div before); not
+  tried on a DHO804, where the 0.2 to 0.4 div were seen (unit).
+- With the logic analyser on, stepping the trigger source in its menu to a channel or a digital line clears the
+  reference.
+- With the logic analyser on, a trigger source chosen from the list goes to that channel or digital line, also from a
+  reference ([Logic Analyser](wiki/Logic-Analyser.md)).
+- Trigger: a trigger source that is switched off keeps its level marker (and the lower level's, for Slope, Runt and
+  Window) at the right edge of the plot, and with every channel and the logic analyser off the status says WAIT in
+  RUN instead of keeping the last one ([First Steps](wiki/First-Steps.md)).
 
 ## 0.2.3
 
