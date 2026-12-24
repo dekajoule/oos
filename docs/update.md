@@ -435,8 +435,8 @@ reports. A candidate made latest stays a normal release, also after the final on
 `public` passed. `gh` acts with the maintainer's login, or as the App:
 `tools/as-agent.sh tools/release.py publish ... --execute`.
 
-Host-tested (`tools/tests/test_release_steps.py`, the order of builds in `hal/src/update/tests.rs`); no candidate has
-been tagged yet.
+Host-tested (`tools/tests/test_release_steps.py`, the order of builds in `hal/src/update/tests.rs`); the first
+candidate tagged and published this way was v0.3.0-rc.1.
 
 ## Use
 
