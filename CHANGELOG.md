@@ -21,17 +21,16 @@ Updating: after an install by kexec the scope now restarts by itself into the tr
 confirms itself; there is nothing to do and no switching off and on. On a DHO924S this took two to two and a half
 minutes from the install: leave the scope on until System > Update shows the new build confirmed. `update.warm_restart`
 is on by default; `update.warm_restart = off` in `/oos/system.conf` keeps the old stop, where the screen says that the
-update is installed and asks you to switch the scope off and on. Do not switch off at the mains while the "update
-installed" message is showing unless it is still there after two minutes: a mains cut in that stop state once left the
-data area inconsistent, and the next start left `/oos` unmounted (#1212).
+update is installed and asks you to switch the scope off and on; before it says so, the scope closes OOS's storage. A
+mains cut in that stop state once left the data area inconsistent, and the next start left `/oos` unmounted (#1212):
+the start now repairs that state by itself when only the leftovers of a cut are found.
 
 Known: with the batches read back to back (`acq.flow`, on by default), some pictures in Dots Auto hold two batches and
 look twice as dense as the others at minimum persistence; `acq.flow = off` gives even pictures. The restart by itself
 after an install ran on DHO924S units and is not yet tried on a DHO800. Going back to an earlier build by kexec, that
 build's own install start decides how it ends: its screen may end on a shell prompt or a kernel line; wait two minutes,
 then switch off and on. Off by default and not yet verified on a scope: `boot.card_bus = sdr104`, `boot.watchdog`,
-`xdma.msi`, `acq.read_lead`, `analysis.background`, and `data.journal` for a data area made by an earlier build. Holding
-a history key to repeat was not yet tried on a scope.
+`xdma.msi`, `acq.read_lead`, `analysis.background`, and `data.journal` for a data area made by an earlier build.
 
 Added:
 
