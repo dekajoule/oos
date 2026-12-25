@@ -74,44 +74,58 @@ class KexecInstallStart(unittest.TestCase):
                                                         (0, (0, 0), "oos.kexec=install", "", True)):
             self.check_start(source, result, restart, word, setting, install, close=1)
 
+    # The programs rcS calls, written once for a test and shared by its cases: each case sets their exit codes in the
+    # environment. macOS checks every newly written program the first time it runs (0.1 to 0.25 s each, measured on
+    # 2026-12-25), so programs written new for each of the many cases made this file take 14 minutes there.
+    def stub_bin(self):
+        if getattr(self, "_stub_bin", None):
+            return self._stub_bin
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        b = Path(tmp.name)
+        self.install_helper(b)
+        for name in ("oos-oneshot", "oos-mount-data", "oos-update", "oos-data-close", "oos-board", "oos-mount-rigol",
+                     "sync", "oos-ui", "oos-ui-loop"):
+            code = "EXIT_" + name.upper().replace("-", "_")
+            f = b / name
+            f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit "${{{code}:-0}}"\n')
+            f.chmod(0o755)
+        f = b / "reboot"
+        f.write_text('#!/bin/sh\necho "reboot $*" >> "$CALLS"\n'
+                     '[ "$1" = -f ] && exit "${EXIT_REBOOT_F:-0}"\nexit "${EXIT_REBOOT:-0}"\n')
+        f.chmod(0o755)
+        setsid = b / "setsid"
+        setsid.write_text('#!/bin/sh\nexec "$@"\n')
+        setsid.chmod(0o755)
+        conf = b / "oos-conf"
+        conf.write_text((ROOT / "rootfs/initramfs/bin/oos-conf").read_text())
+        conf.chmod(0o755)
+        self._stub_bin = b
+        return b
+
     def check_start(self, source, result, restart, word, setting, install, close=0):
+        b = self.stub_bin()
         with self.subTest(result=result, restart=restart, word=word, setting=setting, close=close), \
                 tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
-            (d / "bin").mkdir()
-            self.install_helper(d / "bin")
             (d / "tmp").mkdir()
             (d / "oos").mkdir()
             (d / "cmdline").write_text(f"console=ttyS2 {word} quiet\n")
             limits = d / "oos/limits.conf"
             limits.write_text("adc.clock_hz = 1300000000\n")
             calls = d / "calls"
-            for name, code in (("oos-oneshot", 0), ("oos-mount-data", 0), ("oos-update", result),
-                               ("oos-data-close", close), ("oos-board", 0), ("oos-mount-rigol", 0), ("sync", 0),
-                               ("oos-ui", 0), ("oos-ui-loop", 0)):
-                f = d / "bin" / name
-                f.write_text(f'#!/bin/sh\necho "{name} $*" >> "$CALLS"\nexit {code}\n')
-                f.chmod(0o755)
-            f = d / "bin/reboot"
-            f.write_text(f'#!/bin/sh\necho "reboot $*" >> "$CALLS"\n'
-                         f'[ "$1" = -f ] && exit {restart[1]}\nexit {restart[0]}\n')
-            f.chmod(0o755)
-            setsid = d / "bin/setsid"
-            setsid.write_text('#!/bin/sh\nexec "$@"\n')
-            setsid.chmod(0o755)
-            conf = d / "bin/oos-conf"
-            conf.write_text((ROOT / "rootfs/initramfs/bin/oos-conf").read_text())
-            conf.chmod(0o755)
             settings = d / "system.conf"
             settings.write_text(f"update.warm_restart = {setting}\n" if setting else "")
             # /tmp/ first: the temporary directory is under /tmp on Linux, and the paths made for the
             # programs must not be rewritten again
-            script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{d}/bin/oos-")
+            script = source.replace("/tmp/", f"{d}/tmp/").replace("/bin/oos-", f"{b}/oos-")
             script = script.replace("/oos/", f"{d}/oos/").replace("/dev/kmsg", f"{d}/kmsg")
-            script = script.replace("__LATER__", f'"{d}/bin/oos-board" early')
+            script = script.replace("__LATER__", f'"{b}/oos-board" early')
             r = subprocess.run(["sh", "-c", script], capture_output=True, text=True, timeout=30,
-                               env=dict(os.environ, PATH=f"{d}/bin:{os.environ['PATH']}", CALLS=str(calls),
-                                        OOS_PROC=str(d), OOS_CONF_FILES=str(settings)))
+                               env=dict(os.environ, PATH=f"{b}:{os.environ['PATH']}", CALLS=str(calls),
+                                        OOS_PROC=str(d), OOS_CONF_FILES=str(settings), EXIT_OOS_UPDATE=str(result),
+                                        EXIT_OOS_DATA_CLOSE=str(close), EXIT_REBOOT=str(restart[0]),
+                                        EXIT_REBOOT_F=str(restart[1])))
             self.assertEqual(r.returncode, 0, r.stderr)
             got = [line.strip() for line in calls.read_text().splitlines()]
             self.assertEqual(got[:3], ["oos-oneshot", "oos-mount-data", "oos-update boot"])
