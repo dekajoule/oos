@@ -13,9 +13,10 @@ name: Gate
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, edited, labeled, unlabeled, ready_for_review]
-  # the waits run out without an event, and an approving review is picked up here within a quarter of an hour
+  # the waits run out without an event: once an hour (ADR 0127). A review, CI and every change of a pull request
+  # answer the gate within a minute or two through their events
   schedule:
-    - cron: '7,22,37,52 * * * *'
+    - cron: '7 * * * *'
   # when CI is done: whether the comparison found nothing decides whether a pull request has to wait at all
   workflow_run:
     workflows: [CI]

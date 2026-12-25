@@ -248,8 +248,33 @@ layer_test() {
     # the host tools' own tests: offline, no scope, no listener
     if [ -z "$1" ] || [ "$1" = tools ]; then
         say "test tools"
-        python3 -m unittest discover -q -s tools/tests || fail "test: tools/tests"
+        tool_tests || fail "test: tools/tests"
     fi
+}
+
+# The tests of the host tools, one process for each file of tools/tests and twice as many at once as there are
+# processors: most of their time is spent waiting for the scripts they start, not computing (measured on 2026-12-25:
+# 138 s for all of them one after the other on CI). Each file is found as `discover` finds it, from the top of the
+# tree; the output of a file that fails is printed whole, the others only counted.
+tool_tests() {
+    out=$tmp/tool-tests
+    mkdir -p "$out"
+    n=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 2)
+    ls tools/tests/test_*.py | xargs -n 1 -P "$((n * 2))" sh -c '
+        name=${1##*/}
+        python3 -m unittest discover -q -s tools/tests -p "$name" >"$0/$name.log" 2>&1 || : >"$0/$name.failed"
+    ' "$out"
+    files=$(ls "$out"/*.log | wc -l | tr -d ' ')
+    failed=0
+    for f in "$out"/*.failed; do
+        [ -e "$f" ] || continue
+        failed=$((failed + 1))
+        log=${f%.failed}.log
+        printf '\n-- %s\n' "${log##*/}"
+        cat "$log"
+    done
+    echo "tools/tests: $files files, $failed failed"
+    [ "$failed" = 0 ]
 }
 
 # the programs for the scope build for every board family (families, ADR 0067), dho first
