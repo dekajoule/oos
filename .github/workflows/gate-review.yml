@@ -2,7 +2,7 @@
 # and runs nothing: a run that a review by Copilot or on a fork's pull request starts gets a token that cannot write
 # labels or statuses. This workflow starts when that run is done: `workflow_run` runs on main, with the scripts as they
 # are on main and a token that may write, and answers every open pull request as the scheduled run does. So `owner`
-# and `review` follow an approval or a resolved thread within a minute or two instead of the next quarter of an hour.
+# and `review` follow an approval or a resolved thread within a minute or two instead of the next hourly run (ADR 0127).
 #
 # No code of the pull request runs here, as in gate.yml.
 name: Gate after a review

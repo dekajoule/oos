@@ -120,5 +120,29 @@ class Families(unittest.TestCase):
         self.assertEqual(families(self.root), ["dho", "mho"], "no file: every family")
 
 
+def tools(*files, all_parts=False):
+    args = ["sh", str(ROOT / "tools/ci-parts.sh")] + (["--all"] if all_parts else [])
+    out = subprocess.run(args, input="".join(f + "\n" for f in files), capture_output=True, text=True, check=True)
+    return dict(line.split("=", 1) for line in out.stdout.splitlines())["tools"] == "true"
+
+
+class ToolTests(unittest.TestCase):
+    """The job `tools` runs the tests of tools/tests for every change that is more than documents (ADR 0127)."""
+
+    def test_documents_alone_skip_them(self):
+        self.assertFalse(tools("README.md", "docs/scpi.md", "wiki/Home.md", "changelog.d/x.md", "LICENSE",
+                               "THIRD-PARTY-LICENSES.md", "docs/pictures/a.png", ".github/PULL_REQUEST_TEMPLATE.md"))
+
+    def test_anything_else_runs_them(self):
+        for f in ("tools/scout.py", "tools/tests/test_x.py", "rootfs/initramfs/etc/rcS", "boot/build-dev-image.sh",
+                  "ui/src/scpi.rs", "hal/src/lib.rs", ".github/workflows/ci.yml", "kernel/config", "gpu/oos-gpu.c",
+                  "a-file-nobody-knows"):
+            self.assertTrue(tools(f), f)
+            self.assertTrue(tools("README.md", f), f)
+
+    def test_main_runs_them(self):
+        self.assertTrue(tools(all_parts=True))
+
+
 if __name__ == "__main__":
     unittest.main()

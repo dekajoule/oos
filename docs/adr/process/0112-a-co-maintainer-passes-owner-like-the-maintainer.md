@@ -33,8 +33,8 @@ ADR 0036 named this case: "worth a second look when a second maintainer joins".
   `review` (Copilot's threads), `test` and `compare` are not changed: a co-maintainer's pull request waits 24 or 72
   hours, needs a run on a unit for the hardware paths, and Copilot's review answered, like anybody's.
 - The maintainer can revoke it at any time by clearing the repository variable
-  (`gh variable delete OOS_CO_MAINTAINERS` or setting it empty); the next run of the gate, at the latest within a
-  quarter of an hour, sets `owner` back to pending wherever it passed only through a co-maintainer.
+  (`gh variable delete OOS_CO_MAINTAINERS` or setting it empty); the next run of the gate, at the latest within an
+  hour (ADR 0127), sets `owner` back to pending wherever it passed only through a co-maintainer.
 
 ## Alternatives
 

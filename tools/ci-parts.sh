@@ -16,6 +16,12 @@
 #                                                scripts it draws (ui/tests/), a kernel (ADR 0083) or how the checks
 #                                                run; it builds the helper, compares its pictures with the CPU's
 #                                                (gpu/test-host.sh) and tests the kernels against their reference
+#   tools=true|false                             whether the job `tools` runs the tests of the host tools
+#                                                (tools/tests): the change touches more than documents (*.md,
+#                                                docs/, wiki/, changelog.d/, the licences). Those tests read the
+#                                                scripts of tools/ and rootfs/ and parts of the crates, never a
+#                                                document; the one test that reads every tracked file
+#                                                (test_no_windows_code) runs in the job `files` as well
 #   families=NAME ...                            the board families the job `check` builds for (OOS_FAMILIES of
 #                                                tools/check.sh, ADR 0067): those whose own folders the change
 #                                                touches when it touches nothing else that is built, else every
@@ -38,10 +44,10 @@ case ${1:-} in
 '') ;;
 *) echo "usage: $0 [--all] < changed-file-names" >&2; exit 2 ;;
 esac
-hal=0 haltests=0 dsp=0 ui=0 fpgad=0 rust=0 compare=0 unitpath=0 image=0 gpu=0
+hal=0 haltests=0 dsp=0 ui=0 fpgad=0 rust=0 compare=0 unitpath=0 image=0 gpu=0 tools=0
 # the families named by the folders of one family the change touches; neutral=1 for any other file that is built
 own= neutral=0
-[ $all = 0 ] || { hal=1 dsp=1 ui=1 fpgad=1 neutral=1 gpu=1; }
+[ $all = 0 ] || { hal=1 dsp=1 ui=1 fpgad=1 neutral=1 gpu=1 tools=1; }
 if [ $all = 0 ]; then
 	while IFS= read -r f; do
 		mine=
@@ -59,6 +65,11 @@ if [ $all = 0 ]; then
 		# the paths of tools/pr-gate.sh that only a unit proves: inside a crate, or in the image
 		hal/src/dho/* | hal/src/update/* | ui/src/board/* | fpgad/* | rust-toolchain.toml) unitpath=1 ;;
 		boot/* | kernel/* | rootfs/*) image=1 ;;
+		esac
+		case $f in
+		# documents: no test of the host tools reads one
+		'' | *.md | docs/* | wiki/* | changelog.d/* | LICENSE | THIRD-PARTY-LICENSES.md) ;;
+		*) tools=1 ;;
 		esac
 		case $f in
 		# the helper, what oos-ui sends it and the scripts it draws; the kernels of the arm64 family (ADR 0083), whose
@@ -116,3 +127,4 @@ echo "families=${families# }"
 [ $compare = 1 ] && echo compare=true || echo compare=false
 [ $unitpath = 1 ] && [ $image = 0 ] && echo scope=true || echo scope=false
 [ $gpu = 1 ] && echo gpu=true || echo gpu=false
+[ $tools = 1 ] && echo tools=true || echo tools=false

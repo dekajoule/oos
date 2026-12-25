@@ -7,7 +7,8 @@
 # checked in the job `files`. A pull request is also compared with its base (job compare), whose side of the
 # comparison a push to main keeps in the cache (job sums), and so is job scope (job scope-sums).
 #
-# A pull request that only changes documents or host tools runs the jobs `parts` and `files` and skips the rest. One
+# A pull request that only changes documents runs the jobs `parts` and `files` and skips the rest; one of the host tools
+# runs the job `tools` as well, the tests of tools/tests, each file in a process of its own (ADR 0127). One
 # that changes the GPU helper (gpu/), what oos-ui sends it, the scripts of ui/tests or a kernel (ADR 0083) runs the job
 # `gpu`: the helper built, its pictures compared with the CPU's, and the arm64 kernels tested against their reference.
 #
@@ -38,6 +39,7 @@ jobs:
       scope: ${{ steps.what.outputs.scope }}
       families: ${{ steps.what.outputs.families }}
       gpu: ${{ steps.what.outputs.gpu }}
+      tools: ${{ steps.what.outputs.tools }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,8 +108,27 @@ jobs:
         run: |
           tools/ratchet.sh --base "$BASE" | sed -e '/unsafe may stand in/s/^/::notice::tools\/unsafe-files.txt, /' \
             -e '/^::notice::/!s/^/::notice::tools\/ratchet.txt, /'
-      - name: Files, script syntax, the tests of the host tools, the numbers that only go down
-        run: tools/check.sh text syntax test:tools ratchet
+      - name: Files, script syntax, the numbers that only go down
+        run: tools/check.sh text syntax ratchet
+      # the one test of tools/tests that reads every tracked file, documents too: it runs for every pull request, also
+      # one the job `tools` skips (ADR 0127)
+      - name: No code for a host that is not Unix (tools/tests/test_no_windows_code.py)
+        run: python3 -m unittest discover -q -s tools/tests -p test_no_windows_code.py
+  # The tests of the host tools (tools/tests), each file in a process of its own and several at once (ADR 0127): for
+  # every pull request that changes more than documents, and on main.
+  tools:
+    needs: parts
+    if: needs.parts.outputs.tools == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # as the job `files` had it when these tests ran there: some read the history
+          fetch-depth: ${{ github.event_name != 'pull_request' && 1 || 0 }}
+          persist-credentials: false
+      - name: The tests of the host tools (tools/check.sh test:tools)
+        run: tools/check.sh test:tools
   # The layers with a compiler, next to each other: the parts tools/ci-parts.sh chose. Together with `files` they are
   # every enforced layer.
   check:
@@ -178,7 +199,7 @@ jobs:
   # The one required check: every enforced layer passed, or was skipped for a pull request of documents only.
   test:
     # parts too: if it failed, `check` is skipped, and a skipped job alone must not let `test` pass
-    needs: [parts, files, check, gpu]
+    needs: [parts, files, tools, check, gpu]
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5
@@ -187,7 +208,7 @@ jobs:
         env:
           RESULTS: ${{ join(needs.*.result, ' ') }}
         run: |
-          echo "parts, files, check and gpu: $RESULTS"
+          echo "parts, files, tools, check and gpu: $RESULTS"
           for r in $RESULTS; do
             case $r in
               success | skipped) ;;

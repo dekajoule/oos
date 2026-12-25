@@ -63,7 +63,10 @@ live_run() {
 	rm -rf "$2" && mkdir -p "$2" || stop "cannot make $2"
 	# absolute: the test runs in $1/ui
 	set -- "$1" "$(cd "$2" && pwd)"
-	(cd "$1/ui" && OOS_LIVE_OUT=$2 cargo test --locked --quiet --bin oos-ui -- "board::$board::hw::liverun") \
+	# line numbers in a backtrace are enough here, as in CI's tests: the test build takes half the time (134 s to
+	# 68 s on a laptop, measured on 2026-12-25), and its files are the same
+	(cd "$1/ui" && CARGO_PROFILE_TEST_DEBUG=${CARGO_PROFILE_TEST_DEBUG:-line-tables-only} OOS_LIVE_OUT=$2 \
+		cargo test --locked --quiet --bin oos-ui -- "board::$board::hw::liverun") \
 		>"$2.log" 2>&1 || stop "the live run fails in $1: $(tail -n 3 "$2.log")"
 	ls "$2"/*.txt >/dev/null 2>&1 || stop "the live run of $1 wrote no file"
 }
