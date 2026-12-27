@@ -484,6 +484,25 @@ overrides it for trials.
 An update uses a kexec restart only when the running board script advertises safe teardown with
 `has-kexec-quiesce`. Otherwise it installs directly and requires a power-cycle. See [the update procedure](update.md).
 
+### Android's data partition
+
+`/oos` has 16 MiB; the stock `userdata` partition of a 32 GB card has about 25 GiB free. With `data.userdata = on` in
+`/oos/system.conf` (off by default, ADR 0010; ADR 0127) rcS starts `oos-mount-userdata` in the background. It mounts
+that partition at `/mnt/userdata` and its folder `oos`, made at the first use, at `/data`, for files of the owner. OOS
+keeps nothing of its own there. Nothing is formatted, and Android keeps its files.
+
+Before the mount it checks that the PARM table names `userdata` at the board's `OOS_USERDATA_LBA` and that an ext4
+filesystem last mounted at `/data` is there, then runs `e2fsck -p`, which replays the journal the last power-off of
+Android left. A status above 1, or any other finding, leaves the partition unmounted; the reason is in
+`/tmp/oos-userdata.log`. [Closing the card](#closing-the-card) makes it read only beside `/oos` and does not wait for
+it, so a file still open there does not hold the close up. A factory reset in Android erases the partition, and `/data`
+with it (assumed).
+
+Verified on the unit (DHO804, 2026-12-27): the filesystem is a plain ext4 without encryption, `e2fsck -p` replayed its
+journal, 64 MiB written to `/data` read back the same, and the feature flags of the superblock are those Android
+left. The start with the key set and the closing are host-tested (`tools/tests/test_userdata.py`), not yet verified on
+hardware; Android's start afterwards is not yet verified either.
+
 ### Watchdog and panic restart
 
 Off by default (ADR 0010): `boot.watchdog = on` in `/oos/system.conf` switches it on, from the next start. Without the

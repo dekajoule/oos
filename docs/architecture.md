@@ -79,7 +79,8 @@ SD card (stock layout, boot.md)
  ├─ boot       stock Android kernel; magic "KRNL" -> stock boots, "OOSK" -> the loader falls back to recovery
  ├─ recovery   OOS image (kernel 6.12 + DTB + initramfs), built by boot/build-dev-image.sh
  ├─ backup     copy of the stock boot image (fallback), rollback slot, /oos data partition (update.md)
- └─ rigol      stock data incl. /rigol/data/cal_*.hex; OOS mounts it read only (oos-mount-rigol)
+ ├─ rigol      stock data incl. /rigol/data/cal_*.hex; OOS mounts it read only (oos-mount-rigol)
+ └─ userdata   Android's /data; with data.userdata = on its folder oos is /data in OOS (oos-mount-userdata)
 
 initramfs /etc/rcS:  oos-oneshot (KRNL back, next power-on = stock) + start count ->
                      with boot.watchdog = on: panic restart + oos-watchdog (kicker) -> oos-board early (FPGA BOOT command) ->

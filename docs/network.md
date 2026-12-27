@@ -332,6 +332,7 @@ ssh.password = on
 remote.mdns = on              # mDNS and DNS-SD (4.1)
 net.name = dho924s-123456     # the name on the network, written at the first start
 graphics = gpu                # System > Graphics: gpu or cpu (gpu/README.md)
+data.userdata = off           # Android's data partition for own files at /data (boot.md); off by default, no menu entry
 usb.net = off                 # the rear USB port as a network link (usb-device.md); off by default
 ```
 
