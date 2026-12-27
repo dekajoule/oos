@@ -26,6 +26,7 @@ pub struct Cal {
     bw: [i32; 80],
     vertical: Vec<u8>,
     keys: Vec<i64>,
+    filter_zero: crate::dho::filterzero::Table,
 }
 
 /// One cal_vertical record (56 bytes): scale key (nV/div), 8 gain codes (input gain, VGA, ATT, SGA, SGAR, MUX, MUXR, -),
@@ -76,7 +77,14 @@ pub fn vertical_stride(len: usize) -> usize {
 
 impl Cal {
     pub fn from_bytes(lsb: &[u8], zero: &[u8], bw: &[u8], vertical: Vec<u8>) -> Cal {
-        let mut c = Cal { lsb: [0.0; 16], zero: [0; 80], bw: [0; 80], vertical, keys: Vec::new() };
+        let mut c = Cal {
+            lsb: [0.0; 16],
+            zero: [0; 80],
+            bw: [0; 80],
+            vertical,
+            keys: Vec::new(),
+            filter_zero: Default::default(),
+        };
         for i in 0..16 {
             c.lsb[i] = f64::from_le_bytes(crate::bytes_at(lsb, HDR + 8 * i));
         }
@@ -120,7 +128,9 @@ impl Cal {
         // read at the wrong place is not used, the scope starts uncalibrated instead of stopping) are in the check
         let (lsb, zero, bw, vert) =
             (rd("cal_lsb.hex")?, rd("cal_afe_zero.hex")?, rd("cal_afe_bandwidth.hex")?, rd("cal_vertical.hex")?);
-        Ok((Cal::from_bytes(&lsb, &zero, &bw, vert), from))
+        let mut cal = Cal::from_bytes(&lsb, &zero, &bw, vert);
+        cal.filter_zero = crate::dho::filterzero::Table::load(crate::dho::calfile::flat_dir(own));
+        Ok((cal, from))
     }
 
     /// Record `idx` of channel `ch` in block group `var`. Older files have 12 blocks instead of 16: their last group
@@ -186,6 +196,28 @@ impl Cal {
     /// 100000001 nV: a millionth above a key still is that key, the next row is at least 1 % away.
     pub fn scale_index(&self, nv: i64) -> usize {
         self.keys.iter().position(|&k| k as f64 * (1.0 + 1e-6) >= nv as f64).unwrap_or(800)
+    }
+
+    /// Block (`var`, `ch`) replaced by `recs` (56-byte records).
+    #[cfg(test)]
+    pub(crate) fn set_block(&mut self, var: usize, ch: usize, recs: &[Rec]) {
+        for (i, r) in recs.iter().enumerate() {
+            let o = HDR + ((var * 4 + ch) * 801 + i) * 56;
+            self.vertical[o..o + 56].copy_from_slice(&crate::dho::selfcal::rec_bytes(r));
+        }
+    }
+
+    /// The zero code of configuration `g` of channel `ch` under filter `f`: its zero in block group 0 and the shift
+    /// measured (`filterzero`); None without either.
+    fn zero_under(&self, ch: usize, g: &[i32], f: (u32, u32, u32)) -> Option<i32> {
+        let shift = self.filter_zero.shift(ch, g, f)?;
+        let r = (0..801).map(|i| self.rec(0, ch, i)).find(|r| r.key != 0 && r.g[..7] == g[..7])?;
+        Some(r.zero + shift)
+    }
+
+    /// Uses `t` for the zero codes under the filters (`filterzero`).
+    pub fn set_filter_zero(&mut self, t: crate::dho::filterzero::Table) {
+        self.filter_zero = t;
     }
 
     pub fn block_filled(&self, var: usize, ch: usize) -> bool {
@@ -945,8 +977,12 @@ pub fn configure_ch(
     dc: Option<bool>,
 ) -> (Vec<Op>, Rec, i64) {
     let mut o: Vec<Op> = BANDLIMIT_ADC.iter().map(|&w| Op::Adc(w)).collect();
-    afe.hz_filter(&mut o, filter(bwv, fs));
-    let r = afe.set_scale(&mut o, cal, scale_nv, block_group(bwv, fs));
+    let (f, var) = (filter(bwv, fs), block_group(bwv, fs));
+    afe.hz_filter(&mut o, f);
+    let mut r = afe.set_scale(&mut o, cal, scale_nv, var);
+    if let Some(zero) = cal.zero_under(afe.ch, &r.g, f) {
+        r.zero = zero;
+    }
     let code = afe.set_offset(&mut o, cal, &r, offset_nv, 0, invert);
     if let Some(dc) = dc.filter(|&d| (afe.r[0x07] >> 15 & 1 == 1) != d) {
         afe.coupling_dc(&mut o, dc);

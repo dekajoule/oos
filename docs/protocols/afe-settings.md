@@ -512,7 +512,8 @@ anti-aliasing is off; OOS never writes it.
 
 ### 5.6 Self-calibration
 
-The vertical self-cal runs four passes and fills all four block groups. See `self-cal.md` 2.1.
+The vertical self-cal runs four passes and fills all four block groups. See `self-cal.md` 2.1. For the filters no pass
+measures, the zero is corrected by `self-cal.md` 2.7.
 
 ## 6. OOS implementation
 

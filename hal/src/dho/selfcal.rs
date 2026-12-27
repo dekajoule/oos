@@ -55,6 +55,8 @@ pub struct Results {
     pub adc: Option<crate::dho::adc::CalAdc>,
     pub zero: Vec<(usize, [i32; 20])>,
     pub blocks: Vec<(usize, usize, Vec<Rec>)>,
+    /// how the zero of every configuration moves with the filter
+    pub filter_zero: Vec<crate::dho::filterzero::Shifts>,
     /// largest relative change of a measured scale against the active table
     pub worst: f64,
     pub measured: usize,
@@ -135,6 +137,10 @@ pub fn run_all_with(
                 if let Some(e) = table.iter().find(|e| e.g == *g) {
                     r.worst = r.worst.max((m.scale / e.scale - 1.0).abs());
                 }
+                // in the pass of the filter the shifts count from; a configuration without a result keeps its zero
+                if var == 0 {
+                    r.filter_zero.extend(crate::dho::filterzero::measure(hw, &mut a, cal, *g, m.scale, m.zero));
+                }
                 got.push(m);
                 done += 1;
             }
@@ -188,6 +194,11 @@ fn save_in(
             p = zero_payload(&p, *ch, z);
         }
         files.push(("cal_afe_zero.hex", p));
+    }
+    // a file of its own, before the set: it describes the front end, so it also fits the set before when the
+    // publication fails
+    if !r.filter_zero.is_empty() {
+        crate::dho::filterzero::save(oos_dir, &r.filter_zero)?;
     }
     let payloads: Vec<_> = files.iter().map(|(name, bytes)| (*name, bytes.as_slice())).collect();
     calfile::publish(oos_dir, rigol_dir, &payloads, stamp, based_on).map_err(|e| e.to_string())
@@ -1143,6 +1154,10 @@ mod tests {
                     if reg == 0x33 {
                         self.buf.push(val);
                     }
+                    if let (0x2e, Some(f)) = (reg, self.zero_of) {
+                        let v = val as u32;
+                        self.zero = f((v >> 6 & 3, v >> 9 & 3, v & 0x3f));
+                    }
                 }
             }
         }
@@ -1168,10 +1183,12 @@ mod tests {
             self.cancel_from != 0 && self.polls >= self.cancel_from
         }
         fn configure(&mut self, ch: usize, bw: u32) -> Result<Afe, String> {
-            if let Some(f) = self.zero_of {
-                self.zero = f(crate::dho::afe::filter(bw, 0));
+            let (mut a, mut o) = (Afe::new(ch), Vec::new());
+            if self.zero_of.is_some() {
+                a.hz_filter(&mut o, crate::dho::afe::filter(bw, 0));
+                self.apply(&o);
             }
-            Ok(Afe::new(ch))
+            Ok(a)
         }
     }
 
@@ -1340,7 +1357,7 @@ mod tests {
             assert_eq!(block_group(v, 0), var, "pass {} (bandwidth {:#x})", var + 1, v);
         }
         // every filter triple has its own zero code
-        let zero_of: ZeroOf = |(a, b, c)| 31000.0 + c as f64 + 100.0 * a as f64 + 1000.0 * b as f64;
+        let zero_of: ZeroOf = |(a, b, c)| 31000.0 + c as f64 + 100.0 * a as f64 + 200.0 * b as f64;
         let cal = crate::dho::madeup::afe_cal([0, 1, 2, 3]);
         let mut m = Model::new(25.0, 31000.0);
         m.zero_of = Some(zero_of);
@@ -1352,6 +1369,20 @@ mod tests {
             let (_, _, b) = r.blocks.iter().find(|(g, ch, _)| *g == var && *ch == 2).expect("a block of every group");
             let fitting = b.iter().filter(|x| (x.zero as f64 - want).abs() <= 1.0).count();
             assert!(fitting > 500, "group {var} read with bandwidth {v:#x}: {fitting} rows with its zero {want}");
+        }
+        // Issue #1225, the settings that read a group under another filter than its pass. Breaks it catches: their
+        // shifts not measured, with the wrong sign, or left out of the set-up.
+        let mut used = crate::dho::madeup::afe_cal([0, 1, 2, 3]);
+        for (var, ch, b) in &r.blocks {
+            used.set_block(*var, *ch, b);
+        }
+        let mut t = crate::dho::filterzero::Table::default();
+        t.replace(&r.filter_zero);
+        used.set_filter_zero(t);
+        for v in [bw::S20M, bw::mhz(70), bw::mhz(200), bw::M350, bw::mhz(400), bw::AUTO, bw::OFF] {
+            let (_, _, code) = crate::dho::afe::configure(&mut Afe::new(2), &used, 200_000_000, 0, v, 50_000_000, 4);
+            let want = zero_of(filter(v, 50_000_000));
+            assert!((code as f64 - want).abs() <= 2.0, "bandwidth {v:#x}: DAC {code}, its zero {want}");
         }
     }
 
