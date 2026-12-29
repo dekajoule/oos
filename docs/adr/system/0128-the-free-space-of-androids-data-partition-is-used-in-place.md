@@ -1,4 +1,4 @@
-# ADR 0127: The free space of Android's data partition is used in place, when the owner asks for it
+# ADR 0128: The free space of Android's data partition is used in place, when the owner asks for it
 
 - Status: proposed
 - Date: 2026-12-27

@@ -487,7 +487,7 @@ An update uses a kexec restart only when the running board script advertises saf
 ### Android's data partition
 
 `/oos` has 16 MiB; the stock `userdata` partition of a 32 GB card has about 25 GiB free. With `data.userdata = on` in
-`/oos/system.conf` (off by default, ADR 0010; ADR 0127) rcS starts `oos-mount-userdata` in the background. It mounts
+`/oos/system.conf` (off by default, ADR 0010; ADR 0128) rcS starts `oos-mount-userdata` in the background. It mounts
 that partition at `/mnt/userdata` and its folder `oos`, made at the first use, at `/data`, for files of the owner. OOS
 keeps nothing of its own there. Nothing is formatted, and Android keeps its files.
 
