@@ -249,6 +249,20 @@ from 2.5 to 312.5 MSa/s. A whole Vertical item of CH3 (21 min) gave the same: 0.
 the channels without a file kept their error in the same run of oos-ui. Its shifts agree with those of `selfcal filters`
 an hour earlier within 6 DAC codes on the attenuated paths.
 
+A separate run on the same DHO804 (verified on the unit, 2026-12-29) compared the factory calibration with all four
+Vertical passes run anew for each channel, including the filter measurements. Inputs open, DC, 1×, zero offset, all
+four channels on. Each point is the median of three VAVG readings divided by the scale. The sweep used 20, 50, 100,
+200 mV/div, 1 and 5 V/div. At each scale it used 28 numeric bandwidth settings and OFF at 200 µs/div, then Auto at
+2 ms, 200 µs, 20 µs, 2 µs, 200 ns and 10 ns/div. This measures zero offset only.
+
+| Worst absolute zero over 210 points per channel (div) | CH1 | CH2 | CH3 | CH4 |
+|---|---|---|---|---|
+| Factory | 0.4603 | 0.2242 | 0.4013 | 0.3497 |
+| Vertical with filter shifts | 0.0362 | 0.0217 | 0.0259 | 0.0231 |
+
+Some individual results were worse. At 20 mV/div the worst zero on CH1 rose from 0.0135 to 0.0227 div. This run
+changed the vertical table too.
+
 ## 3. AFE zero calibration
 
 Trims the internal offsets of the AFE amplifier chain with the AFE's own comparators. No ADC, no DAC measurement.
@@ -499,10 +513,9 @@ For a test on the unit, `OOS_CAL_PUBLISH_PAUSE=STEP` makes a publication wait tw
   (comparators) and the vertical cal (ADC means). The result is not protected against this: after 20 rounds the last
   zero result is kept.
 - Fixed waits: 1 s settle per configuration, 2 x 1 s per AFE zero configuration.
-- Duration: vertical about 5 s per configuration, 4.7 min per block on the unit, so about 20 min per channel for four passes,
-  3 min more for the filters (2.7),
-  and about 80 min for CH1..CH4 (the last two figures are extrapolated). AFE zero about 10 s per channel (estimate). ADC
-  gain & offset: 14.8.
+- Duration of Vertical including the filters (verified on a DHO804, 2.7): 304 configurations per channel in 1300,
+  1315, 1288 and 1282 s respectively, about 86 min 25 s in all. AFE zero about 10 s per channel (estimate).
+  For ADC gain and offset see 14.8.
 
 ## 11. OOS implementation
 
