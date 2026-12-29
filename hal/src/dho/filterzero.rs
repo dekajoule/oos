@@ -139,7 +139,7 @@ fn mean(hw: &mut dyn CalHw, ch: usize) -> Option<f64> {
     for _ in 0..4 {
         sum += hw.adc_mean(ch)?;
     }
-    Some(sum / 4.0)
+    sum.is_finite().then_some(sum / 4.0)
 }
 
 /// Measures the shifts of the configuration the channel is set to and settled in (`g`, scale `scale` nV/div, zero code
@@ -147,29 +147,39 @@ fn mean(hw: &mut dyn CalHw, ch: usize) -> Option<f64> {
 /// the DAC at `zero` and the filter `REF`. None when the ADC does not answer or does not follow the DAC.
 pub fn measure(hw: &mut dyn CalHw, a: &mut Afe, cal: &Cal, g: [i32; 7], scale: f64, zero: i32) -> Option<Shifts> {
     let ch = a.ch;
-    let set = |hw: &mut dyn CalHw, a: &mut Afe, f: Filter, dac: i32| -> Option<f64> {
+    let program = |hw: &mut dyn CalHw, a: &mut Afe, f: Filter, dac: i32| {
         let mut o: Vec<Op> = Vec::new();
         a.hz_filter(&mut o, f);
         a.set_dac(&mut o, dac);
         hw.apply(&o);
+    };
+    let mut read = |f, dac| {
+        program(hw, a, f, dac);
         hw.sleep_ms(60);
         mean(hw, ch)
     };
-    let half = ((0.5 * scale / 1e9 / cal.lsb(ch, g[0] as usize)).abs().round() as i32).clamp(4, 5000);
-    let slope = (set(hw, a, REF, zero + half)? - set(hw, a, REF, zero - half)?) / (2 * half) as f64;
-    // a step of half a division each way is 3750 codes: less than a tenth of it is no slope
-    if slope.abs() * (half as f64) < 375.0 {
-        return None;
+    let result = (|| {
+        let half = ((0.5 * scale / 1e9 / cal.lsb(ch, g[0] as usize)).abs().round() as i32).clamp(4, 5000);
+        let slope = (read(REF, zero + half)? - read(REF, zero - half)?) / (2 * half) as f64;
+        // a step of half a division each way is 3750 codes: less than a tenth of it is no slope
+        if slope.abs() * (half as f64) < 375.0 {
+            return None;
+        }
+        let before = read(REF, zero)?;
+        let mut seen = [0.0; NODES.len()];
+        for (v, &f) in seen.iter_mut().zip(&NODES) {
+            *v = read(f, zero)?;
+        }
+        // the mean of the two ends takes out a slow drift
+        let base = (before + read(REF, zero)?) / 2.0;
+        let dac = std::array::from_fn(|k| if NODES[k] == REF { 0 } else { ((base - seen[k]) / slope).round() as i16 });
+        Some(Shifts { ch, g, dac })
+    })();
+    if result.is_none() {
+        // A failed read can leave a test filter selected or the DAC half a division away.
+        program(hw, a, REF, zero);
     }
-    let before = set(hw, a, REF, zero)?;
-    let mut seen = [0.0; NODES.len()];
-    for (v, &f) in seen.iter_mut().zip(&NODES) {
-        *v = set(hw, a, f, zero)?;
-    }
-    // the mean of the two ends takes out a slow drift
-    let base = (before + set(hw, a, REF, zero)?) / 2.0;
-    let dac = std::array::from_fn(|k| if NODES[k] == REF { 0 } else { ((base - seen[k]) / slope).round() as i16 });
-    Some(Shifts { ch, g, dac })
+    result
 }
 
 #[cfg(test)]

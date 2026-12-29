@@ -225,7 +225,10 @@ settings are in `/oos/system.conf`, see [docs/network.md](https://github.com/dek
 ## Self-calibration
 
 **System > Self-cal.** Warm the scope up for 30 minutes and disconnect all inputs. It takes about 5 minutes per
-channel and pass, with 4 passes. Results go to `/oos/cal` as one complete set and are preferred over the factory files,
+channel and pass, with 4 passes. **Vertical** takes about 3 more minutes per channel to measure how the bandwidth
+filter moves the zero. Run it again for each channel if your calibration predates this correction. The shifts are
+kept in `/oos/cal/filter_zero.hex` and apply to all sets on the same instrument. Without them the previous zero
+calculation still works. Results go to `/oos/cal` as one complete set and are preferred over the factory files,
 which are never changed. A run that is cut off (power off, crash) leaves either the set before or the new complete set
 in use, never a mix of the two; an older OOS release reads the calibration from before the first set.
 

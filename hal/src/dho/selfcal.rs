@@ -1346,6 +1346,22 @@ mod tests {
         }
     }
 
+    // A flat or invalid ADC reading must not leave the offset at the last test point.
+    #[test]
+    fn failed_filter_measurement_restores_the_zero() {
+        let cal = crate::dho::madeup::afe_cal([0, 1, 2, 3]);
+        for slope in [0.0, 25.0] {
+            let mut m = Model::new(slope, 31000.0);
+            // With a valid slope, fail in the sweep under a different filter.
+            m.zero_of = Some(|(_, _, c)| if c == 1 { f64::NAN } else { 31000.0 });
+            let mut a = Afe::new(0);
+            let r = crate::dho::filterzero::measure(&mut m, &mut a, &cal, [0; 7], 1e8, 31000);
+            assert!(r.is_none());
+            assert_eq!(m.regs[0x28], 31000);
+            assert_eq!(m.regs[0x2e] & 0x3f, 5);
+        }
+    }
+
     // Issue #1225 (a DHO804): with the bandwidth limit OFF the zero of every channel stepped by -0.13..-0.41 div at
     // the attenuator boundary after a Vertical self-cal, not with the factory file. Breaks it catches: a pass that
     // measures its block group under another filter than the settings that read the group (pass 4 under the 350M

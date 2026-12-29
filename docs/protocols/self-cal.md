@@ -57,10 +57,11 @@ selection its tables were read from, or it is not followed, the tables are read 
 line says `self-cal: calibration tables read again from <folder>`.
 
 On success the results are published as a new calibration set in `/oos/cal` (7.3), with `filter_zero.hex` beside it
-(2.7), and take effect at the next set-up. `oos-fpgad selfcal entry|probe|zero|vertical|filters|all` does the same from the command line. `--save` publishes to
-`/oos/cal` only. `entry` and `vertical` set the channel up with the bandwidth of the pass of `--var` (2.1); `--bw`
-measures under another bandwidth value (`afe-settings.md` 5.1), for comparisons only (refused with `--save` and by the
-other commands, which keep the default OFF).
+(2.7), and take effect at the next set-up. With acquisition stopped and oos-ui exited, use
+`oos-fpgad selfcal entry|probe|zero|vertical|filters|all` from the command line. Without `--execute` it only prints
+the plan, even with `--save`. Results are saved to `/oos/cal` only. `entry` and `vertical` set the channel up with
+the bandwidth of the pass of `--var` (2.1). `--bw` measures under another bandwidth value (`afe-settings.md` 5.1),
+for comparisons only (refused with `--save` and by the other commands, which keep the default OFF).
 
 ### 1.2 Items and order
 
@@ -210,8 +211,12 @@ divisions against (0, 0, 5):
 
 `hal::dho::filterzero` measures it in pass 1, after the zero of each configuration: the DAC stays at that zero, the ADC
 mean is taken under 17 filters (60 ms settle, 4 means each) and divided by the slope of the DAC (half a division each
-way). That adds about 2 s per configuration, about 3 min per channel. `oos-fpgad selfcal filters --ch N --save` measures
-it alone, from the zero codes of the table in use.
+way). That adds about 2 s per configuration, about 3 min per channel. After the warm-up with inputs open (section 9),
+`oos-fpgad selfcal filters --ch N --execute --save` measures the shifts alone from the zero codes of the table in use.
+`oos-fpgad selfcal all --ch N --execute --save` runs all four vertical passes including the shifts. The single-block
+`vertical` command does not measure shifts. If an ADC read fails or the DAC slope is too small, the measurement
+restores the 20 MHz filter and the starting zero code before returning no shift (host model, failure path not yet
+verified on hardware).
 
 The result is `/oos/cal/filter_zero.hex`: a container of 7.1 with a u32 version (1), then per configuration a byte for the
 channel, 7 bytes for the gain tuple and 17 s16, the DAC codes to add to the zero under each filter against (0, 0, 5). It
