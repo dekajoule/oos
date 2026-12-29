@@ -15,6 +15,7 @@ DATA=${OOS_USERDATA_DIR:-/data}
 say() { echo "oos-mount-userdata: $*"; }
 [ "$(oos-conf data.userdata)" = on ] || exit 0
 [ -n "${OOS_USERDATA_LBA:-}" ] || { say "this board names no userdata partition"; exit 1; }
+[ -e "$T/oos-closing" ] && { say "the card is closing"; exit 1; }
 grep -q " $STOCK " "${OOS_PROC:-/proc}/mounts" && { say "$STOCK already mounted"; exit 0; }
 # the offsets of the PARM table count from the PARM block
 mark=$(printf '@0x%08x(userdata)' $((OOS_USERDATA_LBA - OOS_PARM_LBA)))
@@ -37,7 +38,11 @@ rc=$?
 [ -e "$T/oos-closing" ] && give_up "the card is closing, not mounting"
 mkdir -p "$STOCK" "$DATA"
 mount -t ext4 -o noatime,nodev,nosuid "$loop" "$STOCK" || give_up "mount failed"
-# 0700: Android's programs have no business in it
-{ [ -d "$STOCK/oos" ] || mkdir -m 700 "$STOCK/oos"; } && mount -o bind "$STOCK/oos" "$DATA" ||
-	{ umount "$STOCK"; give_up "no $DATA"; }
+# A pre-existing link could redirect the bind to a folder outside userdata. Check again for a close that
+# started during the ext4 mount, after the close script could have seen no mount.
+if [ -e "$T/oos-closing" ] || [ -L "$STOCK/oos" ] ||
+   ! { [ -d "$STOCK/oos" ] || mkdir -m 700 "$STOCK/oos"; } || ! mount -o bind "$STOCK/oos" "$DATA"; then
+	umount "$STOCK"
+	give_up "no $DATA"
+fi
 say "$DATA on $loop ($(df -h "$DATA" | awk 'END { print $4 }') free)"

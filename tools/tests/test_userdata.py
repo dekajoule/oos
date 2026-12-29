@@ -90,13 +90,26 @@ class Userdata(unittest.TestCase):
         self.assertEqual((r.returncode, trace[-1]), (1, "losetup -d /dev/loop1"))
         (self.d / "tmp/oos-closing").write_text("")
         r, trace = self.mount()
-        self.assertEqual((r.returncode, trace[-1]), (1, "losetup -d /dev/loop1"))
-        self.assertFalse(any(t.startswith("mount") for t in trace))
+        self.assertEqual((r.returncode, trace), (1, []))
 
-    def seen(self, line):
+    def test_a_link_cannot_redirect_the_bind_mount(self):
+        (self.d / "stock").mkdir()
+        (self.d / "stock/oos").symlink_to(self.d / "tmp")
+        r, trace = self.mount()
+        self.assertEqual(r.returncode, 1)
+        self.assertFalse(any("bind" in t for t in trace))
+        self.assertEqual(trace[-2:], [f"umount {self.d}/stock", "losetup -d /dev/loop1"])
+
+    def test_a_close_during_the_mount_undoes_it(self):
+        (self.d / "bin/mount").write_text('#!/bin/sh\ntouch "$OOS_TMP/oos-closing"\n')
+        r, trace = self.mount()
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(trace[-2:], [f"umount {self.d}/stock", "losetup -d /dev/loop1"])
+
+    def seen(self, line, count=1):
         """`line` in the trace, also from a process the script did not wait for."""
         until = time.monotonic() + 30
-        while line not in (self.d / "trace").read_text().splitlines():
+        while (self.d / "trace").read_text().splitlines().count(line) < count:
             self.assertLess(time.monotonic(), until, f"no {line!r}")
             time.sleep(0.01)
 
@@ -110,14 +123,22 @@ class Userdata(unittest.TestCase):
         self.seen(f"mount -o remount,ro {self.d}/stock")
         r, trace = self.run_script("oos-data-close", "reopen")
         self.assertEqual((r.returncode, trace[-1]), (0, f"mount -o remount,rw {self.d}/stock"))
-        # the remount of the partition ends only after the close has
-        (self.d / "bin/mount").write_text('#!/bin/sh\ncase "$3" in */stock)\n'
-                                          'until [ -e "$DIR/closed" ]; do sleep 0.05; done\n'
-                                          'echo late >> "$DIR/trace" ;; esac\n')
+        # Hold the read-only remount until reopen has already made the partition writable.
+        (self.d / "bin/mount").write_text('''#!/bin/sh
+case "$2:$3" in
+remount,ro:*/stock)
+    until [ -e "$DIR/closed" ]; do sleep 0.05; done
+    echo late >> "$DIR/trace" ;;
+remount,rw:*/stock) echo writable >> "$DIR/trace" ;;
+esac
+''')
         r, trace = self.run_script("oos-data-close", "close")
         self.assertEqual((r.returncode, trace), (0, []))
+        r, trace = self.run_script("oos-data-close", "reopen")
+        self.assertEqual((r.returncode, trace), (0, ["writable"]))
         (self.d / "closed").write_text("")
         self.seen("late")
+        self.seen("writable", 2)
 
 
 if __name__ == "__main__":

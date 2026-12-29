@@ -45,7 +45,14 @@ close)
 	fi
 	timeout 3 sync
 	# not waited for: the close has 7 s in all (docs/update.md), and the sync above wrote what matters
-	mounted $STOCK && (mount -o remount,ro $STOCK < /dev/null > /dev/null 2>&1 &)
+	if mounted "$STOCK"; then
+		# A cancelled shutdown can reopen the card while this mount is still in the kernel.
+		# If the read-only remount finishes last, follow the current state of the close marker.
+		(
+			mount -o remount,ro "$STOCK" || exit 1
+			[ -e "$T/oos-closing" ] || mount -o remount,rw "$STOCK"
+		) </dev/null >/dev/null 2>&1 &
+	fi
 	data=absent
 	if mounted $DATA; then
 		if timeout 3 mount -o remount,ro $DATA 2>/dev/null; then data="read only"; else data="still writable (busy)"; fi

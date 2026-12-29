@@ -492,16 +492,22 @@ that partition at `/mnt/userdata` and its folder `oos`, made at the first use, a
 keeps nothing of its own there. Nothing is formatted, and Android keeps its files.
 
 Before the mount it checks that the PARM table names `userdata` at the board's `OOS_USERDATA_LBA` and that an ext4
-filesystem last mounted at `/data` is there, then runs `e2fsck -p`, which replays the journal the last power-off of
-Android left. A status above 1, or any other finding, leaves the partition unmounted; the reason is in
-`/tmp/oos-userdata.log`. [Closing the card](#closing-the-card) makes it read only beside `/oos` and does not wait for
-it, so a file still open there does not hold the close up. A factory reset in Android erases the partition, and `/data`
-with it (assumed).
+filesystem last mounted at `/data` or `/mnt/userdata` is there. Then `e2fsck -p` can replay the journal and repair the
+filesystem. A status above 1 ends the attempt. A symbolic link at `/mnt/userdata/oos` or a close that began during
+the mount causes an unmount before the bind. See `/tmp/oos-userdata.log` for the result.
+
+[Closing the card](#closing-the-card) asks for a read-only remount in the background. A busy filesystem can stay
+writable. If the remount succeeds after a cancelled shutdown reopened the card, the worker asks for write access
+again. A factory reset in Android erases the partition and `/data` with it (assumed).
 
 Verified on the unit (DHO804, 2026-12-27): the filesystem is a plain ext4 without encryption, `e2fsck -p` replayed its
 journal, 64 MiB written to `/data` read back the same, and the feature flags of the superblock are those Android
-left. The start with the key set and the closing are host-tested (`tools/tests/test_userdata.py`), not yet verified on
-hardware; Android's start afterwards is not yet verified either.
+left. Verified on the same DHO804 on 2026-12-29 with the original mount script and the key on: after boot the log
+reported 25.0 GiB free and the mount table showed the bind of the `oos` folder at `/data`. A 2 MiB file read back
+with the same SHA-256. On the same unit, with a test ext4 image in RAM and private mounts, the revised scripts made
+both mounts read only, a write failed, and after reopen a write succeeded and the 1 MiB test file still matched.
+The close races and link check are host-tested (`tools/tests/test_userdata.py`). A power cut with userdata mounted
+and Android's start afterwards have not yet been verified.
 
 ### Watchdog and panic restart
 
