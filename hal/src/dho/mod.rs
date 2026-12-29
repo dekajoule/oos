@@ -19,6 +19,7 @@ pub mod clock;
 pub mod coretrim;
 pub mod counter;
 pub mod dvm;
+pub mod filterzero;
 pub mod gpio;
 pub mod hz;
 pub mod la;

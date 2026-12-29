@@ -532,7 +532,8 @@ class PullRequests(unittest.TestCase):
         self.pull(regs, title="Lints: x", body="**Behaviour:** changed")
         self.assertEqual(self.gate()["unit"], "pending", "it does not say unchanged")
         for live in ("ui/src/board/dho/hw.rs", "hal/src/dho/bus.rs", "hal/src/dho/selfcal.rs",
-                     "hal/src/dho/boot/mod.rs", "hal/src/update/pkg.rs", "fpgad/src/bin/oos-update.rs",
+                     "hal/src/dho/filterzero.rs", "hal/src/dho/boot/mod.rs", "hal/src/update/pkg.rs",
+                     "fpgad/src/bin/oos-update.rs",
                      "fpgad/src/main.rs", "fpgad/src/dho/mod.rs", "fpgad/src/dho/board.rs", "rootfs/init", "hal/src/dho/seq/exec.rs"):
             self.pull(regs + [live], title="Refactor: x", body=unchanged)
             self.assertEqual(self.gate()["unit"], "pending", f"{live}: timing, start or update need a unit")

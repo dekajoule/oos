@@ -56,11 +56,12 @@ refused with `Self-cal is running`. At its start the run resolves the selection 
 selection its tables were read from, or it is not followed, the tables are read again from it first and the status
 line says `self-cal: calibration tables read again from <folder>`.
 
-On success the results are published as a new calibration set in `/oos/cal` (7.3) and take effect at the next set-up.
-`oos-fpgad selfcal entry|probe|zero|vertical|all` does the same from the command line. `--save` publishes to
-`/oos/cal` only. `entry` and `vertical` set the channel up with the bandwidth of the pass of `--var` (2.1); `--bw`
-measures under another bandwidth value (`afe-settings.md` 5.1), for comparisons only (refused with `--save` and by the
-other commands, which keep the default OFF).
+On success the results are published as a new calibration set in `/oos/cal` (7.3), with `filter_zero.hex` beside it
+(2.7), and take effect at the next set-up. With acquisition stopped and oos-ui exited, use
+`oos-fpgad selfcal entry|probe|zero|vertical|filters|all` from the command line. Without `--execute` it only prints
+the plan, even with `--save`. Results are saved to `/oos/cal` only. `entry` and `vertical` set the channel up with
+the bandwidth of the pass of `--var` (2.1). `--bw` measures under another bandwidth value (`afe-settings.md` 5.1),
+for comparisons only (refused with `--save` and by the other commands, which keep the default OFF).
 
 ### 1.2 Items and order
 
@@ -107,8 +108,9 @@ Each pass measures its group under a bandwidth setting that reads the group at r
 zero codes are those of the filter they are used with; group 3 is read with OFF (the default), 8M and 400 MHz..1.2 GHz,
 and measured with OFF. Earlier versions measured the fourth pass with the value 0xa, (3, 3, 7) "350M", which the run time
 maps to group 0, while OFF reads group 3 (issue #1225: after a Vertical run a DHO804 with the bandwidth limit off showed
-its zero 0.2..0.4 div lower from 100 mV/div up than below; with the factory file it did not). That the filter is the
-cause on that unit is assumed, not yet verified on hardware. A `cal_vertical.hex` without group 3 (12 blocks, or one
+its zero 0.2..0.4 div lower from 100 mV/div up than below; with the factory file it did not). The filter moves the zero
+on a DHO804 (verified on the unit, 2.7). With the shifts of 2.7 in use OFF no longer depends on group 3; the zeros the OFF
+pass itself writes were not compared there. A `cal_vertical.hex` without group 3 (12 blocks, or one
 group of 64-byte records) keeps its layout (2.6): OFF then still reads the group it falls back to (`afe-settings.md`
 1.3), measured under that group's filter. On the developer's DHO924S a
 group 3 measured under the 350M filter has zero codes within about 10 DAC codes of the other groups (its calibration
@@ -190,6 +192,76 @@ that base payload.
 
 Complete blocks replace only the first 56 bytes of their own records, preserving the extra bytes in 64-byte records.
 A block for a group absent from a whole legacy table is skipped. The last group still provides the fallback on load.
+
+### 2.7 The zero under the filters between the passes
+
+A block group has one zero code per configuration, measured under the filter of its pass, but several bandwidth limits
+read each group (`afe-settings.md` 5.2), and Auto reads group 0 with c = 1..15.
+
+Verified on a DHO804 (DAC held, filter stepped, inputs open): on the attenuated paths (IG 1..3, from about 100 mV/div)
+the trace moves with the filter by up to 0.4 div each way against 20M. The move is smooth in c, repeats within 0.001 div,
+and differs per channel. In divisions it is the same for most configurations of a channel, but 0.5..0.7 of that with
+SGAR 1 and MUX 2, so every configuration is measured. (3, 3, c) follows a curve of its own; (1, 0, 1) is as (0, 0, 1). On
+the direct path (IG 0) it is at most 0.05 div from 11 mV/div up and about 0.1 div at 2 mV/div. Example, CH1 at 118 mV/div,
+divisions against (0, 0, 5):
+
+| filter | 0/0/1 | 0/0/2 | 0/0/3 | 0/0/10 | 0/0/20 | 0/0/31 | 0/0/63 | 3/3/7 | 3/3/12 | 3/3/24 | 3/3/63 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| move | +0.405 | +0.156 | +0.083 | -0.117 | -0.233 | -0.313 | -0.424 | -0.066 | -0.158 | -0.277 | -0.435 |
+
+`hal::dho::filterzero` measures it in pass 1, after the zero of each configuration: the DAC stays at that zero, the ADC
+mean is taken under 17 filters (60 ms settle, 4 means each) and divided by the slope of the DAC (half a division each
+way). That adds about 2 s per configuration, about 3 min per channel. After the warm-up with inputs open (section 9),
+`oos-fpgad selfcal filters --ch N --execute --save` measures the shifts alone from the zero codes of the table in use.
+`oos-fpgad selfcal all --ch N --execute --save` runs all four vertical passes including the shifts. The single-block
+`vertical` command does not measure shifts. If an ADC read fails or the DAC slope is too small, the measurement
+restores the 20 MHz filter and the starting zero code before returning no shift (host model, failure path not yet
+verified on hardware).
+
+The result is `/oos/cal/filter_zero.hex`: a container of 7.1 with a u32 version (1), then per configuration a byte for the
+channel, 7 bytes for the gain tuple and 17 s16, the DAC codes to add to the zero under each filter against (0, 0, 5). It
+is a single file outside the set of 7.3: it describes the front end and holds only differences, so it fits any set.
+
+At a set-up `afe::configure_ch` takes the zero the configuration has in block group 0, measured under (0, 0, 5), and adds
+the shift of the filter in use, interpolated over c. Without the file, or for a configuration or filter family it lacks,
+the zero of the block group read is used as it is.
+
+The other groups are not the reference because their zeros need not fit their filters. In the factory file of the same
+DHO804 the zeros of group 3 agree with group 0 plus the shift of (3, 3, 63) within 4 DAC codes on all 304 configurations
+(4 channels), but those of groups 1 and 2 are both about what the shift of c = 20..23 gives, up to 207 codes from the
+one of c = 63 (verified on the unit): 250M and 300M stood 0.2 div low on CH1. Groups measured by an OOS that
+used 350M for pass 4 (2.1) are covered the same way.
+
+Zero of that unit at 200 mV/div at the scope's input, before and with the file, in divisions (verified on the unit):
+
+| limit | CH1 before | with | CH2 before | with | CH3 before | with | CH4 before | with |
+|---|---|---|---|---|---|---|---|---|
+| Auto, 2.5 MSa/s | +0.46 | -0.02 | +0.12 | 0.00 | +0.41 | +0.01 | +0.29 | 0.00 |
+| 20M | -0.02 | -0.03 | +0.01 | 0.00 | +0.01 | 0.00 | 0.00 | 0.00 |
+| 70M | -0.23 | -0.02 | -0.07 | 0.00 | -0.17 | 0.00 | -0.16 | -0.01 |
+| 200M | -0.14 | -0.02 | -0.08 | 0.00 | -0.10 | -0.01 | -0.11 | 0.00 |
+| 300M | -0.22 | -0.03 | -0.13 | 0.00 | -0.17 | -0.01 | -0.18 | 0.00 |
+| 400M | +0.39 | -0.03 | +0.23 | 0.00 | +0.38 | -0.01 | +0.34 | -0.01 |
+| OFF | -0.02 | -0.02 | 0.00 | 0.00 | +0.01 | 0.00 | 0.00 | 0.00 |
+
+With the file every channel stayed within 0.03 div under ten limits at 20 mV, 200 mV, 1.1 V and 5 V/div, and under Auto
+from 2.5 to 312.5 MSa/s. A whole Vertical item of CH3 (21 min) gave the same: 0.02 div with its own set and file, while
+the channels without a file kept their error in the same run of oos-ui. Its shifts agree with those of `selfcal filters`
+an hour earlier within 6 DAC codes on the attenuated paths.
+
+A separate run on the same DHO804 (verified on the unit, 2026-12-29) compared the factory calibration with all four
+Vertical passes run anew for each channel, including the filter measurements. Inputs open, DC, 1×, zero offset, all
+four channels on. Each point is the median of three VAVG readings divided by the scale. The sweep used 20, 50, 100,
+200 mV/div, 1 and 5 V/div. At each scale it used 28 numeric bandwidth settings and OFF at 200 µs/div, then Auto at
+2 ms, 200 µs, 20 µs, 2 µs, 200 ns and 10 ns/div. This measures zero offset only.
+
+| Worst absolute zero over 210 points per channel (div) | CH1 | CH2 | CH3 | CH4 |
+|---|---|---|---|---|
+| Factory | 0.4603 | 0.2242 | 0.4013 | 0.3497 |
+| Vertical with filter shifts | 0.0362 | 0.0217 | 0.0259 | 0.0231 |
+
+Some individual results were worse. At 20 mV/div the worst zero on CH1 rose from 0.0135 to 0.0227 div. This run
+changed the vertical table too.
 
 ## 3. AFE zero calibration
 
@@ -356,8 +428,8 @@ OOS does not read `/rigol/data/cal.bin`. It holds process pointers and must neve
 The three files the self-calibration writes belong together: `cal_adc.hex`, `cal_afe_zero.hex` and `cal_vertical.hex`
 (`hal::dho::calfile::SET_FILES`). OOS keeps them as one set, so that a reader never combines files of two runs.
 `cal_lsb.hex`, `cal_afe_bandwidth.hex`, `cal_la.hex`, `cal_afg.hex` and `cal_ddr.hex` are factory files and stay in
-`/rigol/data`. The core trim's `core_offsets.hex` is a file of its own (`docs/fork/core-offset.md`) and stays a single
-file in `/oos/cal`.
+`/rigol/data`. The core trim's `core_offsets.hex` (`docs/fork/core-offset.md`) and `filter_zero.hex` (2.7) are files
+of their own and stay single files in `/oos/cal`.
 
 Layout of `/oos/cal`:
 
@@ -368,6 +440,7 @@ Layout of `/oos/cal`:
 | `cal_adc.hex`, `cal_afe_zero.hex`, `cal_vertical.hex` (and `.bak`) | flat files of releases before sets; never written or removed again |
 | `publish.lock` | empty; a publication holds an advisory lock on it, so only one runs at a time |
 | `core_offsets.hex` | the core trim's file (not part of the set) |
+| `filter_zero.hex` | how the zero moves with the filter (2.7, not part of the set) |
 
 **One check.** `calfile::check(name, bytes)` decides whether a copy of a file is usable: both CRCs and the length of
 7.1, no byte after the payload, and what the readers need of the payload (`cal_adc.hex` exactly 1848 bytes,
@@ -440,9 +513,9 @@ For a test on the unit, `OOS_CAL_PUBLISH_PAUSE=STEP` makes a publication wait tw
   (comparators) and the vertical cal (ADC means). The result is not protected against this: after 20 rounds the last
   zero result is kept.
 - Fixed waits: 1 s settle per configuration, 2 x 1 s per AFE zero configuration.
-- Duration: vertical about 5 s per configuration, 4.7 min per block on the unit, so about 20 min per channel for four passes
-  and about 80 min for CH1..CH4 (the last two figures are extrapolated). AFE zero about 10 s per channel (estimate). ADC
-  gain & offset: 14.8.
+- Duration of Vertical including the filters (verified on a DHO804, 2.7): 304 configurations per channel in 1300,
+  1315, 1288 and 1282 s respectively, about 86 min 25 s in all. AFE zero about 10 s per channel (estimate).
+  For ADC gain and offset see 14.8.
 
 ## 11. OOS implementation
 
@@ -480,7 +553,7 @@ SCPI.
 
 Code: `hal::dho::calfile` (container, the set of 7.3 in `/oos/cal`, refuses /rigol), `hal::dho::selfcal` (algorithms against the
 `CalHw` trait, host model tests, `Unit` on the unit, `run_all`, `save`), `hal::dho::adc::measure`,
-`oos-fpgad selfcal entry|probe|zero|vertical|all`, oos-ui System > Self-cal (runs in the acquisition thread). OOS's own
+`oos-fpgad selfcal entry|probe|zero|vertical|filters|all`, oos-ui System > Self-cal (runs in the acquisition thread). OOS's own
 data partition: the last 16 MiB of `backup` (`oos-mount-data`, `blkdevparts=` in the OOS bootargs).
 `afe::Cal::load` reads OOS's own copy first, as the selection of 7.3 resolves it (a file of a selected set has no
 fallback), then `/rigol/data`, then `/rigol/data/default`.

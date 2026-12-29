@@ -324,6 +324,14 @@ pub fn selection(oos_dir: &str) -> Selection {
     Selection { selected: Selected::Set(n), dir, note: None }
 }
 
+/// OOS's directory behind `own` (`own_dir`), where the single files are: the folder above a set's, else `own` itself.
+pub fn flat_dir(own: &str) -> &str {
+    match own.trim_end_matches('/').rsplit_once('/') {
+        Some((oos, set)) if set_number(set).is_some() => oos,
+        _ => own,
+    }
+}
+
 /// The folder OOS's own calibration files are read from (`selection`).
 pub fn own_dir(oos_dir: &str) -> String {
     selection(oos_dir).dir

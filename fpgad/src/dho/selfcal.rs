@@ -61,7 +61,7 @@ impl oos_hal::dho::selfcal::CalHw for UnitHw {
 
 pub(super) fn selfcal(a: &[String]) -> Result<(), String> {
     use oos_hal::dho::selfcal as sc;
-    let what = a.first().map(|s| s.as_str()).ok_or("selfcal entry|zero|vertical --ch N ...")?;
+    let what = a.first().map(|s| s.as_str()).ok_or("selfcal entry|zero|vertical|filters --ch N ...")?;
     let get = |k: &str| opt(a, k).cloned();
     let has = |k: &str| flag(a, k);
     let ch = get("--ch")
@@ -331,7 +331,8 @@ fn selfcal_afe(x: &Job, bar: Bar1, afe_bus: afe::GpioAfe, state: &seq::State) ->
         "zero" => selfcal_zero(x, &mut hw, &mut a, t0)?,
         "probe" => selfcal_probe(x, &mut hw, &mut a)?,
         "entry" | "vertical" => selfcal_vertical(x, &mut hw, &mut a, t0)?,
-        _ => return Err("selfcal entry|zero|vertical".into()),
+        "filters" => selfcal_filters(x, &mut hw, &mut a, t0)?,
+        _ => return Err("selfcal entry|zero|vertical|filters".into()),
     }
     println!("  {} AFE write groups; re-run the normal set-up (oos-ui does) to leave the cal configuration", hw.steps);
     Ok(())
@@ -424,6 +425,33 @@ fn selfcal_vertical(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::I
             calfile::publish(calfile::OOS_CAL_DIR, rigol, &[("cal_vertical.hex", &p)], calfile::now(), x.sel.selected)
             .map_err(|e| e.to_string())?;
         println!("  published {} block group {} CH{} (base: {})", set, var, ch + 1, from);
+    }
+    Ok(())
+}
+
+/// `selfcal filters`: how far the zero of every configuration of the table moves with the filter (self-cal.md 2.7);
+/// --save puts the channel into /oos/cal/filter_zero.hex.
+#[cfg(target_os = "linux")]
+fn selfcal_filters(x: &Job, hw: &mut UnitHw, a: &mut afe::Afe, t0: std::time::Instant) -> Result<(), String> {
+    use oos_hal::dho::{calfile, filterzero, selfcal::CalHw};
+    let mut got = Vec::new();
+    for g in x.tuples {
+        let e = x.entries.iter().find(|e| e.g == *g).ok_or("--tuple: not in the table")?;
+        let mut o = Vec::new();
+        a.set_config(&mut o, x.cal, *g, &x.cal.zero_trims(x.ch));
+        hw.apply(&o);
+        hw.sleep_ms(1000);
+        let s = filterzero::measure(hw, a, x.cal, *g, e.scale, e.zero)
+            .ok_or_else(|| format!("{:?}: no measurement", g))?;
+        println!("  {:?}: scale {:.0} nV/div, {}  t {:.0} s", g, e.scale, s, t0.elapsed().as_secs_f64());
+        got.push(s);
+    }
+    if flag(x.args, "--save") {
+        if got.len() < x.entries.len() {
+            return Err(format!("only {} of {} configurations measured: not saved", got.len(), x.entries.len()));
+        }
+        filterzero::save(calfile::OOS_CAL_DIR, &got)?;
+        println!("  saved CH{} in {}/{}", x.ch + 1, calfile::OOS_CAL_DIR, filterzero::FILE);
     }
     Ok(())
 }
