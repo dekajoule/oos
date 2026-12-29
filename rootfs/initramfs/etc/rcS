@@ -187,6 +187,9 @@ ip link set eth0 up 2>/dev/null
 [ -x /bin/oos-bt ] && (setsid sh -c '/bin/oos-bt >> /tmp/oos-bt.log 2>&1' < /dev/null > /dev/null 2>&1 &)
 # 5d) USB stick in the front port at /mnt/usb; log in /tmp/oos-usb.log
 [ -x /bin/oos-usb ] && (setsid sh -c '/bin/oos-usb >> /tmp/oos-usb.log 2>&1' < /dev/null > /dev/null 2>&1 &)
+# 5e) the free space of Android's data partition at /data (`data.userdata = on` in the system settings, off by default;
+#     docs/boot.md); log in /tmp/oos-userdata.log
+[ -x /bin/oos-mount-userdata ] && (setsid sh -c '/bin/oos-mount-userdata >> /tmp/oos-userdata.log 2>&1' < /dev/null > /dev/null 2>&1 &)
 # 6) acquisition hardware: calibration files read only, then the board brings it up (oos-board bring-up, log
 #    /tmp/oos-cold.log); `end` / `abort` only after it exited, so its GPIO lines are free when oos-ui opens them
 if /bin/oos-board has-hardware; then

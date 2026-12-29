@@ -484,6 +484,31 @@ overrides it for trials.
 An update uses a kexec restart only when the running board script advertises safe teardown with
 `has-kexec-quiesce`. Otherwise it installs directly and requires a power-cycle. See [the update procedure](update.md).
 
+### Android's data partition
+
+`/oos` has 16 MiB; the stock `userdata` partition of a 32 GB card has about 25 GiB free. With `data.userdata = on` in
+`/oos/system.conf` (off by default, ADR 0010; ADR 0128) rcS starts `oos-mount-userdata` in the background. It mounts
+that partition at `/mnt/userdata` and its folder `oos`, made at the first use, at `/data`, for files of the owner. OOS
+keeps nothing of its own there. Nothing is formatted, and Android keeps its files.
+
+Before the mount it checks that the PARM table names `userdata` at the board's `OOS_USERDATA_LBA` and that an ext4
+filesystem last mounted at `/data` or `/mnt/userdata` is there. Then `e2fsck -p` can replay the journal and repair the
+filesystem. A status above 1 ends the attempt. A symbolic link at `/mnt/userdata/oos` or a close that began during
+the mount causes an unmount before the bind. See `/tmp/oos-userdata.log` for the result.
+
+[Closing the card](#closing-the-card) asks for a read-only remount in the background. A busy filesystem can stay
+writable. If the remount succeeds after a cancelled shutdown reopened the card, the worker asks for write access
+again. A factory reset in Android erases the partition and `/data` with it (assumed).
+
+Verified on the unit (DHO804, 2026-12-27): the filesystem is a plain ext4 without encryption, `e2fsck -p` replayed its
+journal, 64 MiB written to `/data` read back the same, and the feature flags of the superblock are those Android
+left. Verified on the same DHO804 on 2026-12-29 with the original mount script and the key on: after boot the log
+reported 25.0 GiB free and the mount table showed the bind of the `oos` folder at `/data`. A 2 MiB file read back
+with the same SHA-256. On the same unit, with a test ext4 image in RAM and private mounts, the revised scripts made
+both mounts read only, a write failed, and after reopen a write succeeded and the 1 MiB test file still matched.
+The close races and link check are host-tested (`tools/tests/test_userdata.py`). A power cut with userdata mounted
+and Android's start afterwards have not yet been verified.
+
 ### Watchdog and panic restart
 
 Off by default (ADR 0010): `boot.watchdog = on` in `/oos/system.conf` switches it on, from the next start. Without the

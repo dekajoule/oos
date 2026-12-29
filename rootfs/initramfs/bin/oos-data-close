@@ -14,8 +14,11 @@
 # detached here, or oos-ui's drain gave up: /tmp/oos-data.unclean) is written to /oos/oos-close.report for the next
 # start, and no reopen follows it: /oos stays as it is until the next start. So is a stick oos-usb could only detach
 # (its answer `detached` in /tmp/oos-usb.closed).
+# Android's data partition (oos-mount-userdata) is made read only and writable beside /oos. It holds nothing OOS needs:
+# a file still open there keeps it writable and changes nothing else (it is synced, and its journal covers the cut).
 DATA=${OOS_DATA:-/oos}
 USB=${OOS_USB:-/mnt/usb}
+STOCK=${OOS_USERDATA:-/mnt/userdata}
 T=${OOS_TMP:-/tmp}
 MOUNTS=${OOS_PROC:-/proc}/mounts
 REPORT=$DATA/oos-close.report
@@ -41,6 +44,15 @@ close)
 		mounted $DATA && echo "stick: not unmounted, detached" >> "$REPORT"
 	fi
 	timeout 3 sync
+	# not waited for: the close has 7 s in all (docs/update.md), and the sync above wrote what matters
+	if mounted "$STOCK"; then
+		# A cancelled shutdown can reopen the card while this mount is still in the kernel.
+		# If the read-only remount finishes last, follow the current state of the close marker.
+		(
+			mount -o remount,ro "$STOCK" || exit 1
+			[ -e "$T/oos-closing" ] || mount -o remount,rw "$STOCK"
+		) </dev/null >/dev/null 2>&1 &
+	fi
 	data=absent
 	if mounted $DATA; then
 		if timeout 3 mount -o remount,ro $DATA 2>/dev/null; then data="read only"; else data="still writable (busy)"; fi
@@ -56,6 +68,9 @@ reopen)
 	if mounted $DATA && timeout 3 mount -o remount,rw $DATA 2>/dev/null; then
 		rm -f "$T/oos-closing" "$T/oos-usb.closed"
 		echo "oos-data-close: $DATA writable again"
+		if mounted $STOCK && ! timeout 3 mount -o remount,rw $STOCK 2>/dev/null; then
+			echo "oos-data-close: $STOCK not made writable"
+		fi
 	else
 		echo "oos-data-close: $DATA not made writable"
 		exit 1

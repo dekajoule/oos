@@ -1,0 +1,48 @@
+#!/bin/sh
+# Copyright (C) 2026 dekajoule
+# SPDX-License-Identifier: GPL-2.0-or-later
+# The free space of the stock `userdata` partition (Android's /data) for files of the owner: `data.userdata = on` in the
+# system settings, off by default (docs/boot.md, "Android's data partition"). The folder `oos` of that filesystem is
+# mounted at /data; the whole of it is at /mnt/userdata. Nothing is formatted and no file of Android is changed: a
+# partition that is not where the stock table says, is not Android's ext4 /data, or whose check fails is left alone.
+# The OOS kernel does not parse the PARM table, so the partition is reached through a loop device, as in
+# oos-mount-rigol. rcS starts this in the background: OOS itself needs nothing from it.
+. "${OOS_BOARD_FILE:-/etc/oos-board}"
+DEV=${1:-/dev/mmcblk0}
+T=${OOS_TMP:-/tmp}
+STOCK=${OOS_USERDATA:-/mnt/userdata}
+DATA=${OOS_USERDATA_DIR:-/data}
+say() { echo "oos-mount-userdata: $*"; }
+[ "$(oos-conf data.userdata)" = on ] || exit 0
+[ -n "${OOS_USERDATA_LBA:-}" ] || { say "this board names no userdata partition"; exit 1; }
+[ -e "$T/oos-closing" ] && { say "the card is closing"; exit 1; }
+grep -q " $STOCK " "${OOS_PROC:-/proc}/mounts" && { say "$STOCK already mounted"; exit 0; }
+# the offsets of the PARM table count from the PARM block
+mark=$(printf '@0x%08x(userdata)' $((OOS_USERDATA_LBA - OOS_PARM_LBA)))
+dd if="$DEV" bs=512 skip="$OOS_PARM_LBA" count=4 2>/dev/null | tr 'A-Z' 'a-z' | grep -aqF "$mark" ||
+	{ say "the stock table of $DEV has no $mark, not touching it"; exit 1; }
+# ext4 superblock at +1024: magic 0xef53 at +56, the last mount point at +136
+sb() {
+	dd if="$DEV" bs=512 skip=$((OOS_USERDATA_LBA + 2)) count=1 2>/dev/null | dd bs=1 skip="$1" count="$2" 2>/dev/null
+}
+magic=$(sb 56 2 | od -An -tx1 | tr -d ' \n')
+last=$(sb 136 64 | tr -d '\000')
+[ "$magic" = 53ef ] && { [ "$last" = /data ] || [ "$last" = "$STOCK" ]; } ||
+	{ say "no ext4 of Android's /data at LBA $OOS_USERDATA_LBA (magic '$magic', last at '$last'), not touching it"; exit 1; }
+loop=$(losetup -f) && losetup -o $((OOS_USERDATA_LBA * 512)) "$loop" "$DEV" || { say "no loop device"; exit 1; }
+give_up() { say "$1"; losetup -d "$loop"; exit 1; }
+# Android is switched off at the mains too: its journal is replayed here, and only what preen repairs is repaired
+e2fsck -p "$loop"
+rc=$?
+[ $rc -le 1 ] || give_up "e2fsck status $rc, not mounting"
+[ -e "$T/oos-closing" ] && give_up "the card is closing, not mounting"
+mkdir -p "$STOCK" "$DATA"
+mount -t ext4 -o noatime,nodev,nosuid "$loop" "$STOCK" || give_up "mount failed"
+# A pre-existing link could redirect the bind to a folder outside userdata. Check again for a close that
+# started during the ext4 mount, after the close script could have seen no mount.
+if [ -e "$T/oos-closing" ] || [ -L "$STOCK/oos" ] ||
+   ! { [ -d "$STOCK/oos" ] || mkdir -m 700 "$STOCK/oos"; } || ! mount -o bind "$STOCK/oos" "$DATA"; then
+	umount "$STOCK"
+	give_up "no $DATA"
+fi
+say "$DATA on $loop ($(df -h "$DATA" | awk 'END { print $4 }') free)"
