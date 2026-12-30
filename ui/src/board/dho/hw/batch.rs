@@ -411,7 +411,11 @@ impl BatchRun {
         self.raw_failed = due && !after_feed && raw_frame.is_none();
         // deep record and mean-type measurements wanted: the screen window of the newest frame raw, at most
         // once per policy::deep::PERIOD while running (deepmeas.rs)
-        let deep_want = lock(out).deep_raw;
+        // a SINGLE always: its one record is what RAW answers after it, measured or not (#563)
+        let deep_want = match b.single {
+            true => Some(crate::board::policy::deep::Want { every: true }),
+            false => lock(out).deep_raw,
+        };
         let now_deep = clock.now_us();
         let deep = deep_want.filter(|_| count > 0).and_then(|w| {
             deep_raw_settings(b, &p)

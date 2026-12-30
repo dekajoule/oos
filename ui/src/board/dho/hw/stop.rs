@@ -122,9 +122,9 @@ impl StopRun {
 
     /// STOP: the batch in progress has been read. Once, before anything else of the STOP: disarm (a batch armed ahead
     /// writes the ring the views read again, so the last batch is gone with it), and the newest frame once more raw
-    /// where the live compression or the deep measurements want it (the record that stays on screen). Both STOP ways go
-    /// through here: the hold (PR #7) and the views read again (`view`). `last_read`: the batch read by the previous
-    /// pass; `req`: the UI's final-frame request and what the deep measurements want, as read at the top of the pass.
+    /// where it was read as pairs (the record that stays on screen). Both STOP ways go through here: the hold (PR #7)
+    /// and the views read again (`view`). `last_read`: the batch read by the previous pass; `final_req`: the UI's
+    /// final-frame request, as read at the top of the pass.
     pub(super) fn hold<B: Bus, R: std::io::Read, C: oos_hal::dho::boot::Clock>(
         &mut self,
         io: Io<'_, B, R, C>,
@@ -132,10 +132,9 @@ impl StopRun {
         last_read: Option<&super::batch::Fresh>,
         raw_dma: &mut DmaBuf,
         cores: &mut crate::board::dho::cores::Cores,
-        req: (u64, crate::board::DeepWant),
+        final_req: u64,
     ) -> Result<(), seq::Error> {
         let Io { state, bar, c2h, clock, out, n, stamp } = io;
-        let (final_req, deep_want) = req;
         let ahead = armed.is_some();
         disarm(armed, state, bar, c2h, clock);
         if armed.unconfirmed {
@@ -150,7 +149,7 @@ impl StopRun {
                         .is_some_and(|(saved, _, slot, _)| saved == lb && *count > 0 && *slot == count - 1)
             })
             .and_then(|(lb, lp, count, raw, _, origin)| {
-                final_replay(lb, lp, *count, *raw, ahead, deep_want).map(|ds| (ds, *lp, *count, *origin))
+                final_replay(lb, lp, *count, *raw, ahead).map(|ds| (ds, *lp, *count, *origin))
             });
         let match_cores = lock(out).cores;
         let last = if let Some((ds, lp, count, origin)) = replay {

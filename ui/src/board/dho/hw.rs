@@ -504,9 +504,9 @@ impl<P: port::Port> Loop<P> {
     /// or not, that no longer shows that SINGLE ends its takeover and its deadline. The screen's hold and final-frame
     /// request as read; None when a failed read ends the pass.
     fn hold_step(&mut self, last_read: Option<&batch::Fresh>, want: &Settings, stamp: u64) -> Option<(bool, u64)> {
-        let (hold, final_req, deep_want) = {
+        let (hold, final_req) = {
             let g = lock(&self.out);
-            (g.hold, g.final_req, g.deep_raw)
+            (g.hold, g.final_req)
         };
         if single_wants_more(want, self.batch.single_done, stamp) {
             // the request no longer shows the completed SINGLE (a RUN, a SINGLE, an edit with a new stamp, held or not;
@@ -536,7 +536,7 @@ impl<P: port::Port> Loop<P> {
                 last_read,
                 &mut self.batch.raw_dma,
                 &mut self.cores,
-                (final_req, deep_want),
+                final_req,
             );
             self.stop.confirm(pulse, self.armed.unconfirmed, &self.out);
             if let Err(e) = held {

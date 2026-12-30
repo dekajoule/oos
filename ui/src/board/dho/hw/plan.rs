@@ -1615,15 +1615,27 @@ pub(super) fn partly_read(b: &Settings) -> bool {
 /// Looks at the stop condition (every 10 ms of the wait for a batch, `seq::acquire_batch_on`) a STOP lets pass before
 /// it cuts that wait: for a record the live read takes only part of, as long as the record takes twice and 50 ms more,
 /// so the record being recorded is finished and read, and stays in the ring for the views (issue #47: a STOP cut it,
-/// the arm had already written the ring over the record before, and nothing was left but the live window). Without a
-/// trigger the STOP comes that much later; other records keep the cut at once.
+/// the arm had already written the ring over the record before, and nothing was left but the live window). In the Auto
+/// sweep the longer of the auto trigger's times (`scu::auto_times`, at most `AUTO_GRACE_MS`) comes on top: without a
+/// trigger the record starts only then, and a STOP that cut that wait left no record to read raw (issue #563). Without
+/// a trigger the STOP comes that much later; other records keep the cut at once.
 pub(super) fn hold_grace_looks(b: &Settings, p: &hz::Params) -> u32 {
     if !partly_read(b) || p.rate == 0 {
         return 0;
     }
     let record_ms = p.memsel as f64 * 1e3 / p.rate as f64;
-    ((2.0 * record_ms + 50.0) / 10.0).ceil() as u32
+    let auto_ms = if b.auto {
+        let (t1, t2) = oos_hal::dho::scu::auto_times(seq::tdiv_fs(b.tdiv), seq::time_fs(b.holdoff));
+        (t1.max(t2) as f64 / 1e12).min(AUTO_GRACE_MS)
+    } else {
+        0.0
+    };
+    ((2.0 * record_ms + 50.0 + auto_ms) / 10.0).ceil() as u32
 }
+
+/// The most of the auto trigger's time a STOP waits (ms): a long holdoff must not use up the screen's wait for the
+/// final frame (`STOP_FINAL_WAIT`, 3 s).
+const AUTO_GRACE_MS: f64 = 1000.0;
 
 /// Whether a STOP cuts the wait for a batch now: at the `grace`-th look at the frame count (`look`, `held` counting
 /// them), so a grace of 25 looks ends the wait after 250 ms; a look of the wait for the workers (`wait_for_workers`,
@@ -1639,15 +1651,14 @@ pub(super) fn hold_cuts(grace: u32, held: &std::cell::Cell<u32>, look: bool) -> 
 
 /// The raw read at STOP (docs/fork/stop-exact.md) of the newest frame of the batch `b` with `count` frames read just
 /// before, when that frame was read as pairs and not already raw and nothing was armed ahead (`ahead`: the ring is
-/// being written again): the whole frame for the live compression, the screen window for a deep record when the deep
-/// measurements want samples.
+/// being written again): the whole frame for the live compression, the screen window for a deep record, whether a
+/// measurement wants samples or not: the frame is also what `:WAVeform:MODE RAW` answers after the STOP (issue #563).
 pub(super) fn final_replay(
     b: &Settings,
     p: &hz::Params,
     count: u32,
     newest_raw: bool,
     ahead: bool,
-    deep: Option<crate::board::policy::deep::Want>,
 ) -> Option<Settings> {
     if count == 0 || newest_raw || ahead {
         return None;
@@ -1655,7 +1666,7 @@ pub(super) fn final_replay(
     if raw_newest(b, p) {
         return Some(oos_hal::dho::seq::raw_settings(b));
     }
-    deep.and_then(|_| deep_raw_settings(b, p))
+    deep_raw_settings(b, p)
 }
 
 /// The raw read of a deep record's screen window for the measurements (deepmeas.rs): the batch `b` read the whole

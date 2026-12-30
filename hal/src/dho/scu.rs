@@ -335,14 +335,18 @@ pub fn ts_latch(sh: &mut Shadows) -> Vec<Write> {
     vec![a, b, (stamp::CTRL, sh.s40b8)]
 }
 
+/// The times `(t1, t2)` of the auto trigger, in fs: t1 = clamp(20 x time/div, 10 ms, 500 ms), t2 = max(holdoff,
+/// clamp(10 x time/div, 100 ms, 250 ms)).
+pub fn auto_times(tdiv_fs: i128, holdoff_fs: i128) -> (i128, i128) {
+    const MS: i128 = 1_000_000_000_000;
+    ((20 * tdiv_fs).clamp(10 * MS, 500 * MS), holdoff_fs.max((10 * tdiv_fs).clamp(100 * MS, 250 * MS)))
+}
+
 /// Auto trigger (`auto`, `t1`, `t2`):
-/// 0x4020 bit0 = auto (read-modify-write), 0x4060 = t1, 0x4064 = t2 in 4 ns ticks, with
-/// t1 = clamp(20 x time/div, 10 ms, 500 ms), t2 = max(holdoff, clamp(10 x time/div, 100 ms, 250 ms)). NORMAL sweep =
+/// 0x4020 bit0 = auto (read-modify-write), 0x4060 = t1, 0x4064 = t2 in 4 ns ticks (`auto_times`). NORMAL sweep =
 /// the same writes with auto = false.
 pub fn auto_trigger(sh: &mut Shadows, auto: bool, tdiv_fs: i128, holdoff_fs: i128) -> Vec<Write> {
-    const MS: i128 = 1_000_000_000_000;
-    let t1 = (20 * tdiv_fs).clamp(10 * MS, 500 * MS);
-    let t2 = holdoff_fs.max((10 * tdiv_fs).clamp(100 * MS, 250 * MS));
+    let (t1, t2) = auto_times(tdiv_fs, holdoff_fs);
     sh.s4020 = (sh.s4020 & !1) | auto as u32;
     vec![(0x4020, sh.s4020), (0x4060, (t1 / 4_000_000) as u32), (0x4064, (t2 / 4_000_000) as u32)]
 }

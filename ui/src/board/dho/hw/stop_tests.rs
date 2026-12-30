@@ -578,7 +578,7 @@ fn an_unconfirmed_disarm_cannot_acknowledge_stop() {
         None,
         &mut l.batch.raw_dma,
         &mut l.cores,
-        (1, None),
+        1,
     );
     assert!(result.is_ok());
     assert_eq!(lock(&l.out).final_ack, 0);
