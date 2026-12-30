@@ -1,7 +1,7 @@
 # STOP: the record on screen is the one in memory
 
-Branch `fix/stop-exact`. Default on: the pause applies to every STOP; the raw final frame only with `meas.deep_raw = on`
-(docs/fork/deep-meas.md).
+Branch `fix/stop-exact`. Default on: the pause applies to every STOP, and so does the raw final frame of a deep record
+(first only with `meas.deep_raw = on` and a measurement that wants samples, docs/fork/deep-meas.md; issue #563).
 
 ## Before
 
@@ -29,9 +29,14 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   `*OPC?` taken with the STOP knows it) is the thread's to answer; the UI keeps taking records (status STOP) until `final_ack` answers it and the queue is empty, at most `STOP_FINAL_WAIT` = 3 s.
   So the record of the STOP is the newest frame the thread read, the one it reads again for the views (#24: before,
   only deep records waited, and a batch finished after the STOP was read again for the views, another acquisition
-  than the one shown). While the deep measurements want samples and that frame is of min/max pairs, the thread reads
-  it once more, raw (`final_replay`: deep window, `seq::read_raw_again`), and queues it before it answers; its
-  measurements are made from its samples. `*OPC?` waits for this (`OperationToken::Stop`, docs/scpi.md); when the
+  than the one shown). When that frame is of min/max pairs, the thread reads it once more, raw (`final_replay`:
+  deep window, `seq::read_raw_again`), and queues it before it answers; its measurements are made from its samples,
+  and `:WAVeform:MODE RAW` answers them. This does not depend on a measurement being shown: before, a STOP without
+  one left RAW with the screen's 3600 points of pairs (#563). **Verified on the unit** (DHO804, 2026-12-30, RAM build,
+  inputs open, Auto, no measurement shown): RAW after the STOP held the raw window in 66 of 66 runs at 10 M to 125 M with
+  1, 2 and 4 channels (build of 2026-12-22: 0 of 50). A SINGLE reads its one record raw the same way
+  (`BatchRun::reads`), at its read. With a 100 kHz sine on CH1 the raw window came after 48 of 48 STOPs (Auto and Normal)
+  and 16 of 16 SINGLEs, its first 1 M points one unbroken sine (same unit and day; build of 2026-12-22: 0 of 48). `*OPC?` waits for this (`OperationToken::Stop`, docs/scpi.md); when the
   time limit ends the wait unanswered, a waiting `*OPC?` is cancelled (-410). **Verified on the unit** (DHO924S,
   2026-11-20, 1 kHz square, 1 ms/div, 100 k, Normal): `:STOP;*OPC?` answered after 100 to 160 ms, and the preamble
   and the data read at once and 0.6 s later were the same record in 12 of 12 runs (main: 0 of 12); without a
@@ -46,6 +51,9 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   pairs without its raw final frame and views read again (the ring of the batch before is given up with the disarm).
 - A STOP while such a partly read record is being recorded lets it finish: the wait for the batch ends at the STOP only
   after twice the record's length and 50 ms (`plan::hold_grace_looks`), and the record is read and stays in the ring.
+  In the Auto sweep the auto trigger's time comes on top (100 to 250 ms by time base, or the holdoff, at most 1 s):
+  without a triggering signal the record starts only then, and a STOP that cut that wait had no record left to read raw
+  (#563).
   Before, the STOP cut that wait, the arm had already written the ring over the record before, and the views after the
   STOP found nothing to read again: 50 M stopped at 50 ns/div and zoomed out showed the 7 us of the live window (issue
   #47). **Verified on the unit** (DHO924S, 2026-11-27, 1 kHz sine, stopped at 50 ns/div, zoomed out): the whole record
@@ -138,7 +146,7 @@ In the acquisition thread the STOP is `StopRun` in `ui/src/board/dho/hw/stop.rs`
   releases the hold with the same settings, or clears; that frame is not queued, and the read answers the STOP it was
   made for.
 - `ui/src/board/dho/hw/tests.rs` `final_replay_at_stop`: replay only for a compressed deep batch whose newest frame is not
-  raw, nothing armed ahead, deep measurements on; with prearm on, such a batch is not armed ahead, so the replay
+  raw, nothing armed ahead, with or without deep measurements; with prearm on, such a batch is not armed ahead, so the replay
   stays possible; prearm stays for shallow records and without deep measurements.
 
 ## On-unit verification

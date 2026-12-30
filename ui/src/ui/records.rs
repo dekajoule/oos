@@ -145,7 +145,7 @@ impl Ui {
     /// stop or a history view) of a normal acquisition on the hardware. The records go on until the thread holds: the
     /// record shown is then the newest it read, the one it reads again for the views after the STOP (#24; before, a
     /// batch finished after the STOP was read again, another acquisition than the one shown). For live-compression
-    /// pairs or a deep record's pairs with raw deep measurements on, that last frame is read once more raw.
+    /// pairs or a deep record's pairs that last frame is read once more raw.
     pub(super) fn stop_wants_final(&self) -> bool {
         let m = &self.m;
         self.src.is_hw()

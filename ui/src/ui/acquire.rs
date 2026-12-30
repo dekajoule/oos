@@ -571,8 +571,8 @@ impl Ui {
                 }
             }
         }
-        // STOP of a deep record on pairs with raw deep measurements: the hardware reads the newest frame raw and
-        // stops arming; until it is here the records go on (docs/fork/stop-exact.md)
+        // STOP of a deep record on pairs: the hardware reads the newest frame raw and stops arming;
+        // until it is here the records go on (docs/fork/stop-exact.md)
         if !running && self.seen.running {
             if self.stop_wants_final() {
                 self.stop.final_until = Some(self.now + STOP_FINAL_WAIT);

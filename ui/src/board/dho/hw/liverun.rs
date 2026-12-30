@@ -482,6 +482,29 @@ const CASES: &[Case] = &[
         ..BASE
     },
     Case {
+        // no measurement asks for samples: the STOP reads the screen window raw all the same (#563)
+        name: "auto-ch1-deep-then-stop-raw",
+        compress: true,
+        model: |m| (ch(m, &[0]), tdiv(m, 5e-3), depth(m, "10M")).0,
+        freq_hz: 1e3,
+        square: true,
+        period_us: Some(1_000),
+        passes: 6,
+        script: &[(4, Act::Hold), (4, Act::FinalRaw)],
+        ..BASE
+    },
+    Case {
+        // no measurement asks for samples: a SINGLE reads its one record raw all the same (#563)
+        name: "single-ch1-deep-raw",
+        model: |m| (ch(m, &[0]), tdiv(m, 5e-3), depth(m, "10M"), m.trig_mode = TrigMode::Single).0,
+        freq_hz: 1e3,
+        square: true,
+        period_us: Some(1_000),
+        passes: 6,
+        script: &[(4, Act::Hold), (4, Act::FinalRaw)],
+        ..BASE
+    },
+    Case {
         name: "normal-no-trigger-force",
         model: |m| (ch(m, &[0]), tdiv(m, 1e-6), m.trig_mode = TrigMode::Normal).0,
         period_us: None,

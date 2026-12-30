@@ -1300,8 +1300,8 @@ fn modes_that_need_raw_frames_never_compress() {
     }
 }
 
-// Break it catches (docs/fork/stop-exact.md): a replay at STOP of a frame already raw, of a ring armed again, without
-// the deep measurements, or of a batch that was not read through the compression
+// Break it catches (docs/fork/stop-exact.md): a replay at STOP of a frame already raw, of a ring armed again, or of a
+// batch that was not read through the compression; none for a deep record without a measurement (#563)
 #[test]
 fn final_replay_at_stop() {
     // the live compression only where the test adds it (`live_compress`); on by default
@@ -1316,17 +1316,16 @@ fn final_replay_at_stop() {
     let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, oos_hal::dho::seq::tdiv_fs(s.delay));
     let b = batch_plan(&s, &p);
     let w = Some(crate::board::policy::deep::Want { every: false });
-    assert_eq!(final_replay(&b, &p, 3, false, false, w), deep_raw_settings(&b, &p));
-    assert!(final_replay(&b, &p, 3, false, false, w).is_some());
-    assert!(final_replay(&b, &p, 3, true, false, w).is_none(), "newest frame already raw");
-    assert!(final_replay(&b, &p, 3, false, true, w).is_none(), "armed ahead");
-    assert!(final_replay(&b, &p, 3, false, false, None).is_none(), "no deep measurements");
-    assert!(final_replay(&b, &p, 0, false, false, w).is_none());
-    assert!(final_replay(&Settings { compress: 1, ..b.clone() }, &p, 3, false, false, w).is_none(), "read raw");
+    assert_eq!(final_replay(&b, &p, 3, false, false), deep_raw_settings(&b, &p));
+    assert!(final_replay(&b, &p, 3, false, false).is_some());
+    assert!(final_replay(&b, &p, 3, true, false).is_none(), "newest frame already raw");
+    assert!(final_replay(&b, &p, 3, false, true).is_none(), "armed ahead");
+    assert!(final_replay(&b, &p, 0, false, false).is_none());
+    assert!(final_replay(&Settings { compress: 1, ..b.clone() }, &p, 3, false, false).is_none(), "read raw");
     // prearm on (the unit's set-up): no arming ahead for this batch, so the replay at STOP stays possible
     assert!(!prearm_keeps_replay(&b, &p, w));
     let ahead = prearm_keeps_replay(&b, &p, w);
-    assert!(final_replay(&b, &p, 3, false, ahead, w).is_some());
+    assert!(final_replay(&b, &p, 3, false, ahead).is_some());
     // not for a record the live read takes only part of either, deep measurements or not: the views after a STOP read
     // it again from the ring (issue #47)
     assert!(partly_read(&b) && !prearm_keeps_replay(&b, &p, None));
@@ -1343,9 +1342,9 @@ fn final_replay_at_stop() {
     let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
     let b = batch_plan(&s, &p);
     assert!(b.compress > 1 && raw_newest(&b, &p));
-    let r = final_replay(&b, &p, 3, false, false, None).expect("raw newest at STOP");
+    let r = final_replay(&b, &p, 3, false, false).expect("raw newest at STOP");
     assert_eq!((r.compress, r.window), (1, None));
-    assert!(final_replay(&b, &p, 3, true, false, None).is_none(), "newest frame already raw");
+    assert!(final_replay(&b, &p, 3, true, false).is_none(), "newest frame already raw");
     assert!(!prearm_keeps_replay(&b, &p, None));
     crate::board::policy::compress::force(None);
 }
@@ -1906,8 +1905,10 @@ fn a_stop_lets_a_partly_read_record_finish_and_no_other() {
     let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
     let b = batch_plan(&s, &p);
     assert!(partly_read(&b), "50 M at 50 ns/div: the live read is the screen window");
-    // 40 ms of record: twice that and 50 ms, in looks every 10 ms
-    assert_eq!(hold_grace_looks(&b, &p), 13);
+    // 40 ms of record: twice that and 50 ms, in looks every 10 ms; in Auto the auto trigger's 100 ms on top (#563), a
+    // long holdoff at most 1 s of it
+    let looks = |auto, holdoff| hold_grace_looks(&Settings { auto, holdoff, ..b.clone() }, &p);
+    assert_eq!([looks(false, 0.0), looks(true, 0.0), looks(true, 10.0)], [13, 23, 113]);
     let s = Settings { mask: 1, tdiv: 1e-6, depth: 10_000, window: None, ..Settings::default() };
     let p = hz::prep(s.mask, oos_hal::dho::seq::tdiv_fs(s.tdiv), s.depth, 0);
     let b = batch_plan(&s, &p);
